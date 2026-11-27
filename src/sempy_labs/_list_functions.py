@@ -5,6 +5,7 @@ from sempy_labs._helper_functions import (
     create_relationship_name,
     format_dax_object_name,
     resolve_dataset_name_and_id,
+    resolve_item_name_and_id,
     _update_dataframe_datatypes,
     _base_api,
     _create_dataframe,
@@ -703,67 +704,82 @@ def list_datamarts(workspace: Optional[str | UUID] = None) -> pd.DataFrame:
 @log
 def update_item(
     item_type: str,
-    current_name: str,
-    new_name: str,
+    current_name: str | UUID,
+    new_name: Optional[str] = None,
     description: Optional[str] = None,
     workspace: Optional[str | UUID] = None,
-):
+) -> dict:
     """
     Updates the name/description of a Fabric item.
+
+    This is a wrapper function for the following API: `Items - Update Item <https://learn.microsoft.com/rest/api/fabric/core/items/update-item>`_.
+
+    Service Principal Authentication is supported (see `here <https://github.com/microsoft/semantic-link-labs/blob/main/notebooks/Service%20Principal.ipynb>`_ for examples).
 
     Parameters
     ----------
     item_type: str
-        Type of item to update.
-    current_name : str
-        The current name of the item.
-    new_name : str
-        The new name of the item.
+        Type of item to update. For example: "Lakehouse" or "SemanticModel".
+    current_name : str | uuid.UUID
+        The current name or ID of the item.
+    new_name : str, default=None
+        The new name of the item. If None, the name of the item is not changed.
     description : str, default=None
-        A description of the item.
+        A description of the item. If None, the description of the item is not changed.
     workspace : str | uuid.UUID, default=None
         The Fabric workspace name or ID.
         Defaults to None which resolves to the workspace of the attached lakehouse
         or if no lakehouse attached, resolves to the workspace of the notebook.
+
+    Returns
+    -------
+    dict
+        The updated item, as returned by the API.
     """
 
+    from sempy_labs._utils import items as item_type_urls
+
+    if new_name is None and description is None:
+        raise ValueError(
+            f"{icons.red_dot} Please provide a 'new_name' and/or a 'description'."
+        )
+
     workspace_name, workspace_id = resolve_workspace_name_and_id(workspace)
-    item_type = item_type.replace(" ", "").capitalize()
 
-    if item_type not in icons.itemTypes.keys():
-        raise ValueError(
-            f"{icons.red_dot} The '{item_type}' is not a valid item type. "
-        )
+    # Match the item type case-insensitively (e.g. 'lakehouse' -> 'Lakehouse', 'semantic model' -> 'SemanticModel').
+    item_type = item_type.replace(" ", "")
+    known_types = list(item_type_urls.keys()) + list(icons.itemTypes.keys())
+    item_type = next(
+        (t for t in known_types if t.lower() == item_type.lower()), item_type
+    )
 
-    itemType = icons.itemTypes[item_type]
+    item_name, item_id = resolve_item_name_and_id(
+        item=current_name, type=item_type, workspace=workspace_id
+    )
 
-    dfI = fabric.list_items(workspace=workspace_id, item_type=item_type)
-    dfI_filt = dfI[(dfI["Display Name"] == current_name)]
-
-    if len(dfI_filt) == 0:
-        raise ValueError(
-            f"{icons.red_dot} The '{current_name}' {item_type} does not exist within the '{workspace_name}' workspace."
-        )
-
-    itemId = dfI_filt["Id"].iloc[0]
-
-    payload = {"displayName": new_name}
-    if description:
+    payload = {}
+    if new_name is not None:
+        payload["displayName"] = new_name
+    if description is not None:
         payload["description"] = description
 
-    _base_api(
-        request=f"/v1/workspaces/{workspace_id}/{itemType}/{itemId}",
+    response = _base_api(
+        request=f"/v1/workspaces/{workspace_id}/items/{item_id}",
         payload=payload,
         method="patch",
+        client="fabric_sp",
     )
-    if description is None:
-        print(
-            f"{icons.green_dot} The '{current_name}' {item_type} within the '{workspace_name}' workspace has been updated to be named '{new_name}'"
-        )
-    else:
-        print(
-            f"{icons.green_dot} The '{current_name}' {item_type} within the '{workspace_name}' workspace has been updated to be named '{new_name}' and have a description of '{description}'"
-        )
+
+    updates = []
+    if new_name is not None:
+        updates.append(f"be named '{new_name}'")
+    if description is not None:
+        updates.append(f"have a description of '{description}'")
+    print(
+        f"{icons.green_dot} The '{item_name}' {item_type} within the '{workspace_name}' workspace has been updated to {' and '.join(updates)}."
+    )
+
+    return response.json()
 
 
 @log
