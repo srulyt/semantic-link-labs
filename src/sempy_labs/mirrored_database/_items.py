@@ -2,16 +2,15 @@ import pandas as pd
 from typing import Optional
 from sempy_labs._helper_functions import (
     resolve_workspace_name_and_id,
+    resolve_item_name_and_id,
     _base_api,
-    resolve_item_id,
     _create_dataframe,
+    _conv_b64,
     delete_item,
-    create_item,
     _get_item_definition,
     resolve_workspace_id,
 )
 import sempy_labs._icons as icons
-import base64
 from uuid import UUID
 from sempy._utils._log import log
 
@@ -81,10 +80,35 @@ def list_mirrored_databases(workspace: Optional[str | UUID] = None) -> pd.DataFr
     return df
 
 
+def _mirrored_database_definition(definition: dict) -> dict:
+    """
+    Builds the mirrored database definition payload.
+
+    Accepts either the decoded 'mirroring.json' content (which is JSON-encoded and base64-encoded
+    into the 'mirroring.json' part) or an already-built definition containing a 'parts' list.
+    """
+
+    if "parts" in definition:
+        return definition
+
+    return {
+        "parts": [
+            {
+                "path": "mirroring.json",
+                "payload": _conv_b64(definition),
+                "payloadType": "InlineBase64",
+            }
+        ]
+    }
+
+
 @log
 def create_mirrored_database(
-    name: str, description: Optional[str] = None, workspace: Optional[str | UUID] = None
-):
+    name: str,
+    description: Optional[str] = None,
+    workspace: Optional[str | UUID] = None,
+    definition: Optional[dict] = None,
+) -> UUID:
     """
     Creates a Fabric mirrored database.
 
@@ -102,16 +126,45 @@ def create_mirrored_database(
         The Fabric workspace name or ID.
         Defaults to None which resolves to the workspace of the attached lakehouse
         or if no lakehouse attached, resolves to the workspace of the notebook.
+    definition : dict, default=None
+        The `mirrored database definition <https://learn.microsoft.com/rest/api/fabric/articles/item-management/definitions/mirrored-database-definition>`_
+        (the decoded 'mirroring.json' content with 'source', 'target' and optionally 'mountedTables').
+        A definition which already contains a 'parts' list is sent as-is.
+        Note that the API requires a definition to create a mirrored database.
+
+    Returns
+    -------
+    uuid.UUID
+        The ID of the created mirrored database.
     """
 
-    create_item(
-        name=name, description=description, type="MirroredDatabase", workspace=workspace
+    workspace_name, workspace_id = resolve_workspace_name_and_id(workspace)
+
+    payload = {"displayName": name}
+    if description:
+        payload["description"] = description
+    if definition:
+        payload["definition"] = _mirrored_database_definition(definition)
+
+    result = _base_api(
+        request=f"/v1/workspaces/{workspace_id}/mirroredDatabases",
+        method="post",
+        payload=payload,
+        status_codes=[201, 202],
+        lro_return_json=True,
+        client="fabric_sp",
     )
+
+    print(
+        f"{icons.green_dot} The '{name}' MirroredDatabase has been successfully created within the '{workspace_name}' workspace."
+    )
+
+    return result.get("id")
 
 
 @log
 def delete_mirrored_database(
-    mirrored_database: str, workspace: Optional[str | UUID] = None
+    mirrored_database: str | UUID, workspace: Optional[str | UUID] = None
 ):
     """
     Deletes a mirrored database.
@@ -122,8 +175,8 @@ def delete_mirrored_database(
 
     Parameters
     ----------
-    mirrored_database: str
-        Name of the mirrored database.
+    mirrored_database: str | uuid.UUID
+        Name or ID of the mirrored database.
     workspace : str | uuid.UUID, default=None
         The Fabric workspace name or ID.
         Defaults to None which resolves to the workspace of the attached lakehouse
@@ -180,7 +233,10 @@ def update_mirrored_database_definition(
     workspace: Optional[str | UUID] = None,
 ):
     """
-    Updates an existing notebook with a new definition.
+    Updates an existing mirrored database with a new definition.
+
+    This is a wrapper function for the following API: `Items - Update Mirrored Database Definition
+    <https://learn.microsoft.com/rest/api/fabric/mirroreddatabase/items/update-mirrored-database-definition>`_.
 
     Service Principal Authentication is supported (see `here <https://github.com/microsoft/semantic-link-labs/blob/main/notebooks/Service%20Principal.ipynb>`_ for examples).
 
@@ -189,7 +245,8 @@ def update_mirrored_database_definition(
     mirrored_database : str | uuid.UUID
         The name or ID of the mirrored database to be updated.
     mirrored_database_content : dict
-        The mirrored database definition (not in Base64 format).
+        The mirrored database definition (not in Base64 format), i.e. the decoded 'mirroring.json' content.
+        A definition which already contains a 'parts' list is sent as-is.
     workspace : str | uuid.UUID, default=None
         The name or ID of the workspace.
         Defaults to None which resolves to the workspace of the attached lakehouse
@@ -197,36 +254,23 @@ def update_mirrored_database_definition(
     """
 
     workspace_name, workspace_id = resolve_workspace_name_and_id(workspace)
-    item_id = resolve_item_id(
-        item=mirrored_database, type="MirroredDatabase", workspace=workspace
-    )
-    payload = (
-        base64.b64encode(mirrored_database_content).encode("utf-8").decode("utf-8")
+    item_name, item_id = resolve_item_name_and_id(
+        item=mirrored_database, type="MirroredDatabase", workspace=workspace_id
     )
 
     request_body = {
-        "displayName": mirrored_database,
-        "definition": {
-            "format": "ipynb",
-            "parts": [
-                {
-                    "path": "mirroredDatabase.json",
-                    "payload": payload,
-                    "payloadType": "InlineBase64",
-                }
-            ],
-        },
+        "definition": _mirrored_database_definition(mirrored_database_content),
     }
 
     _base_api(
         request=f"/v1/workspaces/{workspace_id}/mirroredDatabases/{item_id}/updateDefinition",
         method="post",
-        json=request_body,
+        payload=request_body,
         status_codes=None,
         lro_return_status_code=True,
         client="fabric_sp",
     )
 
     print(
-        f"{icons.green_dot} The '{mirrored_database}' mirrored database was updated within the '{workspace_name}' workspace."
+        f"{icons.green_dot} The '{item_name}' mirrored database was updated within the '{workspace_name}' workspace."
     )

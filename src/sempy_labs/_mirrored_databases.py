@@ -1,5 +1,5 @@
 import pandas as pd
-from typing import Optional
+from typing import Optional, Tuple
 from uuid import UUID
 from sempy._utils._log import log
 import sempy_labs.mirrored_database as md
@@ -32,8 +32,11 @@ def list_mirrored_databases(workspace: Optional[str | UUID] = None) -> pd.DataFr
 
 @log
 def create_mirrored_database(
-    name: str, description: Optional[str] = None, workspace: Optional[str | UUID] = None
-):
+    name: str,
+    description: Optional[str] = None,
+    workspace: Optional[str | UUID] = None,
+    definition: Optional[dict] = None,
+) -> UUID:
     """
     Creates a Fabric mirrored database.
 
@@ -51,14 +54,24 @@ def create_mirrored_database(
         The Fabric workspace name or ID.
         Defaults to None which resolves to the workspace of the attached lakehouse
         or if no lakehouse attached, resolves to the workspace of the notebook.
+    definition : dict, default=None
+        The `mirrored database definition <https://learn.microsoft.com/rest/api/fabric/articles/item-management/definitions/mirrored-database-definition>`_
+        (the decoded 'mirroring.json' content). See :func:`sempy_labs.mirrored_database.create_mirrored_database`.
+
+    Returns
+    -------
+    uuid.UUID
+        The ID of the created mirrored database.
     """
 
-    md.create_mirrored_database(name=name, description=description, workspace=workspace)
+    return md.create_mirrored_database(
+        name=name, description=description, workspace=workspace, definition=definition
+    )
 
 
 @log
 def delete_mirrored_database(
-    mirrored_database: str, workspace: Optional[str | UUID] = None
+    mirrored_database: str | UUID, workspace: Optional[str | UUID] = None
 ):
     """
     Deletes a mirrored database.
@@ -69,8 +82,8 @@ def delete_mirrored_database(
 
     Parameters
     ----------
-    mirrored_database: str
-        Name of the mirrored database.
+    mirrored_database: str | uuid.UUID
+        Name or ID of the mirrored database.
     workspace : str | uuid.UUID, default=None
         The Fabric workspace name or ID.
         Defaults to None which resolves to the workspace of the attached lakehouse
@@ -84,8 +97,10 @@ def delete_mirrored_database(
 
 @log
 def get_mirroring_status(
-    mirrored_database: str | UUID, workspace: Optional[str | UUID] = None
-) -> str:
+    mirrored_database: str | UUID,
+    workspace: Optional[str | UUID] = None,
+    return_error: bool = False,
+) -> str | Tuple[str, Optional[dict]]:
     """
     Get the status of the mirrored database.
 
@@ -101,15 +116,19 @@ def get_mirroring_status(
         The Fabric workspace name or ID.
         Defaults to None which resolves to the workspace of the attached lakehouse
         or if no lakehouse attached, resolves to the workspace of the notebook.
+    return_error : bool, default=False
+        If True, returns a tuple of the status and the mirroring error (or None) instead of printing the error.
 
     Returns
     -------
-    str
-        The status of a mirrored database.
+    str | typing.Tuple[str, typing.Optional[dict]]
+        The status of a mirrored database, or a tuple of the status and the error if return_error is True.
     """
 
     return md.get_mirroring_status(
-        mirrored_database=mirrored_database, workspace=workspace
+        mirrored_database=mirrored_database,
+        workspace=workspace,
+        return_error=return_error,
     )
 
 
@@ -237,7 +256,7 @@ def update_mirrored_database_definition(
     workspace: Optional[str | UUID] = None,
 ):
     """
-    Updates an existing notebook with a new definition.
+    Updates an existing mirrored database with a new definition.
 
     Service Principal Authentication is supported (see `here <https://github.com/microsoft/semantic-link-labs/blob/main/notebooks/Service%20Principal.ipynb>`_ for examples).
 

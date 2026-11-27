@@ -1,5 +1,5 @@
 import pandas as pd
-from typing import Optional
+from typing import Optional, Tuple
 from sempy_labs._helper_functions import (
     resolve_workspace_name_and_id,
     resolve_item_name_and_id,
@@ -16,8 +16,10 @@ from sempy._utils._log import log
 
 @log
 def get_mirroring_status(
-    mirrored_database: str | UUID, workspace: Optional[str | UUID] = None
-) -> str:
+    mirrored_database: str | UUID,
+    workspace: Optional[str | UUID] = None,
+    return_error: bool = False,
+) -> str | Tuple[str, Optional[dict]]:
     """
     Get the status of the mirrored database.
 
@@ -33,12 +35,16 @@ def get_mirroring_status(
         The Fabric workspace name or ID.
         Defaults to None which resolves to the workspace of the attached lakehouse
         or if no lakehouse attached, resolves to the workspace of the notebook.
+    return_error : bool, default=False
+        If True, returns a tuple of the status and the mirroring error (a dictionary with keys such as 'errorCode' and 'message', or None if there is no error)
+        instead of printing the error.
 
     Returns
     -------
-    str
+    str | typing.Tuple[str, typing.Optional[dict]]
         The status of a mirrored database (i.e. 'Initializing', 'Initialized', 'Starting', 'Running', 'Paused', 'Stopping', 'Stopped').
         If the mirroring has an error, the error is printed as a warning.
+        If return_error is True, a tuple of the status and the error is returned instead.
     """
 
     workspace_id = resolve_workspace_id(workspace)
@@ -51,13 +57,18 @@ def get_mirroring_status(
         client="fabric_sp",
     ).json()
 
-    error = response.get("error")
+    status = response.get("status")
+    error = response.get("error") or None
+
+    if return_error:
+        return status, error
+
     if error:
         print(
             f"{icons.warning} Mirroring error ({error.get('errorCode')}): {error.get('message')}"
         )
 
-    return response.get("status")
+    return status
 
 
 @log
@@ -133,7 +144,15 @@ def get_tables_mirroring_status(
 
     if rows:
         df = pd.DataFrame(rows, columns=list(columns.keys()))
-        _update_dataframe_datatypes(dataframe=df, column_map=columns)
+        # Error columns are excluded so that tables without an error keep a null value instead of the string 'None'.
+        _update_dataframe_datatypes(
+            dataframe=df,
+            column_map={
+                k: v
+                for k, v in columns.items()
+                if k not in ["Error Code", "Error Message"]
+            },
+        )
 
     return df
 
