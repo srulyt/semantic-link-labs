@@ -199,7 +199,7 @@ def create_domain(
     description: Optional[str] = None,
     parent_domain: Optional[str | UUID] = None,
     **kwargs,
-):
+) -> UUID:
     """
     Creates a new domain.
 
@@ -215,6 +215,11 @@ def create_domain(
         The domain description.
     parent_domain : str | uuid.UUID, default=None
         The parent domain name or ID.
+
+    Returns
+    -------
+    uuid.UUID
+        The ID of the created domain.
     """
 
     if "parent_domain_name" in kwargs:
@@ -233,7 +238,7 @@ def create_domain(
     if parent_domain is not None:
         payload["parentDomainId"] = parent_domain_id
 
-    _base_api(
+    response = _base_api(
         request="/v1/admin/domains",
         method="post",
         payload=payload,
@@ -242,6 +247,8 @@ def create_domain(
     )
 
     print(f"{icons.green_dot} The '{domain_name}' domain has been created.")
+
+    return response.json().get("id")
 
 
 @log
@@ -509,7 +516,8 @@ def unassign_all_domain_workspaces(domain: str | UUID):
 @log
 def unassign_domain_workspaces(
     domain: str | UUID,
-    workspace_names: str | List[str],
+    workspace: Optional[str | UUID | List[str | UUID]] = None,
+    **kwargs,
 ):
     """
     Unassigns workspaces from the specified domain by workspace.
@@ -522,33 +530,47 @@ def unassign_domain_workspaces(
     ----------
     domain : str | uuid.UUID
         The domain name or ID.
-    workspace_names : str | typing.List[str]
-        The Fabric workspace(s).
+    workspace : str | uuid.UUID | typing.List[str | uuid.UUID]
+        The Fabric workspace name(s) or ID(s).
     """
+
+    if "workspace_names" in kwargs:
+        workspace = kwargs["workspace_names"]
+        print(
+            f"{icons.warning} The 'workspace_names' parameter is deprecated. Please use 'workspace' instead."
+        )
+
+    if workspace is None:
+        raise ValueError(f"{icons.red_dot} Please provide a workspace.")
 
     domain_id = resolve_domain_id(domain)
 
-    if isinstance(workspace_names, str):
-        workspace_names = [workspace_names]
+    if isinstance(workspace, (str, UUID)):
+        workspace = [workspace]
 
-    dfW = list_workspaces()
+    workspace_ids = [str(w) for w in workspace if _is_valid_uuid(str(w))]
+    workspace_names = [w for w in workspace if not _is_valid_uuid(str(w))]
 
-    # Check for invalid capacities
-    invalid_workspaces = [
-        name for name in workspace_names if name not in dfW["Name"].values
-    ]
+    workspace_list = list(workspace_ids)
+    if workspace_names:
+        dfW = list_workspaces()
 
-    if len(invalid_workspaces) == 1:
-        raise ValueError(
-            f"{icons.red_dot} The {invalid_workspaces} workspace is not valid."
-        )
-    elif len(invalid_workspaces) > 1:
-        raise ValueError(
-            f"{icons.red_dot} The {invalid_workspaces} workspaces are not valid."
-        )
+        # Check for invalid workspaces
+        invalid_workspaces = [
+            name for name in workspace_names if name not in dfW["Name"].values
+        ]
 
-    dfW_filt = dfW[dfW["Name"].isin(workspace_names)]
-    workspace_list = list(dfW_filt["Id"])
+        if len(invalid_workspaces) == 1:
+            raise ValueError(
+                f"{icons.red_dot} The {invalid_workspaces} workspace is not valid."
+            )
+        elif len(invalid_workspaces) > 1:
+            raise ValueError(
+                f"{icons.red_dot} The {invalid_workspaces} workspaces are not valid."
+            )
+
+        dfW_filt = dfW[dfW["Name"].isin(workspace_names)]
+        workspace_list.extend(list(dfW_filt["Id"]))
 
     payload = {"workspacesIds": workspace_list}
 
@@ -560,7 +582,7 @@ def unassign_domain_workspaces(
     )
 
     print(
-        f"{icons.green_dot} The {workspace_names} workspaces assigned to the '{domain}' domain have been unassigned."
+        f"{icons.green_dot} The {workspace} workspaces assigned to the '{domain}' domain have been unassigned."
     )
 
 
