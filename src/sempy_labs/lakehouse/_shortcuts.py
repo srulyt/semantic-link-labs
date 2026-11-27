@@ -22,6 +22,31 @@ SHORTCUT_CONFLICT_POLICIES = (
     "OverwriteOnly",
 )
 
+# Maps the accepted (case-insensitive) 'source' values of create_shortcut to the API target property name.
+_EXTERNAL_SHORTCUT_SOURCES = {
+    "adlsgen2": "adlsGen2",
+    "amazons3": "amazonS3",
+    "azureblobstorage": "azureBlobStorage",
+    "dataverse": "dataverse",
+    "googlecloudstorage": "googleCloudStorage",
+    "onedrivesharepoint": "oneDriveSharePoint",
+    "s3compatible": "s3Compatible",
+}
+
+_EXTERNAL_SHORTCUT_SOURCE_TITLES = {
+    "adlsGen2": "ADLS Gen2",
+    "amazonS3": "Amazon S3",
+    "azureBlobStorage": "Azure Blob Storage",
+    "dataverse": "Dataverse",
+    "googleCloudStorage": "Google Cloud Storage",
+    "oneDriveSharePoint": "OneDrive/SharePoint",
+    "s3Compatible": "S3 Compatible",
+}
+
+# OneLake does not allow '%' or '+' in shortcut names (https://learn.microsoft.com/fabric/onelake/onelake-shortcuts#limitations-and-considerations);
+# path separators would be interpreted as part of the shortcut path.
+_INVALID_SHORTCUT_NAME_CHARACTERS = ("%", "+", "/", "\\")
+
 
 @log
 def create_shortcut_onelake(
@@ -175,74 +200,159 @@ def create_shortcut_onelake(
     )
 
 
+@log
 def create_shortcut(
     shortcut_name: str,
-    location: str,
-    subpath: str,
-    source: str,
-    connection_id: str,
-    lakehouse: Optional[str] = None,
-    workspace: Optional[str] = None,
-):
+    location: Optional[str] = None,
+    subpath: Optional[str] = None,
+    source: Optional[str] = None,
+    connection_id: Optional[str | UUID] = None,
+    lakehouse: Optional[str | UUID] = None,
+    workspace: Optional[str | UUID] = None,
+    path: str = "Tables",
+    shortcut_conflict_policy: Optional[str] = None,
+    target_properties: Optional[dict] = None,
+    validate_name: bool = False,
+) -> dict:
     """
-    Creates a `shortcut <https://learn.microsoft.com/fabric/onelake/onelake-shortcuts>`_ to an ADLS Gen2 or Amazon S3 source.
+    Creates a `shortcut <https://learn.microsoft.com/fabric/onelake/onelake-shortcuts>`_ to an external source
+    (ADLS Gen2, Amazon S3, Azure Blob Storage, Dataverse, Google Cloud Storage, OneDrive/SharePoint or S3 compatible).
+
+    This is a wrapper function for the following API: `OneLake Shortcuts - Create Shortcut <https://learn.microsoft.com/rest/api/fabric/core/onelake-shortcuts/create-shortcut>`_.
+
+    Service Principal Authentication is supported (see `here <https://github.com/microsoft/semantic-link-labs/blob/main/notebooks/Service%20Principal.ipynb>`_ for examples).
 
     Parameters
     ----------
     shortcut_name : str
-    location : str
-    subpath : str
+        The name of the shortcut.
+    location : str, default=None
+        The location (URL) of the target, e.g. 'https://contosoadlsaccount.dfs.core.windows.net'.
+        Required for all sources except 'dataverse'.
+    subpath : str, default=None
+        The container and subfolder of the target, e.g. '/mycontainer/data/ContosoProducts'.
+        Required for all sources except 'dataverse'.
     source : str
-    connection_id: str
-    lakehouse : str
-        The Fabric lakehouse in which the shortcut will be created.
-    workspace : str, default=None
-        The name of the Fabric workspace in which the shortcut will be created.
+        The target source type. Valid options (case-insensitive): 'adlsGen2', 'amazonS3', 'azureBlobStorage',
+        'dataverse', 'googleCloudStorage', 'oneDriveSharePoint', 's3Compatible'.
+    connection_id: str | uuid.UUID
+        The ID of the cloud connection used by the shortcut to connect to the target.
+    lakehouse : str | uuid.UUID, default=None
+        The Fabric lakehouse name or ID in which the shortcut will be created.
+        Defaults to None which resolves to the lakehouse attached to the notebook.
+    workspace : str | uuid.UUID, default=None
+        The name or ID of the Fabric workspace in which the shortcut will be created.
         Defaults to None which resolves to the workspace of the attached lakehouse
         or if no lakehouse attached, resolves to the workspace of the notebook.
+    path : str, default="Tables"
+        The full path where the shortcut is created, including either "Files" or "Tables". Examples: Tables; Files/FolderName/SubFolderName.
+    shortcut_conflict_policy : str, default=None
+        When provided, it defines the action to take when a shortcut with the same name and path already exists.
+        Valid options: 'Abort', 'GenerateUniqueName', 'CreateOrOverwrite', 'OverwriteOnly'. The API default is 'Abort'.
+    target_properties : dict, default=None
+        Additional properties for the target, merged into the target definition. For example,
+        {"bucket": "my-bucket"} for 's3Compatible' or
+        {"environmentDomain": "https://contoso.crm.dynamics.com", "tableName": "account", "deltaLakeFolder": "..."} for 'dataverse'.
+    validate_name : bool, default=False
+        If False (the default, for backward compatibility), spaces are removed from the shortcut name.
+        If True, the shortcut name is used as provided and is validated instead: a ValueError is raised if it is empty,
+        contains '%', '+', '/' or '\\', or contains spaces while the shortcut is created in the 'Tables' folder
+        (OneLake does not recognize such shortcuts as Delta tables).
+
+    Returns
+    -------
+    dict
+        The created shortcut, as returned by the API.
     """
 
-    source_titles = {"adlsGen2": "ADLS Gen2", "amazonS3": "Amazon S3"}
-
-    sourceValues = list(source_titles.keys())
-
-    if source not in sourceValues:
+    if source is None or connection_id is None:
         raise ValueError(
-            f"{icons.red_dot} The 'source' parameter must be one of these values: {sourceValues}."
+            f"{icons.red_dot} The 'source' and 'connection_id' parameters are required."
         )
 
-    sourceTitle = source_titles[source]
+    target_type = _EXTERNAL_SHORTCUT_SOURCES.get(source.lower())
+    if target_type is None:
+        raise ValueError(
+            f"{icons.red_dot} The 'source' parameter must be one of these values: {list(_EXTERNAL_SHORTCUT_SOURCES.values())}."
+        )
+
+    if target_type != "dataverse" and (location is None or subpath is None):
+        raise ValueError(
+            f"{icons.red_dot} The 'location' and 'subpath' parameters are required for the '{source}' source."
+        )
+
+    if not (path.startswith("Files") or path.startswith("Tables")):
+        raise ValueError(
+            f"{icons.red_dot} The 'path' parameter must start with either 'Files' or 'Tables'."
+        )
+
+    if (
+        shortcut_conflict_policy
+        and shortcut_conflict_policy not in SHORTCUT_CONFLICT_POLICIES
+    ):
+        raise ValueError(
+            f"{icons.red_dot} The 'shortcut_conflict_policy' parameter must be one of the following strings: {SHORTCUT_CONFLICT_POLICIES}."
+        )
+
+    if validate_name:
+        actual_shortcut_name = shortcut_name
+        if not actual_shortcut_name or any(
+            c in actual_shortcut_name for c in _INVALID_SHORTCUT_NAME_CHARACTERS
+        ):
+            raise ValueError(
+                f"{icons.red_dot} The '{shortcut_name}' shortcut name is invalid. It must not be empty or contain any of these characters: {list(_INVALID_SHORTCUT_NAME_CHARACTERS)}."
+            )
+        if path.startswith("Tables") and " " in actual_shortcut_name:
+            raise ValueError(
+                f"{icons.red_dot} The '{shortcut_name}' shortcut name contains spaces, which are not supported for shortcuts in the 'Tables' folder."
+            )
+    else:
+        actual_shortcut_name = shortcut_name.replace(" ", "")
 
     workspace_name, workspace_id = resolve_workspace_name_and_id(workspace)
     lakehouse_name, lakehouse_id = resolve_lakehouse_name_and_id(
         lakehouse=lakehouse, workspace=workspace_id
     )
 
-    shortcutActualName = shortcut_name.replace(" ", "")
+    target = {"connectionId": str(connection_id)}
+    if location is not None:
+        target["location"] = location
+    if subpath is not None:
+        target["subpath"] = subpath
+    if target_properties:
+        target.update(target_properties)
 
     payload = {
-        "path": "Tables",
-        "name": shortcutActualName,
-        "target": {
-            source: {
-                "location": location,
-                "subpath": subpath,
-                "connectionId": connection_id,
-            }
-        },
+        "path": path,
+        "name": actual_shortcut_name,
+        "target": {target_type: target},
     }
 
-    _base_api(
-        request=f"/v1/workspaces/{workspace_id}/items/{lakehouse_id}/shortcuts",
+    url = f"/v1/workspaces/{workspace_id}/items/{lakehouse_id}/shortcuts"
+    if shortcut_conflict_policy:
+        url += f"?shortcutConflictPolicy={shortcut_conflict_policy}"
+
+    response = _base_api(
+        request=url,
         method="post",
         payload=payload,
-        status_codes=201,
+        status_codes=[200, 201],
         client="fabric_sp",
     )
-    print(
-        f"{icons.green_dot} The shortcut '{shortcutActualName}' was created in the '{lakehouse_name}' lakehouse within"
-        f" the '{workspace_name}' workspace. It is based on the '{subpath}' table in '{sourceTitle}'."
+
+    result = response.json()
+    source_title = _EXTERNAL_SHORTCUT_SOURCE_TITLES[target_type]
+    target_description = (
+        f"the '{subpath}' path in {source_title}"
+        if subpath is not None
+        else source_title
     )
+    print(
+        f"{icons.green_dot} The shortcut '{result.get('name', actual_shortcut_name)}' was created in the '{lakehouse_name}' lakehouse within"
+        f" the '{workspace_name}' workspace. It is based on {target_description}."
+    )
+
+    return result
 
 
 @log
@@ -397,9 +507,11 @@ def list_shortcuts(
     sources = {
         "AdlsGen2": "adlsGen2",
         "AmazonS3": "amazonS3",
+        "AzureBlobStorage": "azureBlobStorage",
         "Dataverse": "dataverse",
         "ExternalDataShare": "externalDataShare",
         "GoogleCloudStorage": "googleCloudStorage",
+        "OneDriveSharePoint": "oneDriveSharePoint",
         "OneLake": "oneLake",
         "S3Compatible": "s3Compatible",
     }
@@ -452,7 +564,7 @@ def list_shortcuts(
                     "Source Item Id": source_item_id,
                     "Source Item Name": source_item_name,
                     "Source Item Type": source_item_type,
-                    "OneLake Path": tgt.get(sources.get("oneLake"), {}).get("path"),
+                    "OneLake Path": tgt.get(sources.get("OneLake"), {}).get("path"),
                     "Connection Id": connection_id,
                     "Location": location,
                     "Bucket": bucket,
