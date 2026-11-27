@@ -26,11 +26,15 @@ def list_tags() -> pd.DataFrame:
     -------
     pandas.DataFrame
         A pandas dataframe showing a list of all the tenant's tags.
+        The 'Scope Type' column shows whether the tag is a 'Tenant' or 'Domain' tag and
+        the 'Domain Id' column shows the domain of a domain-scoped tag.
     """
 
     columns = {
         "Tag Name": "string",
         "Tag Id": "string",
+        "Scope Type": "string",
+        "Domain Id": "string",
     }
     df = _create_dataframe(columns=columns)
 
@@ -43,16 +47,25 @@ def list_tags() -> pd.DataFrame:
     rows = []
     for r in responses:
         for v in r.get("value", []):
+            scope = v.get("scope") or {}
             rows.append(
                 {
                     "Tag Name": v.get("displayName"),
                     "Tag Id": v.get("id"),
+                    "Scope Type": scope.get("type"),
+                    "Domain Id": scope.get("domainId"),
                 }
             )
 
     if rows:
         df = pd.DataFrame(rows, columns=list(columns.keys()))
-        _update_dataframe_datatypes(dataframe=df, column_map=columns)
+        # Scope columns are excluded so that missing values stay null instead of the string 'None'.
+        _update_dataframe_datatypes(
+            dataframe=df,
+            column_map={
+                k: v for k, v in columns.items() if k not in ["Scope Type", "Domain Id"]
+            },
+        )
 
     return df
 
