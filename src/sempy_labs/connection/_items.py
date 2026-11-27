@@ -138,6 +138,93 @@ def list_connection_role_assignments(connection: str | UUID) -> pd.DataFrame:
     return df
 
 
+_CONNECTION_COLUMNS = {
+    "Connection Id": "string",
+    "Connection Name": "string",
+    "Gateway Id": "string",
+    "Connectivity Type": "string",
+    "Connection Path": "string",
+    "Connection Type": "string",
+    "Privacy Level": "string",
+    "Credential Type": "string",
+    "Single Sign On Type": "string",
+    "Connection Encryption": "string",
+    "Skip Test Connection": "bool",
+}
+
+
+def _connection_row(i: dict) -> dict:
+
+    connection_details = i.get("connectionDetails", {})
+    credential_details = i.get("credentialDetails", {})
+
+    return {
+        "Connection Id": i.get("id"),
+        "Connection Name": i.get("displayName"),
+        "Gateway Id": i.get("gatewayId"),
+        "Connectivity Type": i.get("connectivityType"),
+        "Connection Path": connection_details.get("path"),
+        "Connection Type": connection_details.get("type"),
+        "Privacy Level": i.get("privacyLevel"),
+        "Credential Type": (
+            credential_details.get("credentialType") if credential_details else None
+        ),
+        "Single Sign On Type": (
+            credential_details.get("singleSignOnType") if credential_details else None
+        ),
+        "Connection Encryption": (
+            credential_details.get("connectionEncryption")
+            if credential_details
+            else None
+        ),
+        "Skip Test Connection": (
+            credential_details.get("skipTestConnection") if credential_details else None
+        ),
+    }
+
+
+@log
+def get_connection(
+    connection: str | UUID, return_dataframe: bool = True
+) -> pd.DataFrame | dict:
+    """
+    Gets a connection by name or ID.
+
+    This is a wrapper function for the following API: `Connections - Get Connection <https://learn.microsoft.com/rest/api/fabric/core/connections/get-connection>`_.
+
+    Service Principal Authentication is supported (see `here <https://github.com/microsoft/semantic-link-labs/blob/main/notebooks/Service%20Principal.ipynb>`_ for examples).
+
+    Parameters
+    ----------
+    connection : str | uuid.UUID
+        The connection name or ID.
+    return_dataframe : bool, default=True
+        If True, returns a single-row pandas dataframe with the same columns as :func:`list_connections`.
+        If False, returns the connection as returned by the API.
+
+    Returns
+    -------
+    pandas.DataFrame | dict
+        The connection.
+    """
+
+    connection_id = resolve_connection_id(connection)
+
+    response = _base_api(
+        request=f"/v1/connections/{connection_id}", client="fabric_sp"
+    ).json()
+
+    if not return_dataframe:
+        return response
+
+    df = pd.DataFrame(
+        [_connection_row(response)], columns=list(_CONNECTION_COLUMNS.keys())
+    )
+    _update_dataframe_datatypes(dataframe=df, column_map=_CONNECTION_COLUMNS)
+
+    return df
+
+
 @log
 def list_connections() -> pd.DataFrame:
     """
@@ -151,19 +238,7 @@ def list_connections() -> pd.DataFrame:
         A pandas dataframe showing all available connections.
     """
 
-    columns = {
-        "Connection Id": "string",
-        "Connection Name": "string",
-        "Gateway Id": "string",
-        "Connectivity Type": "string",
-        "Connection Path": "string",
-        "Connection Type": "string",
-        "Privacy Level": "string",
-        "Credential Type": "string",
-        "Single Sign On Type": "string",
-        "Connection Encryption": "string",
-        "Skip Test Connection": "bool",
-    }
+    columns = _CONNECTION_COLUMNS
     df = _create_dataframe(columns=columns)
 
     responses = _base_api(
@@ -173,40 +248,7 @@ def list_connections() -> pd.DataFrame:
     rows = []
     for r in responses:
         for i in r.get("value", []):
-            connection_details = i.get("connectionDetails", {})
-            credential_details = i.get("credentialDetails", {})
-
-            rows.append(
-                {
-                    "Connection Id": i.get("id"),
-                    "Connection Name": i.get("displayName"),
-                    "Gateway Id": i.get("gatewayId"),
-                    "Connectivity Type": i.get("connectivityType"),
-                    "Connection Path": connection_details.get("path"),
-                    "Connection Type": connection_details.get("type"),
-                    "Privacy Level": i.get("privacyLevel"),
-                    "Credential Type": (
-                        credential_details.get("credentialType")
-                        if credential_details
-                        else None
-                    ),
-                    "Single Sign On Type": (
-                        credential_details.get("singleSignOnType")
-                        if credential_details
-                        else None
-                    ),
-                    "Connection Encryption": (
-                        credential_details.get("connectionEncryption")
-                        if credential_details
-                        else None
-                    ),
-                    "Skip Test Connection": (
-                        credential_details.get("skipTestConnection")
-                        if credential_details
-                        else None
-                    ),
-                }
-            )
+            rows.append(_connection_row(i))
 
     if rows:
         df = pd.DataFrame(rows, columns=list(columns.keys()))
