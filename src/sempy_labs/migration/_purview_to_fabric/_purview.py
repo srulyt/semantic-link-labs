@@ -7,6 +7,7 @@ empty listing is never confused with one that did not run (AC-03.2, AC-04.2).
 Payloads are preserved as received, minus secret values (FR-05, FR-36).
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -204,6 +205,24 @@ def is_lineage_process(entity: Dict[str, Any]) -> bool:
     return entity.get("typeName") == "Process" or (
         "inputs" in attributes and "outputs" in attributes
     )
+
+
+_GUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_FABRIC_ITEM_URL = re.compile(
+    rf"^https://app\.(?:fabric\.microsoft|powerbi)\.com/groups/{_GUID}/[A-Za-z]+/{_GUID}/?$",
+    re.IGNORECASE,
+)
+
+
+def is_fabric_item_process(entity: Dict[str, Any]) -> bool:
+    """A Process subtype that is itself a Fabric item (notebook, pipeline, Spark job).
+
+    Purview scans these Fabric items as Process types, but they are workspace
+    items whose description and tags migrate like any other matched asset.
+    """
+
+    qualified_name = _atlas_attr(entity.get("attributes") or {}, "qualifiedName")
+    return bool(_FABRIC_ITEM_URL.match(str(qualified_name or "")))
 
 
 def is_atlas_column(entity: Dict[str, Any]) -> bool:
@@ -507,7 +526,7 @@ class PurviewSource:
         attributes = item.get("attributes") or {}
         if is_atlas_column(item):
             object_type = "column"
-        elif is_lineage_process(item):
+        elif is_lineage_process(item) and not is_fabric_item_process(item):
             object_type = "lineage_process"
         else:
             object_type = "asset"

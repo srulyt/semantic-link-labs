@@ -163,7 +163,7 @@ def match_assets(
                     detail=f"The destination could not be verified ({error.kind})"
                     + (
                         f": {error.detail}"
-                        if error.kind == "denied" and error.detail
+                        if error.kind in ("denied", "unsupported") and error.detail
                         else "."
                     ),
                 )

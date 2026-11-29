@@ -276,6 +276,51 @@ def test_lineage_processes_and_blob_accounts_have_their_own_outcomes():
     assert {"Lineage processes", "Glossary categories (Data Map)"} <= capabilities
 
 
+def test_fabric_items_scanned_as_processes_are_matched_like_other_items(monkeypatch):
+    # Live: Purview scans Fabric notebooks, pipelines and Spark job definitions as
+    # Process subtypes (with inputs/outputs) whose qualified name is the item URL.
+    notebook_id = "44444444-0000-0000-0000-0000000000a1"
+    url = f"https://app.fabric.microsoft.com/groups/{fakes.WS_SALES}/synapsenotebooks/{notebook_id}"
+    shapes = fakes.live_shape_entities
+
+    def with_notebook():
+        entities = shapes()
+        notebook = fakes._entity(
+            "g-notebook", "fabric_synapse_notebook", "NB_Sales", url
+        )
+        notebook["attributes"].update(
+            {"description": "Prepares sales.", "inputs": [], "outputs": []}
+        )
+        entities["g-notebook"] = notebook
+        return entities
+
+    monkeypatch.setattr(fakes, "live_shape_entities", with_notebook)
+    fabric = fakes.FakeFabric()
+    fabric.items[fakes.WS_SALES].append(
+        {
+            "id": notebook_id,
+            "type": "Notebook",
+            "displayName": "NB_Sales",
+            "description": "",
+            "tags": [],
+        }
+    )
+    session, _ = fakes.make_session(
+        fabric=fabric, store=MemoryStateStore(), fabric_assets=True, live_shapes=True
+    )
+    session.connect()
+    snapshot = session.inventory()
+    objects = {o["source_id"]: o for o in _objects(session, snapshot)}
+    assert objects["g-notebook"]["object_type"] == "asset"
+    assert outcome_for(objects["g-notebook"])["disposition"] == "Execute"
+    assert objects["g-process"]["object_type"] == "lineage_process"
+    assert [
+        op["status"]
+        for op in session.plan()["operations"]
+        if op["kind"] == "set_item_description" and notebook_id in op["op_id"]
+    ] == ["ready"]
+
+
 # Landing ------------------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "layout,qualified_path,expected",
@@ -460,6 +505,29 @@ def test_a_protected_item_is_reported_as_protected_not_empty_or_a_crash():
         for o in plan["operations"]
         if fakes.ITEM_LH in o["op_id"] and o["status"] == "ready"
     ]
+
+
+def test_an_item_type_the_item_api_refuses_is_not_reported_as_a_permission_problem():
+    # Live: Get Item of a Power BI dashboard answers 403 FeatureNotAvailable.
+    def refused():
+        exc = RuntimeError(
+            '403 {"errorCode":"FeatureNotAvailable","message":"The feature is not available"}'
+        )
+        exc.status_code = 403
+        return classify_fabric_error(exc, False)
+
+    assert refused().kind == "unsupported"
+    fabric = fakes.FakeFabric()
+    fabric.fail["get_item"] = [refused for _ in range(50)]
+    session, _ = fakes.make_session(
+        fabric=fabric, store=MemoryStateStore(), fabric_assets=True
+    )
+    session.connect()
+    session.inventory()
+    match = next(m for m in session.plan()["matches"] if m["name"] == "lh_sales")
+    assert match["status"] == "unverified"
+    assert "does not support this item type" in match["detail"]
+    assert "denied" not in match["detail"]
 
 
 def _uncertain_tag_write():

@@ -37,7 +37,8 @@ class Unverifiable(Exception):
 class FabricOperationError(Exception):
     """A classified Fabric failure.
 
-    ``kind`` is one of ``"denied"`` (401/403), ``"throttled"`` (429, with
+    ``kind`` is one of ``"denied"`` (401/403), ``"unsupported"`` (the item API
+    refuses this item type), ``"throttled"`` (429, with
     ``retry_after`` seconds), ``"not_found"``, ``"conflict"``, ``"invalid"``,
     ``"uncertain"`` (timeout, transport error or 5xx on a write: the change may
     have been applied) or ``"failed"``.
@@ -63,6 +64,14 @@ def classify_fabric_error(exc: BaseException, write: bool) -> FabricOperationErr
     status = http_status_of(exc)
     detail = safe_detail(str(exc), 300)
     if status in (401, 403):
+        if "FeatureNotAvailable" in str(exc):
+            # Seen live: Get/Update Item refuse some item types (e.g. Dashboard).
+            return FabricOperationError(
+                "unsupported",
+                "The Fabric item API does not support this item type "
+                f"(FeatureNotAvailable). {detail}",
+                status,
+            )
         if "ItemHasProtectedLabel" in str(exc):
             # Seen live: items under a protected default label refuse API reads.
             detail = (
