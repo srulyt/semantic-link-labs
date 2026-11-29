@@ -440,7 +440,10 @@ _SOURCE_PATTERNS: List[Tuple[str, str]] = [
     (r"^azure_data_share|data_share", "Azure Data Share"),
     (r"^azure_mysql|database_for_mysql", "Azure Database for MySQL"),
     (r"^azure_postgresql|database_for_postgresql", "Azure Database for PostgreSQL"),
-    (r"databricks.*(unity|uc_)|unity_catalog", "Azure Databricks Unity Catalog"),
+    (
+        r"databricks.*(unity|uc_)|unity_catalog|^databricks_(metastore|catalog)$",
+        "Azure Databricks Unity Catalog",
+    ),
     (r"databricks", "Azure Databricks Hive Metastore"),
     (r"^azure_file|file_share", "Azure Files"),
     (r"machine_learning|^azure_ml|^aml_", "Azure Machine Learning"),
@@ -516,7 +519,22 @@ def source_for_type(
     for pattern, source in _HOST_SOURCES:
         if pattern.search(str(qualified_name)):
             return source
+    if by_type in _DATABRICKS_SOURCES and str(qualified_name).startswith(
+        "databricks://"
+    ):
+        # Unity Catalog scans name metastore/catalog/schema paths; Hive Metastore objects
+        # appear under the legacy ``hive_metastore`` catalog (or as hive types).
+        hive = "hive" in normalize_type(asset_type) or bool(
+            re.search(r"/(catalogs/)?hive_metastore(/|$)", str(qualified_name), re.I)
+        )
+        return _DATABRICKS_SOURCES[1] if hive else _DATABRICKS_SOURCES[0]
     return by_type
+
+
+_DATABRICKS_SOURCES = (
+    "Azure Databricks Unity Catalog",
+    "Azure Databricks Hive Metastore",
+)
 
 
 def _source_for_type_name(asset_type: Optional[str]) -> str:

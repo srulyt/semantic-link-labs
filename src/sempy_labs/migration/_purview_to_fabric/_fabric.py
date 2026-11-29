@@ -281,6 +281,12 @@ class FabricAdapter:
 
         raise NotImplementedError
 
+    def list_databricks_catalogs(self) -> List[Dict[str, Any]]:
+        """``{id, displayName, workspaceId, catalogName}`` of every visible mirrored
+        Azure Databricks catalog item (AC-07.2: existing representations are reused)."""
+
+        return []
+
     def get_mirror_definition(self, workspace_id: str, item_id: str) -> Dict[str, Any]:
         """The decoded ``mirroring.json`` part of a mirrored database."""
 
@@ -781,6 +787,41 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             )
         )
         return [str(t.get("name")) for r in responses for t in r.get("data", [])]
+
+    def list_databricks_catalogs(self):
+        from sempy_labs.mirrored_azure_databricks_catalog import (
+            list_mirrored_azure_databricks_catalogs,
+        )
+
+        if not hasattr(self, "_databricks_catalogs"):
+            self.find_items_by_name("")  # builds the item index once
+            workspaces = {
+                item["workspaceId"]
+                for items in self._item_index.values()
+                for item in items
+                if str(item.get("type")).lower() == "mirroredazuredatabrickscatalog"
+            }
+            found = []
+            for workspace_id in sorted(workspaces):
+                try:
+                    frame = self._call(
+                        lambda w=workspace_id: list_mirrored_azure_databricks_catalogs(
+                            workspace=w
+                        )
+                    )
+                except FabricOperationError:
+                    continue
+                found += [
+                    {
+                        "id": row["Mirrored Azure Databricks Catalog Id"],
+                        "displayName": row["Mirrored Azure Databricks Catalog Name"],
+                        "workspaceId": workspace_id,
+                        "catalogName": row["Catalog Name"],
+                    }
+                    for _, row in frame.iterrows()
+                ]
+            self._databricks_catalogs = found
+        return list(self._databricks_catalogs)
 
     def list_mirrored_databases(self, workspace_id):
         from sempy_labs.mirrored_database import list_mirrored_databases

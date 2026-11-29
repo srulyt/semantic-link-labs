@@ -338,6 +338,17 @@ def test_fabric_items_scanned_as_processes_are_matched_like_other_items(monkeypa
         ("schema_table", ["ERP", "SCM", "SUPPLIERS"], ("ERP", "SCM", "SUPPLIERS")),
         ("schema_table", ["FIN", "GL_BALANCES"], (None, "FIN", "GL_BALANCES")),
         ("db_schema_table", ["SalesDb", "dbo", "Orders"], ("SalesDb", "dbo", "Orders")),
+        # SQL Server names carry the instance: mssql://host/MSSQLSERVER/db/schema/table.
+        (
+            "instance_db_schema_table",
+            ["MSSQLSERVER", "SalesOLTP", "dbo", "Orders"],
+            ("SalesOLTP", "dbo", "Orders"),
+        ),
+        (
+            "instance_db_schema_table",
+            ["SalesOLTP", "dbo", "Orders"],
+            ("SalesOLTP", "dbo", "Orders"),
+        ),
     ],
 )
 def test_mirror_locations_follow_purview_qualified_name_layouts(
@@ -348,6 +359,107 @@ def test_mirror_locations_follow_purview_qualified_name_layouts(
 
 def _plan_ops(session):
     return {op["op_id"]: op for op in session.plan()["operations"]}
+
+
+def _session_with(monkeypatch, extra, fabric=None):
+    shapes = fakes.live_shape_entities
+
+    def entities():
+        found = shapes()
+        found.update(extra)
+        return found
+
+    monkeypatch.setattr(fakes, "live_shape_entities", entities)
+    session, _ = fakes.make_session(
+        fabric=fabric or fakes.FakeFabric(),
+        store=MemoryStateStore(),
+        fabric_assets=True,
+        live_shapes=True,
+    )
+    session.connect()
+    session.inventory()
+    return session
+
+
+def test_a_sql_server_database_is_mirrored_with_its_tables_not_its_instance(
+    monkeypatch,
+):
+    root = "mssql://sql01.contoso.local/MSSQLSERVER/SalesOLTP"
+    session = _session_with(
+        monkeypatch,
+        {
+            "g-sqlsrv-db": fakes._entity("g-sqlsrv-db", "mssql_db", "SalesOLTP", root),
+            "g-sqlsrv-t": fakes._entity(
+                "g-sqlsrv-t", "mssql_table", "Orders", f"{root}/dbo/Orders"
+            ),
+        },
+    )
+    mirrors = [
+        op
+        for op in session.plan()["operations"]
+        if op["kind"] == "create_mirror" and "sql01" in op["op_id"]
+    ]
+    assert [op["title"] for op in mirrors] == ["Mirror 'SalesOLTP' (SQL Server)"]
+    assert set(mirrors[0]["source_keys"]) == {
+        "data_map:asset:g-sqlsrv-db",
+        "data_map:asset:g-sqlsrv-t",
+    }
+    assert mirrors[0]["after"] == {"tables": ["dbo.Orders"]}
+
+
+def test_a_unity_catalog_catalog_reuses_its_existing_mirrored_catalog(monkeypatch):
+    item = "44444444-0000-0000-0000-0000000000c1"
+    fabric = fakes.FakeFabric()
+    fabric.items[fakes.WS_SALES].append(
+        {
+            "id": item,
+            "type": "MirroredAzureDatabricksCatalog",
+            "displayName": "Sales catalog",
+            "description": "",
+            "tags": [],
+        }
+    )
+    fabric.list_databricks_catalogs = lambda: [
+        {
+            "id": item,
+            "displayName": "Sales catalog",
+            "workspaceId": fakes.WS_SALES,
+            "catalogName": "P2F_Sales",
+        }
+    ]
+    metastore = "databricks://11111111-1111-1111-1111-111111111111"
+    session = _session_with(
+        monkeypatch,
+        {
+            "g-uc-sales": fakes._entity(
+                "g-uc-sales",
+                "databricks_catalog",
+                "p2f_sales",
+                f"{metastore}/catalogs/p2f_sales",
+            ),
+            "g-uc-ops": fakes._entity(
+                "g-uc-ops",
+                "databricks_catalog",
+                "p2f_ops",
+                f"{metastore}/catalogs/p2f_ops",
+            ),
+        },
+        fabric,
+    )
+    ops = _plan_ops(session)
+    reuse = ops["mirror|uc_catalog|data_map:asset:g-uc-sales"]
+    assert (reuse["kind"], reuse["status"]) == ("reuse_mirror", "ready")
+    assert reuse["destination"] == {"workspace_id": fakes.WS_SALES, "item_id": item}
+    assert "guided|data_map:asset:g-uc-sales" not in ops
+    assert ops["guided|data_map:asset:g-uc-ops"]["kind"] == "guided_landing"
+    session.approve([reuse["op_id"]])
+    session.execute()
+    assert session.state.get("tasks", reuse["op_id"])["status"] == "applied"
+    assert _plan_ops(session)[reuse["op_id"]]["status"] == "applied"
+    undo = session.plan_undo([reuse["op_id"]])["operations"]
+    # Someone else's catalog: undo keeps it and never deletes it.
+    assert [(op["kind"], op["status"]) for op in undo] == [("keep", "noop")]
+    assert any(i["id"] == item for i in fabric.items[fakes.WS_SALES])
 
 
 def test_mirrors_are_named_by_their_database():
@@ -733,6 +845,28 @@ def test_a_missing_lease_table_is_created_once_without_ddl(monkeypatch):
             "azure_sql_table",
             "mssql://srv.database.windows.net/db/dbo/t",
             "Azure SQL Database",
+        ),
+        # Live Unity Catalog scan types; Hive Metastore objects sit in hive_metastore.
+        (
+            "databricks_catalog",
+            "databricks://11111111-1111-1111-1111-111111111111/catalogs/sales",
+            "Azure Databricks Unity Catalog",
+        ),
+        ("databricks_catalog", None, "Azure Databricks Unity Catalog"),
+        (
+            "databricks_table",
+            "databricks://11111111-1111-1111-1111-111111111111/catalogs/sales/schemas/retail/tables/orders",
+            "Azure Databricks Unity Catalog",
+        ),
+        (
+            "databricks_table",
+            "databricks://w/catalogs/hive_metastore/schemas/fin/tables/gl",
+            "Azure Databricks Hive Metastore",
+        ),
+        (
+            "azure_databricks_table",
+            "databricks://adb-1.azuredatabricks.net/hive_metastore/default/sales",
+            "Azure Databricks Hive Metastore",
         ),
     ],
 )

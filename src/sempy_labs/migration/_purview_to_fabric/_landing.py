@@ -65,7 +65,7 @@ MIRROR_FAMILIES: Dict[str, Dict[str, Any]] = {
     },
     "SQL Server": {
         "type": "MSSQL",
-        "layout": "db_schema_table",
+        "layout": "instance_db_schema_table",
         "prereqs": [
             (
                 "version",
@@ -78,7 +78,7 @@ MIRROR_FAMILIES: Dict[str, Dict[str, Any]] = {
     },
     "SQL Server on Azure-Arc": {
         "type": "MSSQL",
-        "layout": "db_schema_table",
+        "layout": "instance_db_schema_table",
         "prereqs": [
             (
                 "engine",
@@ -171,6 +171,7 @@ _DATASPHERE = (
     "Set up SAP Datasphere replication into an ADLS landing zone; the Fabric-side SAP "
     "mirror follows only after the landing zone is verified."
 )
+DATABRICKS_UC = "Azure Databricks Unity Catalog"
 GUIDED_PATHS = {
     "Azure Data Explorer": "Create a Kusto database shortcut in a Real-Time Intelligence "
     "eventhouse to this database. It is a read-only database shortcut, not a OneLake file "
@@ -239,6 +240,11 @@ def mirror_location(
     """``(database, schema, table)`` of a table asset under a mirror layout."""
 
     segments = logical_segments(segments)
+    if layout == "instance_db_schema_table":
+        # SQL Server: mssql://<host>/<instance>/<database>/<schema>/<table>
+        if len(segments) >= 4:
+            return segments[-3], segments[-2], segments[-1]
+        layout = "db_schema_table"
     if layout == "schema_table" and len(segments) >= 3:
         # Oracle: oracle://<host>:<port>/<service>/<schema>/<table>
         return segments[-3], segments[-2], segments[-1]
@@ -493,6 +499,8 @@ class LandingPlanner:
                 self._collect(units, source, asset)
             elif source in SHORTCUT_FAMILIES:
                 storage.append((source, asset))
+            elif source == DATABRICKS_UC and self._plan_catalog_reuse(asset):
+                continue
             elif source in GUIDED_PATHS:
                 self._plan_guided(source, asset)
         for source, asset in shortcut_candidates(storage):
@@ -514,6 +522,76 @@ class LandingPlanner:
             requires="Done by a person outside this tool",
         )
 
+    def _plan_catalog_reuse(self, asset: Dict[str, Any]) -> bool:
+        """Record an existing mirrored Azure Databricks catalog for a Unity Catalog
+        catalog (spec source row: match existing catalog items; AC-07.2)."""
+
+        if not normalize_type(asset.get("source_type")).endswith("_catalog"):
+            return False
+        catalogs, _ = self.p._read(
+            "databricks_catalogs", self.p.fabric.list_databricks_catalogs
+        )
+        name = str(asset.get("name") or "").casefold()
+        existing = [
+            c for c in catalogs or [] if str(c.get("catalogName")).casefold() == name
+        ]
+        op_id = f"mirror|uc_catalog|{asset['object_key']}"
+        applied = self.p._applied_id(op_id)
+        if not existing and not applied:
+            return False
+        op = self._new_op(
+            op_id,
+            "reuse_mirror",
+            f"Reuse the mirrored catalog of '{asset.get('name')}' ({DATABRICKS_UC})",
+            source_keys=[asset["object_key"]],
+            source_label=f"{asset.get('name')} ({DATABRICKS_UC})",
+            landing={
+                "representation": "Mirrored Azure Databricks catalog",
+                "metadata": "catalog sync",
+            },
+        )
+        if applied:
+            recorded = dispatch_record(self.p._latest_applied_task(op_id)) or {}
+            op.update(
+                status=DONE,
+                destination=dict(recorded.get("destination") or {}, item_id=applied),
+                destination_label="Existing mirrored Azure Databricks catalog (reused)",
+            )
+            return True
+        op["choices"] = [
+            {
+                "value": c["id"],
+                "label": f"Reuse '{c['displayName']}' ({c['workspaceId']})",
+            }
+            for c in existing
+        ]
+        choice = self.p.decisions.get(op_id, "reuse")
+        if choice is None and len(existing) == 1:
+            choice = existing[0]["id"]
+        op["choice"], op["choice_aspect"] = choice, "reuse"
+        chosen = next((c for c in existing if c["id"] == choice), None)
+        op["warnings"].append(
+            "Matched on the catalog name: Fabric does not expose the Databricks metastore, "
+            "so confirm it is the same catalog before approving. Nothing is created or "
+            "changed; the reuse is only recorded."
+        )
+        if chosen is None:
+            _block(
+                op,
+                NEEDS_DECISION,
+                f"{len(existing)} mirrored catalogs are named '{asset.get('name')}'; "
+                "choose the one that represents this catalog.",
+            )
+            return True
+        op.update(
+            destination={
+                "workspace_id": chosen["workspaceId"],
+                "item_id": chosen["id"],
+            },
+            destination_label=f"Existing mirrored Azure Databricks catalog '{chosen['displayName']}'",
+        )
+        return True
+
     # -- mirrors (FR-22) --------------------------------------------------------------------------
     def _collect(self, units, source: str, asset: Dict[str, Any]) -> None:
         family = MIRROR_FAMILIES[source]
@@ -524,6 +602,8 @@ class LandingPlanner:
         kind = normalize_type(asset.get("source_type"))
         if re.search(r"(_db|_database)$", kind):
             names = logical_segments(segments)
+            if family["layout"] == "instance_db_schema_table" and len(names) >= 2:
+                names = names[1:]  # skip the instance segment
             database = names[0] if names else None
             unit = self._unit(units, family, source, host, database)
             unit["database_asset"] = asset
