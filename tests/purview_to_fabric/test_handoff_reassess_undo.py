@@ -274,6 +274,10 @@ def test_an_attestation_is_not_inherited_by_a_superseding_generation():
     assert op["attestation"] is None and op["status"] == "blocked"
     plan = session.decide(f"gen2|{WS}", "attest", True)
     op = next(o for o in plan["operations"] if o["op_id"] == f"gen2|{WS}")
+    # The workspace was moved in Fabric after the migration: overwriting needs a decision.
+    assert op["status"] == "excluded" and op["attestation"]
+    plan = session.decide(f"gen2|{WS}", "overwrite", True)
+    op = next(o for o in plan["operations"] if o["op_id"] == f"gen2|{WS}")
     assert op["status"] == "ready" and op["attestation"]
 
 

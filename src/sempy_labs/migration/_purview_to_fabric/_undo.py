@@ -796,6 +796,11 @@ class UndoPlanner:
                 "This shortcut replaced an existing one; restore the earlier target manually."
             )
             return
+        if (target.get("result") or {}).get("existing"):
+            # The shortcut was already there when the migration ran; it is never removed (NFR-06).
+            op.update(kind="keep", status=NOOP)
+            op["note"] = "The shortcut existed before the migration; it is kept."
+            return
         existing, error = self._read(
             f"shortcut|{dest['path']}/{dest['name']}",
             lambda: self.fabric.get_shortcut(

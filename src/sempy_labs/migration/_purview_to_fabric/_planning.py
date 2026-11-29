@@ -776,6 +776,8 @@ class Planner:
             if items_error is not None:
                 uncertain.append("the workspace's other items")
             else:
+                # Everything that moves is part of what is approved (AC-25.3, FR-12).
+                op["items"] = sorted(str(i.get("id")) for i in items)
                 # A lakehouse's (or mirrored database's) SQL analytics endpoint is a
                 # separate item with the same name; it is part of its parent, not an
                 # unrelated item (seen live).
@@ -1502,6 +1504,30 @@ class Planner:
                         "this would replace that later change."
                     )
             self._rename({op["op_id"]: new_id})
+            if (
+                status == contract.APPLIED
+                and op["status"] == READY
+                and effect_present(self.fabric, latest) is False
+            ):
+                # Someone changed it in Fabric after the migration: never overwrite that
+                # change without an explicit decision (FR-31, AC-12.x).
+                overwrite = self.decisions.get(new_id, "overwrite")
+                op["choices"] = [
+                    {"value": "keep", "label": "Keep the change made in Fabric"},
+                    {
+                        "value": "overwrite",
+                        "label": "Apply the migration's value again",
+                    },
+                ]
+                op["choice"] = "overwrite" if overwrite else "keep"
+                op["choice_aspect"] = "overwrite"
+                if not overwrite:
+                    op["status"] = EXCLUDED
+                    op["included"] = False
+                    op["blockers"].append(
+                        "This was changed in Fabric after the migration applied it; that change is "
+                        "kept unless you choose to apply the migration's value again."
+                    )
 
     # -- assignment, waves and priorities (FR-44, FR-52, FR-53) -------------------------------
     def _org_record(self, subject: str, aspect: str) -> Optional[Dict[str, Any]]:
