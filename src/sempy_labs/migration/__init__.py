@@ -21,6 +21,9 @@ from ._refresh_calc_tables import (
 from ._direct_lake_to_import import (
     migrate_direct_lake_to_import,
 )
+from ._purview_to_fabric._widget import (
+    purview_to_fabric,
+)
 
 __all__ = [
     "create_pqt_file",
@@ -32,4 +35,5 @@ __all__ = [
     "migration_validation",
     "refresh_calc_tables",
     "migrate_direct_lake_to_import",
+    "purview_to_fabric",
 ]

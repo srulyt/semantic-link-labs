@@ -1,0 +1,426 @@
+"""The interactive tool: public entry point, UI source checks and the controller."""
+
+from inspect import signature
+from types import SimpleNamespace
+
+from sempy_labs.migration._purview_to_fabric import _widget
+from tests.purview_to_fabric import fakes
+from tests.purview_to_fabric.preview import build_preview
+
+
+def test_public_entry_point_is_exported_from_migration():
+    from sempy_labs.migration import purview_to_fabric
+
+    assert purview_to_fabric is _widget.purview_to_fabric
+    parameters = signature(purview_to_fabric).parameters
+    assert list(parameters) == [
+        "purview_account",
+        "workspace",
+        "lakehouse",
+        "migration_id",
+        "purview_credential",
+        "dark_mode",
+        "purview_auth",
+    ]
+    assert all(p.default is None for n, p in parameters.items() if n != "dark_mode")
+    assert parameters["dark_mode"].default is False
+
+
+def test_widget_sources_have_no_unresolved_templates():
+    assert "__I_" not in _widget._WIDGET_JS
+    assert "__SLLS_" not in _widget._WIDGET_JS
+    assert "__LIGHT_THEME__" not in _widget._WIDGET_CSS
+    assert "__DARK_THEME__" not in _widget._WIDGET_CSS
+    assert "export default { render };" in _widget._WIDGET_JS
+    assert "function createSearchSelect" in _widget._WIDGET_JS
+    assert "function sllsSetupFullscreen" in _widget._WIDGET_JS
+
+
+def test_widget_inserts_untrusted_values_only_through_escaping():
+    js = _widget._WIDGET_JS
+    # Values are rendered with esc(); nothing is evaluated or fetched.
+    assert "const esc = (v)" in js
+    for forbidden in (
+        "eval(",
+        "new Function",
+        "fetch(",
+        "XMLHttpRequest",
+        "window.open",
+    ):
+        assert forbidden not in js
+
+
+def _stand_in():
+    return SimpleNamespace(
+        form={},
+        workspaces=[],
+        lakehouses={},
+        picker_loading=False,
+        connection={},
+        preflight={},
+        snapshot={},
+        extractions=[],
+        coverage={},
+        snapshots=[],
+        events=[],
+        operations={},
+        report_md="",
+        diagnostics="",
+        progress={},
+        busy=False,
+        status={},
+        tab="connect",
+        plan={},
+        execution={},
+        history={},
+        undo={},
+        reassessment={},
+        landing={},
+        tasks={},
+        readiness={},
+        readiness_md="",
+        device_code={},
+    )
+
+
+def test_controller_plans_approves_and_executes_in_batches():
+    widget = _stand_in()
+    fabric = fakes.FakeFabric()
+
+    def factory(form):
+        session, _ = fakes.make_session(fabric=fabric, fabric_assets=True)
+        return session
+
+    controller = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    controller.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    controller.handle({"action": "inventory"})
+    controller.handle({"action": "plan"})
+    assert widget.plan["revision"] == 1 and widget.plan["operations"]
+    assert any(m["status"] == "ambiguous" for m in widget.plan["matches"])
+    assert fabric.writes == []
+
+    controller.handle(
+        {"action": "decide", "subject": "tag|pii", "aspect": "include", "value": False}
+    )
+    assert widget.plan["revision"] == 2
+    shown = {
+        op["op_id"]: op["fingerprint"]
+        for op in widget.plan["operations"]
+        if op["status"] == "ready" and op["included"]
+    }
+    stale = dict(shown, **{next(iter(shown)): "seen-before-a-change"})
+    controller.handle({"action": "approve", "fingerprints": stale})
+    assert "changed since you reviewed" in widget.status["message"]
+    controller.handle({"action": "approve", "fingerprints": shown})
+    assert any(op["approval"] == "approved" for op in widget.plan["operations"])
+    assert fabric.writes == []
+
+    controller.handle({"action": "execute"})
+    assert widget.tab == "execute"
+    batches = 1
+    while widget.execution.get("running"):
+        controller.handle({"action": "execute_continue"})
+        batches += 1
+    assert widget.execution["applied"] or batches > 1
+    applied = [op for op in widget.plan["operations"] if op["outcome"] == "applied"]
+    assert applied and all(op["approval"] is None for op in applied)
+    assert not any(w[0] == "create_tag" and w[1] == "pii" for w in fabric.writes)
+
+    controller.handle({"action": "cancel"})
+    assert (
+        widget.execution["stopped"] == "cancelled"
+        and "not reversed" in widget.status["message"]
+    )
+
+
+def test_tasks_tab_organizes_waves_and_runs_only_the_selected_wave():
+    widget = _stand_in()
+    fabric = fakes.FakeFabric()
+
+    def factory(form):
+        session, _ = fakes.make_session(fabric=fabric, fabric_assets=True)
+        return session
+
+    controller = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    controller.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    controller.handle({"action": "inventory"})
+    controller.handle({"action": "plan"})
+    domains = [
+        op["op_id"]
+        for op in widget.plan["operations"]
+        if op["kind"] == "create_domain" and op["status"] == "ready"
+    ]
+    assert "not access control" in widget.tasks["notice"]
+    controller.handle(
+        {"action": "organize", "op_ids": domains, "field": "wave", "wave": "Wave 1"}
+    )
+    controller.handle(
+        {
+            "action": "organize",
+            "op_ids": domains[:1],
+            "field": "assign",
+            "actor": "ren@contoso.com",
+        }
+    )
+    controller.handle(
+        {
+            "action": "organize",
+            "op_ids": domains[:1],
+            "field": "priority",
+            "level": "critical",
+            "rationale": "Finance",
+        }
+    )
+    rows = {op["op_id"]: op for op in widget.plan["operations"]}
+    assert rows[domains[0]]["assigned_actor"] == "ren@contoso.com"
+    assert rows[domains[0]]["priority"] == "critical"
+    assert rows[domains[0]]["priority_note"] == "Finance"
+    assert rows[domains[0]]["scope_name"] == "Tenant"
+    wave = {w["wave"]: w for w in widget.tasks["waves"]}["Wave 1"]
+    assert wave["priority"] == "critical" and wave["ready"] == len(domains)
+
+    fingerprints = {d: rows[d]["fingerprint"] for d in domains}
+    controller.handle(
+        {"action": "approve_wave", "wave": "Wave 1", "fingerprints": fingerprints}
+    )
+    assert {
+        op["op_id"] for op in widget.plan["operations"] if op["approval"] == "approved"
+    } == set(domains)
+    controller.handle({"action": "execute_wave", "wave": "Wave 1"})
+    while widget.execution.get("running"):
+        controller.handle({"action": "execute_continue"})
+    assert widget.tab == "tasks"
+    assert {w[0] for w in fabric.writes} == {"create_domain"}
+
+    controller.handle({"action": "readiness"})
+    assert widget.readiness["continuity"][0]["status"] == "unknown"
+    assert "not approval to retire Purview" in widget.readiness_md
+    controller.handle(
+        {
+            "action": "continuity",
+            "check": "labels",
+            "status": "confirmed",
+            "evidence": "Spot check",
+            "source": "Security team",
+        }
+    )
+    checks = {c["key"]: c for c in widget.readiness["continuity"]}
+    assert checks["labels"]["status"] == "confirmed"
+    assert "Spot check" in widget.readiness_md
+
+
+def test_history_tab_shows_provenance_and_runs_an_approved_undo():
+    widget = _stand_in()
+    fabric = fakes.FakeFabric()
+
+    def factory(form):
+        session, _ = fakes.make_session(fabric=fabric, fabric_assets=True)
+        return session
+
+    controller = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    controller.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    controller.handle({"action": "inventory"})
+    controller.handle({"action": "plan"})
+    workspace_op = next(
+        op
+        for op in widget.plan["operations"]
+        if op["kind"] == "assign_workspace_domain"
+    )
+    assert "'Sales EMEA'" in workspace_op["title"]  # names, not IDs
+    controller.handle({"action": "approve"})
+    controller.handle({"action": "execute"})
+    while widget.execution.get("running"):
+        controller.handle({"action": "execute_continue"})
+
+    rows = {r["task_id"]: r for r in widget.history["operations"]}
+    description = f"item_description|{fakes.WS_SALES}/{fakes.ITEM_LH}"
+    assert (
+        rows[description]["provenance"] == "original" and rows[description]["undoable"]
+    )
+    controller.handle({"action": "undo_plan", "task_ids": [description]})
+    undo_op = widget.undo["operations"][0]
+    assert undo_op["status"] == "ready" and undo_op["reverses"] == description
+    writes = len(fabric.writes)
+    controller.handle({"action": "undo_execute"})
+    assert len(fabric.writes) == writes  # nothing approved yet (AC-32.3)
+    controller.handle(
+        {
+            "action": "undo_approve",
+            "fingerprints": {undo_op["op_id"]: undo_op["fingerprint"]},
+        }
+    )
+    controller.handle({"action": "undo_execute"})
+    assert "1 reversed" in widget.status["message"]
+    rows = {r["task_id"]: r for r in widget.history["operations"]}
+    assert rows[description]["status"] == "reversed"
+    assert rows[description]["reversed_by"] == f"undo|{description}"
+    assert rows[f"undo|{description}"]["provenance"] == "undo"
+    assert rows[f"undo|{description}"]["link"] == description
+    assert any("reversed" in (t["what"] or "") for t in widget.history["timeline"])
+
+    controller.handle({"action": "reassess"})
+    assert widget.reassessment["snapshot_id"] and widget.tab == "history"
+
+
+def test_data_tab_records_guided_setup_and_reports_landing_readiness():
+    widget = _stand_in()
+    fabric = fakes.FakeFabric()
+
+    def factory(form):
+        session, _ = fakes.make_session(
+            fabric=fabric, fabric_assets=True, landing_assets=True
+        )
+        return session
+
+    controller = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    controller.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    controller.handle({"action": "inventory"})
+    controller.handle({"action": "plan"})
+    shortcut = "shortcut|data_map:asset:g-delta"
+    for aspect, value in (
+        ("connection", fakes.CONN_ADLS),
+        ("lakehouse", fakes.LAKEHOUSE_LANDING),
+    ):
+        controller.handle(
+            {"action": "decide", "subject": shortcut, "aspect": aspect, "value": value}
+        )
+    op = next(o for o in widget.plan["operations"] if o["op_id"] == shortcut)
+    assert op["status"] == "ready" and op["disclosures"] and op["inputs"]
+    mirror = next(o for o in widget.plan["operations"] if o["kind"] == "create_mirror")
+    assert mirror["checklist"] and not mirror["checklist"][0]["done"]
+    controller.handle(
+        {
+            "action": "decide",
+            "subject": mirror["op_id"],
+            "aspect": f"prereq:{mirror['checklist'][0]['key']}",
+            "value": True,
+        }
+    )
+    mirror = next(o for o in widget.plan["operations"] if o["op_id"] == mirror["op_id"])
+    assert mirror["checklist"][0]["done"]
+    controller.handle(
+        {"action": "approve", "fingerprints": {shortcut: op["fingerprint"]}}
+    )
+    controller.handle({"action": "execute"})
+    controller.handle({"action": "landing_readiness"})
+    rows = {r["task_id"]: r for r in widget.landing["rows"]}
+    assert rows[shortcut]["state"] == "ready"
+
+
+def _controller(widget, **options):
+    def factory(form):
+        session, _ = fakes.make_session(**options)
+        return session
+
+    return _widget.MigrationController(
+        widget, factory, lambda: [], lambda ws: [{"id": "lh", "name": "State"}]
+    )
+
+
+def test_controller_requires_an_account_and_a_state_lakehouse():
+    widget = _stand_in()
+    controller = _controller(widget)
+    controller.handle({"action": "connect", "form": {"lakehouse_id": "lh"}})
+    assert (
+        widget.status["kind"] == "error"
+        and "Purview account" in widget.status["message"]
+    )
+    controller.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": "contoso", "lakehouse_id": ""},
+        }
+    )
+    assert "lakehouse" in widget.status["message"]
+    assert widget.busy is False
+
+
+def test_controller_connects_runs_preflight_and_inventory():
+    widget = _stand_in()
+    controller = _controller(widget)
+    form = {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"}
+    controller.handle({"action": "connect", "form": form})
+    assert widget.connection["migration_id"]
+    assert widget.preflight["checks"]
+    assert widget.status["kind"] == "success"
+
+    progress_seen = []
+    original = controller.session.inventory
+
+    def inventory(progress=None):
+        return original(
+            progress=lambda c, t, e: (progress_seen.append(e), progress(c, t, e))
+        )
+
+    controller.session.inventory = inventory
+    controller.handle({"action": "inventory"})
+    assert progress_seen and progress_seen[-1] == "done"
+    assert widget.snapshot["status"] == "complete"
+    assert widget.coverage["by_disposition"]["Execute"] > 0
+    assert widget.tab == "inventory"
+    assert widget.progress == {}
+    assert "# Purview to Fabric migration report" in widget.report_md
+    assert widget.snapshots and widget.events
+
+
+def test_controller_reports_errors_without_leaking_secrets():
+    widget = _stand_in()
+
+    def factory(form):
+        raise RuntimeError(
+            "Key Vault said: client_secret=abc123 Bearer eyJabcdefgh.eyJabcdefgh.sig"
+        )
+
+    controller = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    controller.handle(
+        {"action": "connect", "form": {"purview_account": "x", "lakehouse_id": "lh"}}
+    )
+    assert widget.status["kind"] == "error"
+    assert "abc123" not in widget.status["message"]
+    assert "eyJabcdefgh" not in widget.status["message"]
+
+
+def test_controller_loads_lakehouses_per_workspace():
+    widget = _stand_in()
+    _controller(widget).handle({"action": "load_lakehouses", "workspace_id": "ws-9"})
+    assert widget.lakehouses == {"ws-9": [{"id": "lh", "name": "State"}]}
+
+
+def test_service_principal_context_is_reapplied_around_widget_actions():
+    from sempy_labs._authentication import token_provider
+
+    seen = []
+    service_principal = object()
+    handler = _widget._with_service_principal(
+        lambda data: seen.append(token_provider.get()), service_principal
+    )
+    handler({"action": "connect"})
+    assert seen == [service_principal]
+    assert token_provider.get() is None
+
+
+def test_offline_preview_renders_the_real_widget():
+    html = build_preview(start="inventory")
+    assert "Purview to Fabric migration - offline preview" in html
+    assert "createSearchSelect" in html
+    assert '"status": "complete"' in html

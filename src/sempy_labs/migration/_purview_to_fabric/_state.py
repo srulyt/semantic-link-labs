@@ -1,0 +1,674 @@
+"""Migration-state stores.
+
+All stores persist the same versioned contract (``_contract``):
+
+* :class:`LakehouseStateStore` - Delta tables in a Fabric lakehouse, written
+  with :func:`sempy_labs._helper_functions.save_as_delta_table`. Rows are only
+  ever appended, so every revision of every record stays in the history.
+* :class:`JsonFileStateStore` - one JSON document per migration in a local
+  folder, for running outside Fabric. Superseded revisions are kept in the
+  document's ``superseded`` section.
+* :class:`MemoryStateStore` - for tests and previews.
+"""
+
+import contextlib
+import copy
+import json
+import os
+import threading
+import time
+import uuid
+from typing import Any, Dict, List, Optional
+from uuid import UUID
+
+from sempy_labs.migration._purview_to_fabric._contract import (
+    COLLECTIONS,
+    CONTRACT_NAME,
+    CONTRACT_VERSION,
+    MigrationState,
+    StateCompatibilityError,
+    check_document,
+    utc_now,
+)
+
+
+class LeaseUnavailableError(Exception):
+    """Exclusive execution of an operation cannot be established (AC-14.3)."""
+
+
+def _lease(migration_id, op_id, owner, actor, now, ttl_seconds) -> Dict[str, Any]:
+    return {
+        "migration_id": migration_id,
+        "op_id": op_id,
+        "owner": owner,
+        "actor": actor,
+        "acquired_at": float(now),
+        "expires_at": float(now + ttl_seconds),
+    }
+
+
+@contextlib.contextmanager
+def _file_lock(path: str, timeout: float = 30.0, stale_after: float = 120.0):
+    """An exclusive lock file (``O_CREAT | O_EXCL``) held for a short critical section."""
+
+    deadline = time.time() + timeout
+    while True:
+        try:
+            handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(handle)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(path) > stale_after:
+                    os.remove(path)  # left behind by a crashed process
+                    continue
+            except OSError:
+                continue
+            if time.time() > deadline:
+                raise LeaseUnavailableError(
+                    f"The state lock '{path}' could not be acquired."
+                )
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def merge_documents(stored: Dict[str, Any], state: MigrationState) -> Dict[str, Any]:
+    """The stored document with this session's changed records applied.
+
+    Another session's newer revision is never overwritten by a stale copy:
+    only records changed in this session are written, and only when their
+    revision is not older than the stored one.
+    """
+
+    merged = state.to_document()
+    for name in COLLECTIONS:
+        by_id = {r["record_id"]: r for r in stored.get(name, []) if isinstance(r, dict)}
+        dirty = state.dirty_ids(name)
+        for record_id, ours in state.collections[name].items():
+            theirs = by_id.get(record_id)
+            if theirs is None or (
+                record_id in dirty
+                and int(ours.get("revision", 1)) >= int(theirs.get("revision", 1))
+            ):
+                by_id[record_id] = ours
+        merged[name] = [by_id[k] for k in sorted(by_id)]
+    superseded = {}
+    for source in (stored.get("superseded") or {}, merged.get("superseded") or {}):
+        for name, records in source.items():
+            bucket = superseded.setdefault(name, {})
+            for record in records:
+                bucket[(record.get("record_id"), record.get("revision"))] = record
+    if superseded:
+        merged["superseded"] = {
+            name: list(b.values()) for name, b in superseded.items()
+        }
+    return merged
+
+
+class StateStore:
+    """Interface of a migration-state store."""
+
+    description = "migration state"
+
+    def claim(
+        self,
+        migration_id: str,
+        op_id: str,
+        owner: str,
+        actor: Optional[str],
+        ttl_seconds: float = 900,
+    ) -> Dict[str, Any]:
+        """Claim exclusive execution of one operation (FR-14).
+
+        Returns the current lease holder; the claim succeeded only if its
+        ``owner`` is ``owner``. An expired lease can be taken over.
+
+        Raises
+        ------
+        LeaseUnavailableError
+            When the store cannot provide exclusive claims.
+        """
+
+        raise LeaseUnavailableError(
+            f"The {self.description} cannot coordinate execution."
+        )
+
+    def release(self, migration_id: str, op_id: str, owner: str) -> None:
+        """Release a lease held by ``owner``."""
+
+    def leases(self, migration_id: str) -> List[Dict[str, Any]]:
+        """Current leases of a migration."""
+
+        return []
+
+    def latest_record(
+        self, migration_id: str, collection: str, record_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """The latest saved revision of one record, read from the store."""
+
+        state = self.load(migration_id)
+        return state.get(collection, record_id) if state else None
+
+    def list_migrations(self) -> List[Dict[str, Any]]:
+        """Return the ``migration`` header record of every saved migration."""
+
+        raise NotImplementedError
+
+    def load(self, migration_id: str) -> Optional[MigrationState]:
+        """Load a migration, or None when it does not exist.
+
+        Raises
+        ------
+        StateCompatibilityError
+            When the saved state cannot be opened by this version.
+        """
+
+        raise NotImplementedError
+
+    def save(self, state: MigrationState) -> None:
+        """Persist the records changed since the last save."""
+
+        raise NotImplementedError
+
+
+class MemoryStateStore(StateStore):
+    """Keeps migration documents in memory."""
+
+    description = "in-memory state (not persisted)"
+
+    def __init__(self):
+        self.documents: Dict[str, Dict[str, Any]] = {}
+        self.saves = 0
+        self._leases: Dict[tuple, Dict[str, Any]] = {}
+        self._lock = threading.Lock()
+        # Tests set this to simulate unavailable storage (FR-37).
+        self.fail_saves = False
+
+    def claim(self, migration_id, op_id, owner, actor, ttl_seconds=900):
+        with self._lock:
+            now = time.time()
+            current = self._leases.get((migration_id, op_id))
+            if (
+                current is None
+                or current["owner"] == owner
+                or current["expires_at"] <= now
+            ):
+                current = _lease(migration_id, op_id, owner, actor, now, ttl_seconds)
+                self._leases[(migration_id, op_id)] = current
+            return dict(current)
+
+    def release(self, migration_id, op_id, owner):
+        with self._lock:
+            current = self._leases.get((migration_id, op_id))
+            if current is not None and current["owner"] == owner:
+                del self._leases[(migration_id, op_id)]
+
+    def leases(self, migration_id):
+        with self._lock:
+            return [dict(v) for (m, _), v in self._leases.items() if m == migration_id]
+
+    def list_migrations(self) -> List[Dict[str, Any]]:
+        return [
+            copy.deepcopy(doc["migration"][0])
+            for doc in self.documents.values()
+            if doc.get("migration")
+        ]
+
+    def load(self, migration_id: str) -> Optional[MigrationState]:
+        document = self.documents.get(migration_id)
+        if document is None:
+            return None
+        state = MigrationState(copy.deepcopy(document))
+        return state
+
+    def save(self, state: MigrationState) -> None:
+        if self.fail_saves:
+            raise OSError("The migration state store is unavailable.")
+        migration = state.migration
+        if migration is None:
+            raise ValueError(
+                "Cannot save a migration state without a migration record."
+            )
+        with self._lock:
+            stored = self.documents.get(migration["migration_id"])
+            document = merge_documents(stored, state) if stored else state.to_document()
+            self.documents[migration["migration_id"]] = copy.deepcopy(document)
+        state.mark_saved()
+        state.merge_from(document)
+        self.saves += 1
+
+
+class JsonFileStateStore(StateStore):
+    """Stores one JSON document per migration in a local folder.
+
+    Leases are lock files created with ``O_CREAT | O_EXCL``, which the local
+    file system makes atomic; an expired lease is taken over by atomically
+    renaming it away first, so only one taker can succeed.
+    """
+
+    def _lease_path(self, migration_id: str, op_id: str) -> str:
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(op_id))
+        return os.path.join(self.folder, f"{migration_id}.leases", f"{safe}.json")
+
+    def claim(self, migration_id, op_id, owner, actor, ttl_seconds=900):
+        path = self._lease_path(migration_id, op_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        for _ in range(3):
+            now = time.time()
+            lease = _lease(migration_id, op_id, owner, actor, now, ttl_seconds)
+            try:
+                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    with open(path, encoding="utf-8") as existing:
+                        current = json.load(existing)
+                except (OSError, ValueError):
+                    continue
+                if current.get("owner") == owner or current.get("expires_at", 0) > now:
+                    return current
+                # Take over an expired lease under a second exclusive lock, and only
+                # if the file still holds the expired lease just read: a fresh lease
+                # written meanwhile by another taker is never removed.
+                with _file_lock(path + ".takeover"):
+                    try:
+                        with open(path, encoding="utf-8") as existing:
+                            still = json.load(existing)
+                    except (OSError, ValueError):
+                        continue
+                    if (still.get("owner"), still.get("acquired_at")) == (
+                        current.get("owner"),
+                        current.get("acquired_at"),
+                    ):
+                        os.remove(path)
+                continue
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump(lease, stream)
+            return lease
+        raise LeaseUnavailableError(
+            f"Could not establish a lease for operation {op_id}."
+        )
+
+    def release(self, migration_id, op_id, owner):
+        path = self._lease_path(migration_id, op_id)
+        try:
+            with open(path, encoding="utf-8") as existing:
+                current = json.load(existing)
+        except (OSError, ValueError):
+            return
+        if current.get("owner") == owner:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def leases(self, migration_id):
+        folder = os.path.join(self.folder, f"{migration_id}.leases")
+        result = []
+        if os.path.isdir(folder):
+            for name in sorted(os.listdir(folder)):
+                if name.endswith(".json"):
+                    try:
+                        with open(os.path.join(folder, name), encoding="utf-8") as f:
+                            result.append(json.load(f))
+                    except (OSError, ValueError):
+                        continue
+        return result
+
+    def __init__(self, folder: str):
+        self.folder = folder
+        self.description = f"local folder '{folder}'"
+
+    def _path(self, migration_id: str) -> str:
+        safe = "".join(c for c in str(migration_id) if c.isalnum() or c in "-_")
+        return os.path.join(self.folder, f"{safe}.json")
+
+    def list_migrations(self) -> List[Dict[str, Any]]:
+        if not os.path.isdir(self.folder):
+            return []
+        result = []
+        for name in sorted(os.listdir(self.folder)):
+            if not name.endswith(".json") or ".v" in name:
+                continue
+            with open(os.path.join(self.folder, name), encoding="utf-8") as handle:
+                document = json.load(handle)
+            if document.get("migration"):
+                result.append(document["migration"][0])
+        return result
+
+    def load(self, migration_id: str) -> Optional[MigrationState]:
+        path = self._path(migration_id)
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, encoding="utf-8") as handle:
+                document = json.load(handle)
+        except ValueError as exc:
+            raise StateCompatibilityError(
+                f"The saved state at '{path}' is not valid JSON; it may be corrupted. "
+                "The file was left unchanged for recovery."
+            ) from exc
+        return MigrationState(document)
+
+    def save(self, state: MigrationState) -> None:
+        migration = state.migration
+        if migration is None:
+            raise ValueError(
+                "Cannot save a migration state without a migration record."
+            )
+        os.makedirs(self.folder, exist_ok=True)
+        path = self._path(migration["migration_id"])
+        with _file_lock(path + ".lock"):
+            stored = None
+            if state.upgraded_from is not None and os.path.exists(path):
+                # Keep the pre-upgrade document recoverable (AC-43.3).
+                backup = path[: -len(".json")] + f".v{state.upgraded_from}.json"
+                if not os.path.exists(backup):
+                    os.replace(path, backup)
+            elif os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    stored = json.load(handle)
+            document = merge_documents(stored, state) if stored else state.to_document()
+            temporary = path + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(document, ensure_ascii=False, indent=1, default=str)
+                )
+            os.replace(temporary, path)
+        state.mark_saved()
+        state.merge_from(document)
+
+
+# ---------------------------------------------------------------------------
+# Lakehouse (Delta) store
+# ---------------------------------------------------------------------------
+TABLE_PREFIX = "purview_migration_"
+_ROW_SCHEMA = {
+    "migration_id": "string",
+    "record_id": "string",
+    "revision": "long",
+    "contract_version": "long",
+    "saved_at": "string",
+    "record_json": "string",
+}
+
+
+def table_name(collection: str) -> str:
+    return f"{TABLE_PREFIX}{collection}"
+
+
+_LEASE_SCHEMA = (
+    "migration_id STRING, op_id STRING, owner STRING, actor STRING, "
+    "acquired_at DOUBLE, expires_at DOUBLE"
+)
+
+
+class LakehouseStateStore(StateStore):
+    """Stores migration state as append-only Delta tables in a lakehouse.
+
+    Each collection of the contract is one table
+    (``purview_migration_<collection>``) whose rows hold one revision of one
+    record as JSON plus its identity columns. Access to the state is governed
+    by the lakehouse's own permissions; sharing it shares no tokens.
+
+    Parameters
+    ----------
+    lakehouse : str | uuid.UUID
+        The lakehouse name or ID.
+    workspace : str | uuid.UUID, default=None
+        The workspace of the lakehouse.
+    """
+
+    def __init__(self, lakehouse: str | UUID, workspace: Optional[str | UUID] = None):
+        from sempy_labs._helper_functions import (
+            resolve_lakehouse_name_and_id,
+            resolve_workspace_name_and_id,
+        )
+
+        self.workspace_name, self.workspace_id = resolve_workspace_name_and_id(
+            workspace
+        )
+        self.lakehouse_name, self.lakehouse_id = resolve_lakehouse_name_and_id(
+            lakehouse=lakehouse, workspace=self.workspace_id
+        )
+        self.description = (
+            f"lakehouse '{self.lakehouse_name}' in workspace '{self.workspace_name}'"
+        )
+        self._schema: Optional[str] = None
+        self._lease_table_ready = False
+
+    def _path(self, collection: str) -> str:
+        from sempy_labs._helper_functions import create_abfss_path
+        from sempy_labs.lakehouse._schemas import is_schema_enabled
+
+        if self._schema is None:
+            # save_as_delta_table writes to 'dbo' in schema-enabled lakehouses.
+            self._schema = (
+                "dbo"
+                if is_schema_enabled(
+                    lakehouse=self.lakehouse_id, workspace=self.workspace_id
+                )
+                else ""
+            )
+        return create_abfss_path(
+            lakehouse_id=self.lakehouse_id,
+            lakehouse_workspace_id=self.workspace_id,
+            delta_table_name=table_name(collection),
+            schema=self._schema or None,
+        )
+
+    def _read_rows(
+        self, collection: str, migration_id: Optional[str]
+    ) -> List[Dict[str, Any]]:
+        import notebookutils
+        from sempy_labs._helper_functions import _read_delta_table
+
+        path = self._path(collection)
+        if not notebookutils.fs.exists(path):
+            return []
+        frame = _read_delta_table(path)
+        if hasattr(frame, "toPandas"):
+            if migration_id is not None:
+                frame = frame.filter(frame["migration_id"] == migration_id)
+            frame = frame.toPandas()
+        elif migration_id is not None:
+            frame = frame[frame["migration_id"] == migration_id]
+        return frame.to_dict(orient="records")
+
+    @staticmethod
+    def _latest(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        latest: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            current = latest.get(row["record_id"])
+            if current is None or (
+                int(row["revision"]),
+                str(row.get("saved_at") or ""),
+            ) > (
+                int(current["revision"]),
+                str(current.get("saved_at") or ""),
+            ):
+                latest[row["record_id"]] = row
+        records = []
+        for row in latest.values():
+            try:
+                records.append(json.loads(row["record_json"]))
+            except (TypeError, ValueError) as exc:
+                raise StateCompatibilityError(
+                    f"Record '{row['record_id']}' of the saved state is corrupted."
+                ) from exc
+        return records
+
+    def list_migrations(self) -> List[Dict[str, Any]]:
+        return self._latest(self._read_rows("migration", None))
+
+    def latest_record(self, migration_id, collection, record_id):
+        rows = [
+            r
+            for r in self._read_rows(collection, migration_id)
+            if r["record_id"] == record_id
+        ]
+        records = self._latest(rows)
+        return records[0] if records else None
+
+    # -- leases (Spark SQL MERGE) -------------------------------------------
+    def _spark(self):
+        from sempy_labs._helper_functions import _pure_python_notebook
+
+        if _pure_python_notebook():
+            raise LeaseUnavailableError(
+                "Coordinated execution needs a PySpark notebook: the lakehouse lease "
+                "relies on Delta MERGE conflict detection. Inventory and planning still "
+                "work in a pure Python notebook."
+            )
+        from delta.tables import DeltaTable
+        from sempy_labs._helper_functions import _create_spark_session
+
+        spark = _create_spark_session()
+        if self._lease_table_ready:
+            return spark
+        path = self._path("leases")
+        # Not SQL DDL: in a schema-enabled lakehouse "CREATE TABLE IF NOT EXISTS
+        # delta.`<path>`" fails once the table exists (SCHEMA_NOT_FOUND; seen live).
+        if not DeltaTable.isDeltaTable(spark, path):
+            try:
+                spark.createDataFrame([], _LEASE_SCHEMA).write.format("delta").mode(
+                    "ignore"
+                ).save(path)
+            except Exception:
+                # Another session may have created it at the same moment.
+                if not DeltaTable.isDeltaTable(spark, path):
+                    raise
+        self._lease_table_ready = True
+        return spark
+
+    def claim(self, migration_id, op_id, owner, actor, ttl_seconds=900):
+        """Claim through one Delta ``MERGE``.
+
+        Two sessions that MERGE the same operation concurrently both read the
+        matching rows; Delta's optimistic concurrency then fails one of the
+        commits, so at most one claim of a free or expired lease wins. The
+        holder is re-read afterwards and returned.
+        """
+
+        spark = self._spark()
+        path = self._path("leases")
+        now = time.time()
+        lease = _lease(migration_id, op_id, owner, actor, now, ttl_seconds)
+        view = f"p2f_lease_claim_{uuid.uuid4().hex}"
+        # Every value reaches Spark as data (a temp view or column literals), never
+        # as SQL text: operation IDs contain source names such as tag names.
+        spark.createDataFrame([lease]).createOrReplaceTempView(view)
+        try:
+            spark.sql(f"""MERGE INTO delta.`{path}` AS t USING {view} AS s
+                ON t.migration_id = s.migration_id AND t.op_id = s.op_id
+                WHEN MATCHED AND (t.owner = s.owner OR t.expires_at <= s.acquired_at)
+                    THEN UPDATE SET *
+                WHEN NOT MATCHED THEN INSERT *""")
+        except Exception as exc:
+            if "Concurrent" not in type(exc).__name__ and "Concurrent" not in str(exc):
+                raise LeaseUnavailableError(str(exc)) from exc
+        finally:
+            spark.catalog.dropTempView(view)
+        try:
+            from pyspark.sql.functions import col, lit
+
+            rows = (
+                spark.read.format("delta")
+                .load(path)
+                .filter(
+                    (col("migration_id") == lit(migration_id))
+                    & (col("op_id") == lit(op_id))
+                )
+                .collect()
+            )
+        except Exception as exc:
+            raise LeaseUnavailableError(str(exc)) from exc
+        if len(rows) != 1:
+            raise LeaseUnavailableError(
+                f"The lease of operation {op_id} is not unique."
+            )
+        return rows[0].asDict()
+
+    def release(self, migration_id, op_id, owner):
+        from delta.tables import DeltaTable
+        from pyspark.sql.functions import col, lit
+
+        spark = self._spark()
+        table = DeltaTable.forPath(spark, self._path("leases"))
+        condition = (
+            (col("migration_id") == lit(migration_id))
+            & (col("op_id") == lit(op_id))
+            & (col("owner") == lit(owner))
+        )
+        for _ in range(3):
+            try:
+                table.update(condition=condition, set={"expires_at": lit(0.0)})
+                return
+            except Exception as exc:
+                if "Concurrent" not in type(exc).__name__ and "Concurrent" not in str(
+                    exc
+                ):
+                    return  # the lease simply expires after its time-to-live
+                time.sleep(0.2)
+
+    def leases(self, migration_id):
+        return [
+            {
+                k: r[k]
+                for k in r
+                if k in ("op_id", "owner", "actor", "acquired_at", "expires_at")
+            }
+            for r in self._read_rows("leases", migration_id)
+        ]
+
+    def load(self, migration_id: str) -> Optional[MigrationState]:
+        document: Dict[str, Any] = {"contract": CONTRACT_NAME}
+        version = 0
+        for collection in COLLECTIONS:
+            rows = self._read_rows(collection, migration_id)
+            version = max([version] + [int(r["contract_version"]) for r in rows])
+            document[collection] = self._latest(rows)
+        if not document["migration"]:
+            return None
+        document["contract_version"] = version or CONTRACT_VERSION
+        check_document(document)
+        return MigrationState(document)
+
+    def save(self, state: MigrationState) -> None:
+        import pandas as pd
+        from sempy_labs._helper_functions import save_as_delta_table
+
+        migration = state.migration
+        if migration is None:
+            raise ValueError(
+                "Cannot save a migration state without a migration record."
+            )
+        saved_at = utc_now()
+        for collection, records in state.pending_records().items():
+            rows = [
+                {
+                    "migration_id": migration["migration_id"],
+                    "record_id": record["record_id"],
+                    "revision": int(record.get("revision", 1)),
+                    "contract_version": int(
+                        record.get("contract_version", CONTRACT_VERSION)
+                    ),
+                    "saved_at": saved_at,
+                    "record_json": json.dumps(record, ensure_ascii=False, default=str),
+                }
+                for record in records
+            ]
+            save_as_delta_table(
+                dataframe=pd.DataFrame(rows, columns=list(_ROW_SCHEMA)),
+                delta_table_name=table_name(collection),
+                write_mode="append",
+                schema=_ROW_SCHEMA,
+                lakehouse=self.lakehouse_id,
+                workspace=self.workspace_id,
+            )
+        state.mark_saved()

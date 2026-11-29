@@ -1,0 +1,1669 @@
+"""Migration engine: connect, preflight, inventory, coverage, planning and execution.
+
+:class:`MigrationSession` wires the injectable pieces together - a Purview
+source, a Fabric adapter and a state store - so the same engine runs inside a
+Fabric notebook and offline against fakes.
+"""
+
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+from sempy_labs.migration._purview_to_fabric import _contract as contract
+from sempy_labs.migration._purview_to_fabric._coverage import (
+    compute_coverage,
+    normalize_type,
+)
+from sempy_labs.migration._purview_to_fabric._delegation import (
+    CONTINUITY_CHECKS,
+    CONTINUITY_STATUSES,
+    continuity_subject,
+    readiness_markdown as render_readiness,
+    retirement_readiness as build_readiness,
+    wave_summaries,
+    work_view as build_work_view,
+)
+from sempy_labs.migration._purview_to_fabric._effects import (
+    applied_target,
+    effect_present,
+)
+from sempy_labs.migration._purview_to_fabric._execution import (
+    ExecutionControl,
+    Executor,
+    PersistenceError,
+)
+from sempy_labs.migration._purview_to_fabric._fabric import (
+    FabricAdapter,
+    FabricOperationError,
+    run_preflight,
+)
+from sempy_labs.migration._purview_to_fabric._http import PurviewClient
+from sempy_labs.migration._purview_to_fabric._landing import (
+    mirror_readiness,
+    shortcut_readiness,
+)
+from sempy_labs.migration._purview_to_fabric._matching import (
+    MATCHED,
+    UNVERIFIED,
+    match_assets,
+)
+from sempy_labs.migration._purview_to_fabric._planning import (
+    BLOCKED,
+    DONE,
+    NOOP,
+    PRIORITY_LEVELS,
+    READY,
+    Decisions,
+    Planner,
+    canonical_assets,
+    latest_applied,
+    split_generation,
+)
+from sempy_labs.migration._purview_to_fabric._purview import (
+    EXPERIENCE_LABELS,
+    ExtractionResult,
+    PurviewSource,
+)
+from sempy_labs.migration._purview_to_fabric._redaction import safe_detail
+from sempy_labs.migration._purview_to_fabric._report import build_report
+from sempy_labs.migration._purview_to_fabric._state import StateStore
+from sempy_labs.migration._purview_to_fabric._undo import UndoPlanner, undo_candidates
+
+# Operations only a Fabric administrator can perform; a denied administrator
+# preflight blocks them for the current actor (AC-30.3).
+_ADMIN_ONLY = {
+    "create_domain",
+    "set_item_label",
+    "delete_domain",
+}
+
+ProgressCallback = Callable[[int, int, str], None]
+
+
+class MigrationBlockedError(Exception):
+    """The migration cannot continue until the actor resolves an explained problem."""
+
+
+class MigrationSession:
+    """One actor's session on one Purview-to-Fabric migration.
+
+    Parameters
+    ----------
+    purview_account : str
+        The Purview account name.
+    store : StateStore
+        Where the migration state is persisted.
+    fabric : FabricAdapter
+        The Fabric side.
+    purview_token_provider : typing.Callable
+        ``provider(force_refresh=False) -> str``; may expose ``description``.
+    purview_http_session : typing.Any, default=None
+        HTTP session for Purview; defaults to ``requests.Session()``.
+    workspace : str, default=None
+        The migration workspace name or ID.
+    migration_id : str, default=None
+        Reopen this migration. By default the latest migration of the account
+        in the store is reopened, or a new one is created.
+    source_options : dict, default=None
+        Extra keyword arguments for :class:`PurviewSource`.
+    """
+
+    def __init__(
+        self,
+        purview_account: str,
+        store: StateStore,
+        fabric: FabricAdapter,
+        purview_token_provider: Callable[..., str],
+        purview_http_session: Any = None,
+        workspace: Optional[str] = None,
+        migration_id: Optional[str] = None,
+        source_options: Optional[Dict[str, Any]] = None,
+        purview_client: Optional[PurviewClient] = None,
+    ):
+        if not purview_account or not str(purview_account).strip():
+            raise ValueError("A Purview account name is required.")
+        self.purview_account = str(purview_account).strip()
+        self.store = store
+        self.fabric = fabric
+        self.token_provider = purview_token_provider
+        if purview_client is None:
+            if purview_http_session is None:
+                import requests
+
+                purview_http_session = requests.Session()
+            purview_client = PurviewClient(purview_http_session, purview_token_provider)
+        self.client = purview_client
+        self.source = PurviewSource(
+            self.client, self.purview_account, **(source_options or {})
+        )
+        self.workspace = workspace
+        self.requested_migration_id = migration_id
+        self.state: Optional[contract.MigrationState] = None
+        self.connection: Dict[str, Any] = {}
+        self.blocked_reason: Optional[str] = None
+        self.preflight_result: Optional[Dict[str, Any]] = None
+        # Identifies this session's leases; never persisted with credentials.
+        self.session_id = contract.new_id()
+        self.control = ExecutionControl()
+        self.label_calls: List[float] = []
+        self.persistence_error: Optional[str] = None
+        self.source_available = True
+        # approval_id -> {op_id: fingerprint} of approvals given in this session.
+        self._own_approvals: Dict[str, Dict[str, str]] = {}
+
+    # ------------------------------------------------------------------
+    # FR-01 Connect
+    # ------------------------------------------------------------------
+    def _actor_name(self) -> Optional[str]:
+        return (self.connection.get("actor") or {}).get("name")
+
+    def _find_migration(self) -> Optional[contract.MigrationState]:
+        if self.requested_migration_id:
+            return self.store.load(self.requested_migration_id)
+        candidates = [
+            m
+            for m in self.store.list_migrations()
+            if (m.get("source") or {}).get("purview_account", "").lower()
+            == self.purview_account.lower()
+        ]
+        if not candidates:
+            return None
+        latest = max(candidates, key=lambda m: m.get("created_at") or "")
+        return self.store.load(latest["migration_id"])
+
+    def connect(self) -> Dict[str, Any]:
+        """Establish an explicitly identified source, destination and state scope.
+
+        Returns the connection summary (tenant, source account, workspace,
+        actor, migration identifier). When the tenant or source does not match,
+        the summary carries ``blocked=True`` and an explanation (AC-01.2).
+        """
+
+        self.blocked_reason = None
+        self.persistence_error = None
+        fabric_tenant = self.fabric.tenant_id()
+        actor = self.fabric.actor() or {}
+        workspace_name, workspace_id = self.fabric.resolve_workspace(self.workspace)
+
+        purview_identity: Dict[str, Optional[str]] = {}
+        purview_error = None
+        purview_failure = None
+        try:
+            identity = getattr(self.token_provider, "identity", None)
+            if callable(identity):
+                purview_identity = identity()
+            else:
+                self.token_provider()
+        except Exception as exc:
+            purview_error = safe_detail(str(exc), 600)
+            purview_failure = getattr(exc, "reason", None)
+
+        problems: List[str] = []
+        purview_tenant = purview_identity.get("tenant_id")
+        if fabric_tenant and purview_tenant and purview_tenant != fabric_tenant:
+            problems.append(
+                f"The Purview identity belongs to tenant {purview_tenant} but Fabric is "
+                f"tenant {fabric_tenant}. Cross-tenant migration is not supported (A-01)."
+            )
+        purview_user = purview_identity.get("object_id")
+        if (
+            getattr(self.token_provider, "interactive_user", False)
+            and purview_user
+            and actor.get("object_id")
+            and purview_user != actor.get("object_id")
+        ):
+            # A person who signs in must be the same user as the Fabric session, so
+            # every read and change is attributed to one identity (AC-01.2).
+            problems.append(
+                f"You signed in to Purview as {purview_identity.get('name') or purview_user}, "
+                f"but this Fabric session runs as {actor.get('name') or actor.get('object_id')}. "
+                "Sign in to Purview with the same account."
+            )
+
+        state = None
+        try:
+            state = self._find_migration()
+        except contract.StateCompatibilityError as exc:
+            # AC-13.3 / AC-43.4: history that cannot be trusted blocks everything.
+            problems.append(
+                f"The saved migration state cannot be used: {exc} Export it for recovery; "
+                "nothing will be changed until a compatible state is available."
+            )
+        except Exception as exc:
+            # AC-47.1: the storage itself decides who may read the migration state.
+            problems.append(
+                f"The migration state in the {self.store.description} cannot be read with "
+                f"your access ({type(exc).__name__}: {safe_detail(str(exc), 200)}). Storage "
+                "permissions decide who may read it; ask its owner for access."
+            )
+        # AC-45.2: saved work opens without Purview access; only new source reads need it.
+        self.source_available = purview_error is None
+        if purview_error and (state is None or problems):
+            problems.append(
+                "A Purview access token could not be obtained "
+                f"({getattr(self.token_provider, 'description', 'token provider')}): "
+                f"{purview_error}"
+            )
+        if state is None and self.requested_migration_id:
+            problems.append(
+                f"Migration '{self.requested_migration_id}' was not found in the "
+                f"{self.store.description}."
+            )
+        if state is not None:
+            saved = state.migration or {}
+            saved_account = (saved.get("source") or {}).get("purview_account")
+            if saved_account and saved_account.lower() != self.purview_account.lower():
+                problems.append(
+                    f"Migration {saved.get('migration_id')} migrates Purview account "
+                    f"'{saved_account}', not '{self.purview_account}'."
+                )
+            if (
+                saved.get("tenant_id")
+                and fabric_tenant
+                and saved["tenant_id"] != fabric_tenant
+            ):
+                problems.append(
+                    f"Migration {saved.get('migration_id')} belongs to tenant "
+                    f"{saved['tenant_id']}, but this session is in tenant {fabric_tenant}."
+                )
+
+        if problems:
+            self.blocked_reason = " ".join(problems)
+        elif state is None:
+            state = contract.MigrationState()
+            state.put(
+                "migration",
+                contract.make_migration(
+                    tenant_id=fabric_tenant,
+                    purview_account=self.purview_account,
+                    workspace_id=workspace_id,
+                    workspace_name=workspace_name,
+                    actor=actor.get("name"),
+                ),
+            )
+            self.store.save(state)
+        self.state = None if problems else state
+
+        experiences: Dict[str, Any] = {}
+        if not problems and self.source_available:
+            experiences = self.source.detect()
+        migration = (self.state.migration if self.state else None) or {}
+        self.connection = {
+            "tenant_id": fabric_tenant,
+            "purview_account": self.purview_account,
+            "purview_auth": getattr(self.token_provider, "description", "custom"),
+            "purview_identity": purview_identity.get("name"),
+            "purview_auth_failure": purview_failure,
+            "source_access": {
+                "available": self.source_available,
+                "detail": (
+                    None
+                    if self.source_available
+                    else "Purview cannot be read with your identity "
+                    f"({purview_error}). Saved work opens from the migration state; source "
+                    "freshness is not verified and new source reads are unavailable."
+                ),
+            },
+            "workspace_id": workspace_id,
+            "workspace_name": workspace_name,
+            "actor": actor,
+            "migration_id": migration.get("migration_id"),
+            "migration_created_at": migration.get("created_at"),
+            "state_store": self.store.description,
+            "experiences": {
+                key: {
+                    "label": EXPERIENCE_LABELS.get(key, key),
+                    "state": value.get("state"),
+                    "reason": value.get("reason"),
+                    "host": value.get("host"),
+                }
+                for key, value in experiences.items()
+            },
+            "blocked": bool(problems),
+            "message": self.blocked_reason,
+        }
+        if self.state is not None:
+            self._event(
+                "connected",
+                {
+                    "purview_account": self.purview_account,
+                    "experiences": {k: v.get("state") for k, v in experiences.items()},
+                },
+            )
+            if not self._try_save("The connection record"):
+                self.connection["read_only"] = self.persistence_error
+        return self.connection
+
+    def use_purview_token_provider(self, provider: Callable[..., str]) -> None:
+        """Read Purview with another token source (kept in memory only); reconnect after."""
+
+        self.token_provider = provider
+        self.client.token_provider = provider
+
+    def _require_connected(self) -> contract.MigrationState:
+        if self.blocked_reason:
+            raise MigrationBlockedError(self.blocked_reason)
+        if self.state is None:
+            raise MigrationBlockedError("Connect before running this step.")
+        return self.state
+
+    def _require_source(self, what: str) -> None:
+        """Operations that need a current Purview read stay blocked without it (AC-45.3)."""
+
+        if not self.source_available:
+            raise MigrationBlockedError(
+                f"{what} needs a current Purview read, which your identity cannot perform. "
+                "Ask someone with Purview read access to run it; saved work stays available."
+            )
+
+    def _try_save(self, what: str) -> bool:
+        """Save the state; on failure record why later mutations are blocked (AC-47.3)."""
+
+        try:
+            self.store.save(self._require_connected())
+            return True
+        except MigrationBlockedError:
+            raise
+        except Exception as exc:
+            self.persistence_error = (
+                f"{what} could not be saved to the {self.store.description} "
+                f"({type(exc).__name__}); your access may not allow updates, so "
+                "decisions, approvals and execution are blocked in this session."
+            )
+            return False
+
+    def _event(self, kind: str, properties: Dict[str, Any]) -> None:
+        state = self.state
+        if state is None or state.migration is None:
+            return
+        state.put(
+            "events",
+            contract.make_event(
+                state.migration["migration_id"], kind, self._actor_name(), properties
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # FR-02 Preflight
+    # ------------------------------------------------------------------
+    def preflight(self) -> Dict[str, Any]:
+        """Report the permissions and prerequisites of each proposed operation."""
+
+        self._require_connected()
+        self.preflight_result = run_preflight(
+            self.fabric, self.connection.get("workspace_id"), self.source.experiences
+        )
+        self._event(
+            "preflight",
+            {
+                "checks": [
+                    {k: c[k] for k in ("operation", "result")}
+                    for c in self.preflight_result["checks"]
+                ]
+            },
+        )
+        self.store.save(self.state)
+        return self.preflight_result
+
+    # ------------------------------------------------------------------
+    # FR-04 / FR-05 Inventory
+    # ------------------------------------------------------------------
+    def inventory(self, progress: Optional[ProgressCallback] = None) -> Dict[str, Any]:
+        """Inventory accessible Purview metadata into a new snapshot.
+
+        Progress is checkpointed after every entity, so an interrupted
+        inventory reopens as an in-progress snapshot whose completed scopes are
+        distinguishable from a completed snapshot (AC-04.3).
+        """
+
+        state = self._require_connected()
+        self._require_source("An inventory")
+        migration_id = state.migration["migration_id"]
+        previous = state.latest_snapshot(completed_only=True)
+        snapshot = state.put(
+            "snapshots",
+            contract.make_snapshot(
+                migration_id,
+                self._actor_name(),
+                {
+                    "purview_account": self.purview_account,
+                    "experiences": {
+                        k: v.get("state") for k, v in self.source.experiences.items()
+                    },
+                },
+            ),
+        )
+        snapshot_id = snapshot["snapshot_id"]
+        self.store.save(state)
+
+        entities = self.source.entities()
+        total = len(entities)
+        redactions = 0
+        for index, (entity, experience, extractor) in enumerate(entities):
+            if progress is not None:
+                progress(index, total, entity)
+            result = self.source.run(entity, experience, extractor)
+            redactions += result.redactions
+            self._record_extraction(state, snapshot_id, result)
+            self.store.save(state)
+        for result in self.source.not_extracted():
+            self._record_extraction(state, snapshot_id, result)
+
+        extractions = state.records("extractions", snapshot_id=snapshot_id)
+        objects = state.records("source_objects", snapshot_id=snapshot_id)
+        complete = all(
+            e["status"]
+            in contract.COMPLETE_EXTRACTION_STATES
+            + (contract.NOT_EXTRACTED, contract.SKIPPED)
+            for e in extractions
+        )
+        counts: Dict[str, int] = {}
+        for obj in objects:
+            counts[obj["object_type"]] = counts.get(obj["object_type"], 0) + 1
+        snapshot = state.update(
+            "snapshots",
+            snapshot_id,
+            status=(
+                contract.SNAPSHOT_COMPLETE if complete else contract.SNAPSHOT_INCOMPLETE
+            ),
+            completed_at=contract.utc_now(),
+            counts=counts,
+            relationship_count=len(
+                state.records("relationships", snapshot_id=snapshot_id)
+            ),
+            redactions=redactions,
+            source_revision=contract.payload_hash(
+                sorted((o["object_key"], o["payload_hash"]) for o in objects)
+            ),
+            changes_since_previous=self._changes(state, previous, objects),
+        )
+        self._event(
+            "inventory_completed" if complete else "inventory_partial",
+            {"snapshot_id": snapshot_id, "counts": counts, "complete": complete},
+        )
+        self.store.save(state)
+        if progress is not None:
+            progress(total, total, "done")
+        return snapshot
+
+    @staticmethod
+    def _record_extraction(
+        state: contract.MigrationState, snapshot_id: str, result: ExtractionResult
+    ) -> None:
+        for obj in result.objects:
+            parent_key = (
+                contract.object_key(result.experience, obj.parent[0], obj.parent[1])
+                if obj.parent
+                else None
+            )
+            state.put(
+                "source_objects",
+                contract.make_source_object(
+                    snapshot_id,
+                    result.experience,
+                    obj.object_type,
+                    obj.source_id,
+                    obj.name,
+                    obj.payload,
+                    source_type=obj.source_type,
+                    qualified_name=obj.qualified_name,
+                    parent_key=parent_key,
+                ),
+            )
+        for rel in result.relationships:
+            state.put(
+                "relationships",
+                contract.make_relationship(
+                    snapshot_id,
+                    contract.object_key(
+                        result.experience, rel.from_ref[0], rel.from_ref[1]
+                    ),
+                    rel.relation,
+                    contract.object_key(
+                        rel.to_experience or result.experience,
+                        rel.to_ref[0],
+                        rel.to_ref[1],
+                    ),
+                    rel.properties,
+                ),
+            )
+        state.put(
+            "extractions",
+            contract.make_extraction(
+                snapshot_id,
+                result.entity,
+                result.experience,
+                result.status,
+                row_count=len(result.objects) or len(result.relationships),
+                pages=result.pages,
+                error_class=result.error_class,
+                detail=result.detail,
+            ),
+        )
+
+    @staticmethod
+    def _changes(
+        state, previous, objects: Iterable[Dict[str, Any]]
+    ) -> Optional[Dict[str, int]]:
+        if previous is None:
+            return None
+        before = {
+            o["object_key"]: o["payload_hash"]
+            for o in state.records(
+                "source_objects", snapshot_id=previous["snapshot_id"]
+            )
+        }
+        after = {o["object_key"]: o["payload_hash"] for o in objects}
+        return {
+            "new": sum(1 for k in after if k not in before),
+            "changed": sum(
+                1 for k, h in after.items() if k in before and before[k] != h
+            ),
+            "not_seen": sum(1 for k in before if k not in after),
+            "unchanged": sum(1 for k, h in after.items() if before.get(k) == h),
+        }
+
+    # ------------------------------------------------------------------
+    # FR-06 Coverage, FR-35 Report
+    # ------------------------------------------------------------------
+    def _snapshot(self, snapshot_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        state = self._require_connected()
+        if snapshot_id:
+            return state.get("snapshots", snapshot_id)
+        return state.latest_snapshot()
+
+    def coverage(
+        self,
+        snapshot_id: Optional[str] = None,
+        critical_sources: Optional[Iterable[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Coverage of a snapshot (the latest by default)."""
+
+        state = self._require_connected()
+        snapshot = self._snapshot(snapshot_id)
+        if snapshot is None:
+            return None
+        sid = snapshot["snapshot_id"]
+        coverage = compute_coverage(
+            state.records("source_objects", snapshot_id=sid),
+            state.records("relationships", snapshot_id=sid),
+            state.records("extractions", snapshot_id=sid),
+            snapshot["status"],
+            critical_sources=critical_sources,
+        )
+        coverage["snapshot_id"] = sid
+        coverage["snapshot_status"] = snapshot["status"]
+        return coverage
+
+    def report(self, snapshot_id: Optional[str] = None) -> Dict[str, Any]:
+        """A readable report of progress, gaps and recovery actions (FR-35)."""
+
+        state = self._require_connected()
+        snapshot = self._snapshot(snapshot_id)
+        return build_report(
+            state,
+            self.connection,
+            snapshot,
+            self.coverage(snapshot["snapshot_id"]) if snapshot else None,
+            self.preflight_result,
+        )
+
+    # ------------------------------------------------------------------
+    # FR-07 / FR-08 Matching
+    # ------------------------------------------------------------------
+    def _actor_decisions(self) -> Decisions:
+        return Decisions(self._require_connected())
+
+    def matches(self) -> List[Dict[str, Any]]:
+        """Match the latest snapshot's assets to Fabric items (stable identities only)."""
+
+        state = self._require_connected()
+        snapshot = state.latest_snapshot()
+        if snapshot is None:
+            return []
+        sid = snapshot["snapshot_id"]
+        assets = canonical_assets(
+            state.records("source_objects", snapshot_id=sid),
+            state.records("relationships", snapshot_id=sid),
+        )
+        chosen = {
+            k: {"value": v}
+            for k, v in self._actor_decisions().subjects("match").items()
+        }
+        results = match_assets(assets, self.fabric, chosen)
+        self._apply_landings(results, {a["object_key"]: a for a in assets})
+        return results
+
+    def _latest_landing_tasks(self) -> Dict[str, Dict[str, Any]]:
+        """The applied generation of each landing operation, by base operation ID.
+
+        An unfinished later generation (for example a blocked table-scope change)
+        does not hide the landing that is in place.
+        """
+
+        chains: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+        for task in self._require_connected().records("tasks"):
+            base, generation = split_generation(task["task_id"])
+            if base.startswith(("mirror|", "mirror_start|", "shortcut|")):
+                chains.setdefault(base, []).append((generation, task))
+        result = {}
+        for base, chain in chains.items():
+            applied = latest_applied([t for _, t in sorted(chain, key=lambda e: e[0])])
+            if applied is not None:
+                result[base] = applied
+        return result
+
+    def _apply_landings(self, results, assets) -> None:
+        """Assets a mirror of this migration represents are matched to it once its
+        identity is verified; until then dependent work waits (AC-24.2, AC-15.1).
+
+        Tables inside one mirrored database are not item-equivalent, so their
+        values are never applied to the database item (AC-08.2).
+        """
+
+        landed: Dict[str, Dict[str, Any]] = {}
+        for base, task in self._latest_landing_tasks().items():
+            target = applied_target(task)
+            if (
+                not base.startswith("mirror|")
+                or task.get("status") != contract.APPLIED
+                or target is None
+                or not target["destination"].get("item_id")
+            ):
+                continue
+            for key in (task.get("scope") or {}).get("source_keys") or []:
+                landed[key] = target["destination"]
+        for result in results:
+            destination = landed.get(result["source_key"])
+            if destination is None or result["status"] == MATCHED:
+                continue
+            try:
+                item = self.fabric.get_item(
+                    destination["workspace_id"], destination["item_id"]
+                )
+            except FabricOperationError:
+                item = None
+            source_type = normalize_type(
+                (assets.get(result["source_key"]) or {}).get("source_type")
+            )
+            result["landed"] = True
+            if item is None:
+                result.update(
+                    status=UNVERIFIED,
+                    detail="Landing in progress: the mirror's identity is not verified "
+                    "yet, so associations wait.",
+                )
+                continue
+            result.update(
+                status=MATCHED,
+                item=dict(item, workspaceId=destination["workspace_id"]),
+                item_level=source_type.endswith(("_db", "_database")),
+                basis="landed by this migration",
+                detail=None,
+            )
+
+    # ------------------------------------------------------------------
+    # FR-24 Landing readiness
+    # ------------------------------------------------------------------
+    def landing_readiness(self) -> List[Dict[str, Any]]:
+        """Readiness of every landing, reported separately from its creation.
+
+        A created mirror is not ready until its tables replicate, and a Tables
+        shortcut is not ready until its table is discovered (AC-24.1, AC-24.2).
+        Each result is recorded on its operation so the report shows created
+        resources together with failed readiness (AC-24.3).
+        """
+
+        state = self._require_connected()
+        rows = []
+        for base, task in sorted(self._latest_landing_tasks().items()):
+            target = applied_target(task)
+            if task.get("status") != contract.APPLIED or target is None:
+                continue
+            destination = target["destination"]
+            if base.startswith("mirror|"):
+                readiness = mirror_readiness(
+                    self.fabric, destination["workspace_id"], destination["item_id"]
+                )
+            elif base.startswith("shortcut|"):
+                readiness = shortcut_readiness(self.fabric, destination)
+            else:
+                continue
+            readiness["checked_at"] = contract.utc_now()
+            state.update("tasks", task["task_id"], readiness=readiness)
+            rows.append(
+                {
+                    "task_id": task["task_id"],
+                    "title": task.get("title"),
+                    "created": (task.get("result") or {}).get("id"),
+                    **readiness,
+                }
+            )
+        self._event(
+            "landing_readiness",
+            {"landings": len(rows), "ready": sum(r["state"] == "ready" for r in rows)},
+        )
+        self._try_save("The landing readiness")
+        return rows
+
+    # ------------------------------------------------------------------
+    # FR-09 / FR-10 Plan and edits
+    # ------------------------------------------------------------------
+    def latest_plan(self) -> Optional[Dict[str, Any]]:
+        plans = [
+            p
+            for p in self._require_connected().records("plans")
+            if p.get("kind", "migration") == "migration"
+        ]
+        return max(plans, key=lambda p: p["revision"]) if plans else None
+
+    def plan(self) -> Dict[str, Any]:
+        """Build the current plan; a changed plan is saved as a new revision.
+
+        Planning only reads Fabric; it never changes a destination (AC-11.1).
+        """
+
+        state = self._require_connected()
+        snapshot = state.latest_snapshot()
+        if snapshot is None:
+            raise MigrationBlockedError("Run an inventory before planning.")
+        matches = self.matches()
+        built = Planner(state, snapshot["snapshot_id"], self.fabric, matches).build()
+        # Superseding generations read their own decisions; re-plan until the
+        # mapping from base operation to generation is stable.
+        aliases: Dict[str, str] = {}
+        for _ in range(3):
+            found = {
+                op["base_op"]: op["op_id"]
+                for op in built["operations"]
+                if op.get("supersedes")
+            }
+            if found == aliases:
+                break
+            aliases = found
+            built = Planner(
+                state, snapshot["snapshot_id"], self.fabric, matches, aliases
+            ).build()
+        self._annotate_permissions(built["operations"])
+        self._block_source_dependent(state, snapshot, built["operations"])
+        latest = self.latest_plan()
+        signature = contract.payload_hash(
+            [
+                (
+                    op["op_id"],
+                    op["fingerprint"],
+                    op["status"],
+                    op["included"],
+                    op["blockers"],
+                    op["warnings"],
+                    op["choice"],
+                )
+                for op in built["operations"]
+            ]
+        )
+        if latest is None or latest.get("signature") != signature:
+            record = contract.make_plan(
+                state.migration["migration_id"],
+                snapshot["snapshot_id"],
+                (latest or {}).get("revision", 0) + 1,
+                built["operations"],
+                built["fingerprint"],
+                self._actor_name(),
+            )
+            record["signature"] = signature
+            record["deferred"] = built["deferred"]
+            latest = state.put("plans", record)
+            self._event(
+                "plan_revised",
+                {"plan_id": latest["plan_id"], "operations": len(built["operations"])},
+            )
+            self._try_save("The revised plan")
+        plan = dict(latest)
+        plan["operations"] = built["operations"]
+        plan["deferred"] = built["deferred"]
+        plan["matches"] = matches
+        plan["tasks"] = {t["task_id"]: t for t in state.records("tasks")}
+        plan["approved"] = self.approved_operations()
+        plan["approved_now"] = self.approved_operations(current_session=True)
+        plan["source_freshness"] = self.source_freshness(snapshot)
+        return plan
+
+    def source_freshness(
+        self, snapshot: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """When the saved source context was read and whether it is verified now (AC-45.2)."""
+
+        snapshot = snapshot or self._require_connected().latest_snapshot()
+        if snapshot is None:
+            return None
+        return {
+            "snapshot_id": snapshot["snapshot_id"],
+            "inventoried_at": snapshot.get("completed_at")
+            or snapshot.get("started_at"),
+            "inventoried_by": snapshot.get("actor"),
+            "snapshot_status": snapshot.get("status"),
+            "verified": self.source_available,
+            "detail": (
+                None
+                if self.source_available
+                else "Purview cannot be read in this session; the saved inventory is shown "
+                "and its freshness is unverified."
+            ),
+        }
+
+    def _block_source_dependent(self, state, snapshot, operations) -> None:
+        """Without a current Purview read, work whose saved source context is
+        incomplete stays blocked; completing it needs a source read (AC-45.3)."""
+
+        if self.source_available:
+            return
+        sid = snapshot["snapshot_id"]
+        incomplete = {
+            e.get("experience")
+            for e in state.records("extractions", snapshot_id=sid)
+            if e.get("status")
+            not in contract.COMPLETE_EXTRACTION_STATES
+            + (contract.SKIPPED, contract.NOT_EXTRACTED)
+        }
+        unfinished = snapshot.get("status") == contract.SNAPSHOT_IN_PROGRESS
+        if not incomplete and not unfinished:
+            return
+        experience = {
+            o["object_key"]: o.get("experience")
+            for o in state.records("source_objects", snapshot_id=sid)
+        }
+        for op in operations:
+            keys = op.get("source_keys") or []
+            if op["status"] in (DONE, NOOP) or not keys:
+                continue
+            if unfinished or any(experience.get(k) in incomplete for k in keys):
+                op["status"] = BLOCKED
+                op["blockers"].append(
+                    "Needs a current Purview read: the saved inventory of its source is "
+                    "incomplete and Purview cannot be read in this session. An actor with "
+                    "Purview access must complete the inventory first."
+                )
+
+    def decide(
+        self, subject: str, aspect: str, value: Any, reason: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Record an actor's plan edit or decision and return the revised plan (FR-10).
+
+        Aspects: ``include`` (bool), ``value`` (edited name or description),
+        ``description`` (domain description override, "" to defer it), ``reuse``
+        (existing domain or tag ID, or "defer"), ``hierarchy`` ("flatten" /
+        "defer"), ``domain`` (workspace target), ``overwrite`` (bool), ``attest``
+        (bool, an authorized review of unverifiable effects) and ``match``
+        (``{"workspace_id", "item_id"}`` or None).
+        """
+
+        return self.decide_many([(subject, aspect, value)], reason=reason)
+
+    def decide_many(
+        self,
+        decisions: Iterable[Tuple[str, str, Any]],
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record several ``(subject, aspect, value)`` decisions at once (see :meth:`decide`).
+
+        Each decision records the decision it was based on, so two actors changing
+        the same thing from the same earlier state are detected as a conflict
+        instead of one silently overwriting the other (AC-48.2). A decision that
+        cannot be saved blocks further work in this session (AC-47.3).
+        """
+
+        state = self._require_connected()
+        if self.persistence_error:
+            raise MigrationBlockedError(
+                f"{self.persistence_error} Decisions cannot be recorded until it is."
+            )
+        # Adopt others' recent decisions first, so these are based on the latest
+        # known values and a true concurrent conflict is detectable.
+        try:
+            stored = self.store.load(state.migration["migration_id"])
+            if stored is not None:
+                state.merge_from(stored.to_document())
+        except Exception:
+            pass
+        known = Decisions(state)
+        for subject, aspect, value in decisions:
+            previous = known.record(subject, aspect)
+            decision = contract.make_decision(
+                state.migration["migration_id"],
+                None,
+                subject,
+                aspect,
+                {"value": value},
+                self._actor_name(),
+                reason=reason,
+            )
+            decision["based_on"] = (previous or {}).get("decision_id")
+            state.put("decisions", decision)
+        try:
+            self.store.save(state)
+        except Exception as exc:
+            self.persistence_error = (
+                f"The decision could not be saved to the {self.store.description} "
+                f"({type(exc).__name__}); your access may not allow updates."
+            )
+            raise MigrationBlockedError(self.persistence_error) from exc
+        # Before the first inventory there is nothing to plan (e.g. readiness evidence).
+        return self.plan() if state.latest_snapshot() is not None else {}
+
+    # ------------------------------------------------------------------
+    # FR-44, FR-52, FR-53 Assignment, priorities and waves
+    # ------------------------------------------------------------------
+    def _bases(self, op_ids: Iterable[str]) -> List[str]:
+        plan = self.plan()
+        by_id = {op["op_id"]: op for op in plan["operations"]}
+        return [
+            (by_id.get(op_id) or {}).get("base_op") or split_generation(op_id)[0]
+            for op_id in op_ids
+        ]
+
+    def assign(
+        self,
+        op_ids: Iterable[str],
+        actor: Optional[str] = None,
+        scope: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Assign operations to an actor and/or scope; both ``None`` withdraws it.
+
+        An assignment organizes work; it grants no access and is not an approval
+        (AC-44.4). Changing it keeps the earlier assignments in its history and
+        makes affected approvals stale (AC-44.3).
+        """
+
+        value = {"actor": actor, "scope": scope} if (actor or scope) else None
+        return self.decide_many(
+            [(base, "assign", value) for base in self._bases(op_ids)], reason=reason
+        )
+
+    def set_wave(
+        self, op_ids: Iterable[str], wave: Optional[str], reason: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Place operations in a named wave (``None`` removes them from any wave).
+
+        Moving approved work between waves requires a fresh review and approval;
+        completed outcomes keep their history (AC-53.5).
+        """
+
+        return self.decide_many(
+            [(base, "wave", wave or None) for base in self._bases(op_ids)],
+            reason=reason,
+        )
+
+    def set_priority(
+        self,
+        subjects: Iterable[str],
+        level: Optional[str],
+        rationale: Optional[str] = None,
+        evidence: Optional[str] = None,
+        evidence_source: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record a customer priority on source assets or operations (FR-52).
+
+        Parameters
+        ----------
+        subjects : typing.Iterable[str]
+            Source object keys or operation IDs.
+        level : str
+            One of ``critical``, ``high``, ``medium``, ``low``; ``None`` clears it.
+        rationale, evidence, evidence_source : str, default=None
+            Customer-provided rationale or usage evidence and where it came from;
+            they stay attached to the work (AC-52.2). Nothing is inferred.
+        """
+
+        if level is not None and level not in PRIORITY_LEVELS:
+            raise ValueError(f"Priority must be one of {', '.join(PRIORITY_LEVELS)}.")
+        value = (
+            {
+                "level": level,
+                "rationale": rationale,
+                "evidence": evidence,
+                "evidence_source": evidence_source,
+            }
+            if level
+            else None
+        )
+        plan = self.plan()
+        by_id = {op["op_id"]: op for op in plan["operations"]}
+        entries = [
+            ((by_id[s].get("base_op") or s) if s in by_id else s, "priority", value)
+            for s in subjects
+        ]
+        return self.decide_many(entries)
+
+    def record_continuity(
+        self,
+        check: str,
+        status: str,
+        evidence: Optional[str] = None,
+        source: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record customer evidence for a retirement continuity check (AC-51.2).
+
+        ``status`` is ``confirmed``, ``not_confirmed``, ``unverified`` or
+        ``unavailable``. The notebook never checks or changes Purview for this.
+        """
+
+        if check not in {c["key"] for c in CONTINUITY_CHECKS}:
+            raise ValueError(f"Unknown continuity check '{check}'.")
+        if status not in CONTINUITY_STATUSES:
+            raise ValueError(f"Status must be one of {', '.join(CONTINUITY_STATUSES)}.")
+        self.decide_many(
+            [
+                (
+                    continuity_subject(check),
+                    "evidence",
+                    {"status": status, "evidence": evidence, "source": source},
+                )
+            ]
+        )
+        return self.retirement_readiness()
+
+    def work_view(
+        self,
+        actor: Optional[str] = None,
+        scope: Optional[str] = None,
+        wave: Optional[str] = None,
+        mine: bool = False,
+    ) -> Dict[str, Any]:
+        """The selected work, its dependencies, prior outcomes and readiness (FR-45).
+
+        Filtering is a convenience, not a confidentiality boundary (AC-45.4).
+        """
+
+        plan = self.plan()
+        return build_work_view(
+            plan,
+            actor=self._actor_name() if mine else actor,
+            scope=scope,
+            wave=wave,
+            source_freshness=plan.get("source_freshness"),
+        )
+
+    def waves(self) -> List[Dict[str, Any]]:
+        """Each wave's operations, priority, prerequisites and status (FR-53)."""
+
+        plan = self.plan()
+        return wave_summaries(plan, plan["approved_now"])
+
+    def retirement_readiness(self) -> Dict[str, Any]:
+        """The retirement-readiness checklist (FR-51).
+
+        It reports known outcomes and outstanding customer checks; it never
+        declares Purview safe to retire and changes nothing in Purview.
+        """
+
+        state = self._require_connected()
+        known = Decisions(state)
+        continuity = {
+            c["key"]: known.record(continuity_subject(c["key"]), "evidence")
+            for c in CONTINUITY_CHECKS
+        }
+        conflicts = {
+            c["key"]: known.conflict(continuity_subject(c["key"]), "evidence")
+            for c in CONTINUITY_CHECKS
+        }
+        critical = [
+            subject
+            for subject, value in known.subjects("priority").items()
+            if isinstance(value, dict) and value.get("level") == "critical"
+        ]
+        plan = None
+        if state.latest_snapshot() is not None:
+            plan = self.plan()
+        try:
+            landing = self.landing_readiness()
+        except Exception:
+            landing = []
+        return build_readiness(
+            plan,
+            self.coverage(),
+            continuity,
+            landing,
+            self.source_freshness(),
+            critical_assets=critical,
+            continuity_conflicts=conflicts,
+        )
+
+    def readiness_markdown(self) -> str:
+        """The retirement-readiness checklist as an exportable Markdown document."""
+
+        return render_readiness(self.retirement_readiness(), self.purview_account)
+
+    # ------------------------------------------------------------------
+    # FR-11, FR-46 Approval
+    # ------------------------------------------------------------------
+    def _approvals(self, current_session: bool) -> Dict[str, Dict[str, Any]]:
+        state = self._require_connected()
+        actor = self._actor_name()
+        result: Dict[str, Dict[str, Any]] = {}
+        for approval in sorted(
+            state.records("approvals"), key=lambda a: a.get("approved_at") or ""
+        ):
+            if approval.get("actor") != actor:
+                continue
+            if approval.get("revoked"):
+                for op_id in approval["operations"]:
+                    result.pop(op_id, None)
+                continue
+            operations = approval["operations"]
+            if current_session:
+                # Only approvals this session object created authorize execution; no
+                # stored field (a session ID can be copied) is trusted for that (AC-46.5).
+                operations = self._own_approvals.get(approval["approval_id"])
+                if operations is None:
+                    continue
+            for op_id, fp in operations.items():
+                result[op_id] = {
+                    "fingerprint": fp,
+                    "approval_id": approval["approval_id"],
+                }
+        return result
+
+    def approved_operations(self, current_session: bool = False) -> Dict[str, str]:
+        """``{op_id: fingerprint}`` approved by the current actor (latest approval wins).
+
+        Only approvals given in this session authorize execution (AC-46.5): a
+        recorded approval alone, possibly forged or replayed, never does.
+        """
+
+        return {
+            op_id: entry["fingerprint"]
+            for op_id, entry in self._approvals(current_session).items()
+        }
+
+    def approve(
+        self,
+        op_ids: Optional[Iterable[str]] = None,
+        fingerprints: Optional[Dict[str, str]] = None,
+        wave: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Explicitly approve ready operations of the current plan.
+
+        Parameters
+        ----------
+        op_ids : typing.Iterable[str], default=None
+            Approve only these operations; by default every ready operation.
+        fingerprints : dict, default=None
+            ``{op_id: fingerprint}`` of the operations as the reviewer saw them.
+            An operation whose fingerprint changed since is not approved, so an
+            approval never covers something that was not reviewed (FR-11).
+        wave : str, default=None
+            Approve only operations of this wave (AC-53.2).
+
+        Returns
+        -------
+        dict
+            The approval record plus ``not_approved``: requested operations that
+            were not ready or had changed since they were reviewed.
+        """
+
+        plan = self.plan()
+        if wave is not None:
+            plan = dict(
+                plan,
+                operations=[op for op in plan["operations"] if op.get("wave") == wave],
+            )
+        return self._approve(plan, op_ids, fingerprints, "plan_approved")
+
+    def _approve(
+        self,
+        plan: Dict[str, Any],
+        op_ids: Optional[Iterable[str]],
+        fingerprints: Optional[Dict[str, str]],
+        event: str,
+    ) -> Dict[str, Any]:
+        state = self._require_connected()
+        if self.persistence_error:
+            raise MigrationBlockedError(self.persistence_error)
+        wanted = set(op_ids) if op_ids is not None else None
+        if fingerprints is not None:
+            wanted = set(fingerprints) if wanted is None else wanted & set(fingerprints)
+        selected = {
+            op["op_id"]: op["fingerprint"]
+            for op in plan["operations"]
+            if op["status"] == READY
+            and op["included"]
+            and (wanted is None or op["op_id"] in wanted)
+            and (
+                fingerprints is None
+                or fingerprints.get(op["op_id"]) == op["fingerprint"]
+            )
+        }
+        if op_ids is not None and fingerprints is None:
+            refused = sorted(set(op_ids) - set(selected))
+            if refused:
+                raise MigrationBlockedError(
+                    "Only ready, included operations can be approved; not ready: "
+                    + ", ".join(refused)
+                )
+        record = contract.make_approval(
+            state.migration["migration_id"], plan, selected, self._actor_name()
+        )
+        record["session_id"] = self.session_id
+        approval = state.put("approvals", record)
+        self._event(event, {"plan_id": plan["plan_id"], "operations": len(selected)})
+        if not self._try_save("The approval"):
+            raise MigrationBlockedError(self.persistence_error)
+        self._own_approvals[approval["approval_id"]] = dict(selected)
+        result = dict(approval)
+        result["not_approved"] = sorted((wanted or set()) - set(selected))
+        return result
+
+    # ------------------------------------------------------------------
+    # FR-13..FR-18, FR-37 Execution
+    # ------------------------------------------------------------------
+    def execute(
+        self, max_ops: Optional[int] = None, wave: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Apply approved operations in dependency order; resumable and batchable.
+
+        Parameters
+        ----------
+        max_ops : int, default=None
+            Stop after this many writes (the rest stays approved for the next call).
+        wave : str, default=None
+            Run only this wave's operations; other and unassigned work is left as
+            it is (AC-53.7).
+        """
+
+        self._refresh_for_execution()
+        plan = self.plan()
+        operations = plan["operations"]
+        if wave is not None:
+            operations = [op for op in operations if op.get("wave") == wave]
+        return self._run_operations(
+            operations, max_ops, "execution", plan_revision=plan.get("revision")
+        )
+
+    def _refresh_for_execution(self) -> None:
+        state = self._require_connected()
+        if self.persistence_error:
+            raise MigrationBlockedError(
+                f"{self.persistence_error} Reconnect once the migration state is available; "
+                "the last operation is reconciled before anything is retried."
+            )
+        self.control.pause_requested = False
+        # Adopt what other sessions recorded since this session last read the state.
+        try:
+            stored = self.store.load(state.migration["migration_id"])
+        except Exception as exc:
+            raise MigrationBlockedError(
+                f"The migration state cannot be read ({safe_detail(str(exc))}); nothing was changed."
+            ) from exc
+        if stored is not None:
+            state.merge_from(stored.to_document())
+
+    def _run_operations(
+        self,
+        operations: List[Dict[str, Any]],
+        max_ops: Optional[int],
+        event: str,
+        plan_revision: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        state = self._require_connected()
+        conflicts = [
+            lease
+            for lease in self.store.leases(state.migration["migration_id"])
+            if lease.get("actor") == self._actor_name()
+            and lease.get("owner") != self.session_id
+            and lease.get("expires_at", 0) > time.time()
+        ]
+        approvals = self._approvals(current_session=True)
+        executor = Executor(
+            state,
+            self.store,
+            self.fabric,
+            self.session_id,
+            self._actor_name(),
+            self.control,
+            self.label_calls,
+            plan_revision=plan_revision,
+            approval_ids={k: v["approval_id"] for k, v in approvals.items()},
+        )
+        try:
+            summary = executor.run(
+                operations,
+                {k: v["fingerprint"] for k, v in approvals.items()},
+                max_ops=max_ops,
+            )
+        except PersistenceError as exc:
+            self.persistence_error = str(exc)
+            return {
+                "stopped": "persistence_failure",
+                "message": str(exc),
+                "last_operation": exc.last_operation,
+            }
+        summary["conflicting_sessions"] = conflicts
+        self._event(
+            event,
+            {k: len(v) if isinstance(v, list) else v for k, v in summary.items()},
+        )
+        try:
+            self.store.save(state)
+        except Exception as exc:
+            self.persistence_error = (
+                f"The migration state could not be saved ({type(exc).__name__})."
+            )
+            summary["stopped"] = "persistence_failure"
+        return summary
+
+    def pause(self) -> None:
+        """Stop scheduling further operations after the current one (FR-18)."""
+
+        self.control.pause_requested = True
+
+    def cancel(self) -> Dict[str, Any]:
+        """Cancel remaining approved work; completed results stay recorded (FR-18).
+
+        Cancelling revokes the actor's approvals, so nothing else runs without a
+        new approval. Nothing is reversed.
+        """
+
+        state = self._require_connected()
+        self.control.pause_requested = True
+        approved = self.approved_operations()
+        if approved:
+            revoke = contract.make_approval(
+                state.migration["migration_id"],
+                self.latest_plan()
+                or {"plan_id": None, "revision": None, "fingerprint": None},
+                approved,
+                self._actor_name(),
+            )
+            revoke["revoked"] = True
+            state.put("approvals", revoke)
+        tasks = state.records("tasks")
+        result = {
+            "applied": sorted(
+                t["task_id"] for t in tasks if t.get("status") == contract.APPLIED
+            ),
+            "uncertain": sorted(
+                t["task_id"] for t in tasks if t.get("status") == contract.UNCERTAIN
+            ),
+            "cancelled": sorted(
+                op
+                for op in approved
+                if (state.get("tasks", op) or {}).get("status") != contract.APPLIED
+            ),
+            "message": "Cancelled. Completed changes stay recorded and are not reversed; no remote "
+            "action is in flight between operations. Uncertain operations may have completed "
+            "and are checked before any retry.",
+        }
+        self._event(
+            "execution_cancelled",
+            {k: len(v) for k, v in result.items() if isinstance(v, list)},
+        )
+        self.store.save(state)
+        return result
+
+    # ------------------------------------------------------------------
+    # FR-30 Resume and handoff
+    # ------------------------------------------------------------------
+    def _annotate_permissions(self, operations: List[Dict[str, Any]]) -> None:
+        """Mark what the current actor's preflight shows it cannot do (AC-30.1, AC-30.3).
+
+        Work another actor completed stays recorded and is reused; remaining work
+        this actor is not permitted to run stays blocked for someone who is.
+        """
+
+        checks = {
+            c["operation"]: c["result"]
+            for c in (self.preflight_result or {}).get("checks", [])
+        }
+        admin = checks.get("Create or update Fabric domains")
+        for op in operations:
+            admin_only = op["kind"] in _ADMIN_ONLY or (
+                op["kind"] == "create_tag"
+                and (op["destination"].get("scope") or {}).get("type") == "Tenant"
+            )
+            op["actor_permission"] = admin if admin_only else None
+            if (
+                admin_only
+                and admin == contract.DENIED_PERMISSION
+                and op["status"] == READY
+            ):
+                op["status"] = BLOCKED
+                op["blockers"].append(
+                    f"Your identity cannot do this (needs {op.get('requires') or 'Fabric administrator'}); "
+                    "it stays available for someone who can."
+                )
+
+    # ------------------------------------------------------------------
+    # FR-31 Incremental reassessment
+    # ------------------------------------------------------------------
+    def reassess(self, progress: Optional[ProgressCallback] = None) -> Dict[str, Any]:
+        """Re-inventory the source and report deltas against earlier outcomes.
+
+        Nothing is changed: new and changed source objects appear as new,
+        unapproved work; deletions and destination edits are reported, never
+        deleted or overwritten (FR-31).
+        """
+
+        state = self._require_connected()
+        previous = state.latest_snapshot(completed_only=True)
+        previous_plan = self.latest_plan() or {}
+        known = {
+            op.get("base_op") or split_generation(op["op_id"])[0]
+            for op in previous_plan.get("operations") or []
+        }
+        snapshot = self.inventory(progress)
+        plan = self.plan()
+        approved = self.approved_operations()
+        by_id = {op["op_id"]: op for op in plan["operations"]}
+        bases = {op.get("base_op", op["op_id"]) for op in plan["operations"]}
+
+        def names(keys):
+            objects = {
+                o["object_key"]: o
+                for o in state.records("source_objects")
+                if o["object_key"] in keys
+            }
+            return sorted(
+                str(objects[k].get("name") or k) for k in keys if k in objects
+            )[:50]
+
+        source = {"new": [], "changed": [], "removed": []}
+        if previous is not None:
+            before = {
+                o["object_key"]: o["payload_hash"]
+                for o in state.records(
+                    "source_objects", snapshot_id=previous["snapshot_id"]
+                )
+            }
+            after = {
+                o["object_key"]: o["payload_hash"]
+                for o in state.records(
+                    "source_objects", snapshot_id=snapshot["snapshot_id"]
+                )
+            }
+            source = {
+                "new": names([k for k in after if k not in before]),
+                "changed": names(
+                    [k for k, h in after.items() if k in before and before[k] != h]
+                ),
+                "removed": names([k for k in before if k not in after]),
+            }
+        applied = [
+            t for t in undo_candidates(state) if t.get("status") == contract.APPLIED
+        ]
+        drifted, removed = [], []
+        for task in applied:
+            base = split_generation(task["task_id"])[0]
+            if base not in bases:
+                removed.append(task["task_id"])
+            if effect_present(self.fabric, task) is False:
+                drifted.append(task["task_id"])
+        tasks = plan["tasks"]
+        new_work = sorted(
+            op["op_id"]
+            for op in plan["operations"]
+            if op["status"] not in (NOOP, DONE)
+            and op["included"]
+            and op["op_id"] not in tasks
+            and op["op_id"] not in approved
+            and (op.get("supersedes") or op.get("base_op", op["op_id"]) not in known)
+        )
+        proposed = sorted(
+            op["op_id"]
+            for op in plan["operations"]
+            if op["status"] == READY
+            and op["included"]
+            and (tasks.get(op["op_id"]) or {}).get("status") != contract.APPLIED
+        )
+        report = {
+            "snapshot_id": snapshot["snapshot_id"],
+            "previous_snapshot_id": (previous or {}).get("snapshot_id"),
+            "snapshot_status": snapshot["status"],
+            "source": source,
+            "new_work": new_work,
+            "superseding": sorted(o for o, op in by_id.items() if op.get("supersedes")),
+            "proposed_changes": proposed,
+            "drifted": sorted(drifted),
+            "source_removed": sorted(removed),
+            "capability_changes": self._capability_changes(previous, snapshot),
+            "titles": {
+                **{t["task_id"]: t.get("title") for t in applied},
+                **{o: op["title"] for o, op in by_id.items()},
+            },
+            "message": (
+                "Nothing new to change."
+                if not proposed
+                else f"{len(proposed)} proposed change(s) await review and approval; nothing was changed."
+            ),
+        }
+        self._event(
+            "reassessed",
+            {
+                k: len(v) if isinstance(v, list) else v
+                for k, v in report.items()
+                if k not in ("source", "titles")
+            },
+        )
+        self.store.save(state)
+        return report
+
+    def _capability_changes(self, previous, snapshot) -> List[Dict[str, Any]]:
+        """Coverage dispositions that changed; proposed, never activated (AC-31.4, AC-12.3)."""
+
+        if previous is None:
+            return []
+
+        def by_capability(snap):
+            coverage = self.coverage(snap["snapshot_id"]) or {}
+            return {
+                c["capability"]: dict(c.get("dispositions") or {})
+                for c in coverage.get("by_capability") or []
+            }
+
+        old, new = by_capability(previous), by_capability(snapshot)
+        changes = []
+        for capability in sorted(set(old) | set(new)):
+            if old.get(capability) != new.get(capability):
+                changes.append(
+                    {
+                        "capability": capability,
+                        "previous": old.get(capability) or {},
+                        "current": new.get(capability) or {},
+                        "note": "Proposed for review only; earlier mappings stay in place until a "
+                        "replacement is explicitly approved.",
+                    }
+                )
+        return changes
+
+    # ------------------------------------------------------------------
+    # FR-32..FR-34, FR-50 Undo
+    # ------------------------------------------------------------------
+    def undo_candidates(self) -> List[Dict[str, Any]]:
+        """Completed (or already reversed) changes that can be selected for undo."""
+
+        return undo_candidates(self._require_connected())
+
+    def latest_undo_plan(self) -> Optional[Dict[str, Any]]:
+        plans = [
+            p
+            for p in self._require_connected().records("plans")
+            if p.get("kind") == "undo"
+        ]
+        return max(plans, key=lambda p: p["revision"]) if plans else None
+
+    def plan_undo(self, task_ids: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        """Plan the reversal of selected completed changes (FR-32).
+
+        Parameters
+        ----------
+        task_ids : typing.Iterable[str], default=None
+            The completed operations to reverse; by default the latest undo selection.
+
+        Returns
+        -------
+        dict
+            The undo plan: one reverse operation per selected change, each
+            ``ready`` (reversible), ``blocked``, ``manual`` or ``noop``, plus the
+            effects that are never reversed. Nothing is changed.
+        """
+
+        state = self._require_connected()
+        latest = self.latest_undo_plan()
+        if task_ids is None:
+            task_ids = (latest or {}).get("selection") or []
+        built = UndoPlanner(state, self.fabric, list(task_ids)).build()
+        self._annotate_permissions(built["operations"])
+        signature = contract.payload_hash(
+            [built["selection"]]
+            + [
+                (op["op_id"], op["fingerprint"], op["status"], op["blockers"])
+                for op in built["operations"]
+            ]
+        )
+        if latest is None or latest.get("signature") != signature:
+            revision = (latest or {}).get("revision", 0) + 1
+            record = contract.make_plan(
+                state.migration["migration_id"],
+                None,
+                revision,
+                built["operations"],
+                built["fingerprint"],
+                self._actor_name(),
+            )
+            record["plan_id"] = record["record_id"] = (
+                f"{state.migration['migration_id']}|undo|{revision}"
+            )
+            record.update(
+                kind="undo", selection=built["selection"], signature=signature
+            )
+            latest = state.put("plans", record)
+            self._event(
+                "undo_planned",
+                {"plan_id": latest["plan_id"], "operations": len(built["operations"])},
+            )
+            self._try_save("The revised plan")
+        plan = dict(latest)
+        plan.update(
+            operations=built["operations"],
+            not_reversed=built["not_reversed"],
+            unknown=built["unknown"],
+            tasks={t["task_id"]: t for t in state.records("tasks")},
+            approved=self.approved_operations(),
+        )
+        return plan
+
+    def approve_undo(
+        self,
+        op_ids: Optional[Iterable[str]] = None,
+        fingerprints: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Explicitly approve reversible operations of the current undo plan (AC-32.3)."""
+
+        return self._approve(self.plan_undo(), op_ids, fingerprints, "undo_approved")
+
+    def execute_undo(self, max_ops: Optional[int] = None) -> Dict[str, Any]:
+        """Run approved reversals in dependency order (FR-33); unapproved ones never run."""
+
+        self._refresh_for_execution()
+        return self._run_operations(
+            self.plan_undo()["operations"], max_ops, "undo_execution"
+        )

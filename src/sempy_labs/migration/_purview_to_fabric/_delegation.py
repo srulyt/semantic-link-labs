@@ -1,0 +1,490 @@
+"""Delegated work, waves, priorities and retirement readiness (FR-44..FR-48, FR-51..FR-53).
+
+These views organize saved migration work for the people doing it. None of them
+grants access: Fabric and the state storage enforce who can read or change
+what, and an assignment, a wave or a filtered view never authorizes a write.
+"""
+
+from typing import Any, Dict, Iterable, List, Optional
+
+from sempy_labs.migration._purview_to_fabric import _contract as contract
+from sempy_labs.migration._purview_to_fabric._planning import (
+    BLOCKED,
+    DEFERRED,
+    DONE,
+    NEEDS_DECISION,
+    NOOP,
+    PRIORITY_LEVELS,
+    READY,
+)
+
+TENANT_SCOPE = "tenant"
+
+VISIBILITY_NOTICE = (
+    "This view only filters the shared migration state. It is not access control: "
+    "anyone who can read the state storage can read all of its contents, and Fabric "
+    "and the storage enforce who can change what."
+)
+
+# Customer continuity checks for the retirement-readiness checklist (FR-51).
+# ``security`` marks checks about the continuity of security controls.
+CONTINUITY_CHECKS = (
+    {
+        "key": "labels",
+        "title": "Sensitivity labels and protection apply to the migrated Fabric items",
+        "security": True,
+    },
+    {
+        "key": "access",
+        "title": "Access to migrated data is governed in Fabric (Purview data access policies are not migrated)",
+        "security": True,
+    },
+    {
+        "key": "dlp",
+        "title": "Data loss prevention and classification coverage needed for migrated data is in place",
+        "security": True,
+    },
+    {
+        "key": "audit",
+        "title": "Audit and monitoring needed after retirement is available",
+        "security": True,
+    },
+    {
+        "key": "business_context",
+        "title": "Preserved/deferred business metadata (glossary, CDEs, data products) is exported and owned",
+        "security": False,
+    },
+    {
+        "key": "consumers",
+        "title": "Consumers of Purview (APIs, reports, integrations) have been identified by the customer",
+        "security": False,
+    },
+)
+CONTINUITY_STATUSES = ("confirmed", "not_confirmed", "unverified", "unavailable")
+UNKNOWN = "unknown"
+CONFLICT = "conflict"
+
+
+def continuity_subject(key: str) -> str:
+    return f"continuity|{key}"
+
+
+def op_scope(op: Dict[str, Any]) -> str:
+    """The workspace an operation changes, or ``"tenant"`` for tenant-level work."""
+
+    destination = op.get("destination") or {}
+    workspace = destination.get("workspace_id")
+    return str(workspace) if isinstance(workspace, str) and workspace else TENANT_SCOPE
+
+
+def assignment_of(op: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    value = op.get("assignment")
+    if isinstance(value, dict):
+        return {"actor": value.get("actor"), "scope": value.get("scope")}
+    if isinstance(value, str) and value:
+        return {"actor": value, "scope": None}
+    return {"actor": None, "scope": None}
+
+
+def _same(a: Optional[str], b: Optional[str]) -> bool:
+    return bool(a) and bool(b) and str(a).lower() == str(b).lower()
+
+
+def selected(
+    op: Dict[str, Any],
+    actor: Optional[str] = None,
+    scope: Optional[str] = None,
+    wave: Optional[str] = None,
+) -> bool:
+    """Whether an operation belongs to the selected actor, scope and wave."""
+
+    assignment = assignment_of(op)
+    if actor is not None and not _same(assignment["actor"], actor):
+        return False
+    if scope is not None and not (
+        _same(op_scope(op), scope) or _same(assignment["scope"], scope)
+    ):
+        return False
+    if wave is not None and op.get("wave") != wave:
+        return False
+    return True
+
+
+def _task_summary(task: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not task:
+        return None
+    last = (task.get("outcomes") or [{}])[-1]
+    return {
+        "status": task.get("status"),
+        "detail": last.get("detail"),
+        "actor": last.get("actor"),
+        "at": last.get("at"),
+    }
+
+
+def work_row(op: Dict[str, Any], tasks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    assignment = assignment_of(op)
+    return {
+        "op_id": op["op_id"],
+        "title": op["title"],
+        "kind": op["kind"],
+        "phase": op.get("phase"),
+        "scope": op_scope(op),
+        "destination": op.get("destination_label"),
+        "assigned_actor": assignment["actor"],
+        "assigned_scope": assignment["scope"],
+        "unassigned": not (assignment["actor"] or assignment["scope"]),
+        "wave": op.get("wave"),
+        "priority": (op.get("priority") or {}).get("level") or UNKNOWN,
+        "priority_detail": op.get("priority"),
+        "status": op["status"],
+        "included": op["included"],
+        "blockers": list(op.get("blockers") or []),
+        "requires": op.get("requires"),
+        "permission": op.get("permission"),
+        "depends_on": list(op.get("depends_on") or []),
+        "outcome": _task_summary(tasks.get(op["op_id"])),
+        "assignment_history": list(op.get("assignment_history") or []),
+    }
+
+
+def work_view(
+    plan: Dict[str, Any],
+    actor: Optional[str] = None,
+    scope: Optional[str] = None,
+    wave: Optional[str] = None,
+    source_freshness: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """The selected work with its dependencies, prior outcomes and blockers (FR-45)."""
+
+    tasks = plan.get("tasks") or {}
+    by_id = {op["op_id"]: op for op in plan["operations"]}
+    chosen = [op for op in plan["operations"] if selected(op, actor, scope, wave)]
+    ids = {op["op_id"] for op in chosen}
+    dependencies = {}
+    for op in chosen:
+        for dep_id in op.get("depends_on") or []:
+            if dep_id in ids or dep_id in dependencies:
+                continue
+            dep = by_id.get(dep_id)
+            if dep is None:
+                continue
+            row = work_row(dep, tasks)
+            row["needed_by"] = []
+            dependencies[dep_id] = row
+        for dep_id in op.get("depends_on") or []:
+            if dep_id in dependencies:
+                dependencies[dep_id]["needed_by"].append(op["op_id"])
+    rows = [work_row(op, tasks) for op in chosen]
+    unassigned = [
+        op["op_id"]
+        for op in plan["operations"]
+        if not (assignment_of(op)["actor"] or assignment_of(op)["scope"])
+    ]
+    counts: Dict[str, int] = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    return {
+        "filter": {"actor": actor, "scope": scope, "wave": wave},
+        "operations": rows,
+        "dependencies": list(dependencies.values()),
+        "counts": counts,
+        "completed": sum(1 for row in rows if row["status"] in (DONE, NOOP)),
+        "unassigned": unassigned,
+        "source_freshness": source_freshness,
+        "notice": VISIBILITY_NOTICE,
+    }
+
+
+def _wave_status(rows: List[Dict[str, Any]]) -> str:
+    statuses = {row["status"] for row in rows}
+    if rows and statuses <= {DONE, NOOP}:
+        return "complete"
+    if any((row.get("outcome") or {}).get("status") for row in rows):
+        return "in progress"
+    if statuses & {BLOCKED, NEEDS_DECISION}:
+        return "blocked"
+    return "not started"
+
+
+def wave_summaries(
+    plan: Dict[str, Any], approved_now: Dict[str, str]
+) -> List[Dict[str, Any]]:
+    """Each wave's identity, operations, priority, prerequisites and status (AC-53.1)."""
+
+    tasks = plan.get("tasks") or {}
+    by_id = {op["op_id"]: op for op in plan["operations"]}
+    names = sorted({op.get("wave") for op in plan["operations"] if op.get("wave")})
+    rank = {level: i for i, level in enumerate(PRIORITY_LEVELS)}
+    result = []
+    for name in names + [None]:
+        ops = [op for op in plan["operations"] if op.get("wave") == name]
+        if not ops:
+            continue
+        rows = [work_row(op, tasks) for op in ops]
+        levels = [row["priority"] for row in rows if row["priority"] in rank]
+        external: List[Dict[str, Any]] = []
+        for op in ops:
+            for dep_id in op.get("depends_on") or []:
+                dep = by_id.get(dep_id)
+                if (
+                    dep is None
+                    or dep.get("wave") == name
+                    or any(e["op_id"] == dep_id for e in external)
+                ):
+                    continue
+                external.append(
+                    {
+                        "op_id": dep_id,
+                        "title": dep["title"],
+                        "wave": dep.get("wave"),
+                        "status": dep["status"],
+                        "done": dep["status"] in (DONE, NOOP),
+                        "needed_by": op["op_id"],
+                    }
+                )
+        ready = [op["op_id"] for op in ops if op["status"] == READY and op["included"]]
+        result.append(
+            {
+                "wave": name,
+                "label": name or "No wave",
+                "operations": [op["op_id"] for op in ops],
+                "count": len(ops),
+                "priority": (
+                    min(levels, key=lambda level: rank[level]) if levels else UNKNOWN
+                ),
+                "status": _wave_status(rows),
+                "ready": len(ready),
+                "approved_now": sum(
+                    1
+                    for op in ops
+                    if approved_now.get(op["op_id"]) == op["fingerprint"]
+                ),
+                "done": sum(1 for row in rows if row["status"] in (DONE, NOOP)),
+                "blocked": sum(
+                    1 for row in rows if row["status"] in (BLOCKED, NEEDS_DECISION)
+                ),
+                "deferred": sum(1 for row in rows if row["status"] == DEFERRED),
+                "external_prerequisites": external,
+            }
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# FR-51 Retirement readiness
+# ---------------------------------------------------------------------------
+def continuity_status(record: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if record is None:
+        return {
+            "status": UNKNOWN,
+            "evidence": None,
+            "source": None,
+            "by": None,
+            "at": None,
+        }
+    value = (record.get("destination") or {}).get("value") or {}
+    status = value.get("status") if isinstance(value, dict) else None
+    return {
+        "status": status if status in CONTINUITY_STATUSES else UNKNOWN,
+        "evidence": value.get("evidence") if isinstance(value, dict) else None,
+        "source": value.get("source") if isinstance(value, dict) else None,
+        "by": (record.get("provenance") or {}).get("actor"),
+        "at": (record.get("provenance") or {}).get("decided_at"),
+    }
+
+
+def retirement_readiness(
+    plan: Optional[Dict[str, Any]],
+    coverage: Optional[Dict[str, Any]],
+    continuity: Dict[str, Optional[Dict[str, Any]]],
+    landing: Iterable[Dict[str, Any]],
+    source_freshness: Optional[Dict[str, Any]],
+    critical_assets: Iterable[str] = (),
+    continuity_conflicts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Known outcomes and outstanding customer checks; never a retirement verdict."""
+
+    coverage = coverage or {}
+    visibility = coverage.get("visibility") or {}
+    operations = (plan or {}).get("operations") or []
+    tasks = (plan or {}).get("tasks") or {}
+    critical_keys = set(critical_assets) | {
+        key
+        for op in operations
+        if (op.get("priority") or {}).get("level") == "critical"
+        for key in op.get("source_keys") or []
+    }
+    gaps = []
+    for source in coverage.get("by_source") or []:
+        if source.get("disposition") != contract.GAP:
+            continue
+        keys = {
+            a.get("object_key")
+            for a in coverage.get("assets") or []
+            if a.get("source") == source.get("source")
+        }
+        gaps.append(
+            {
+                "source": source.get("source"),
+                "assets": source.get("assets"),
+                "critical": source in (coverage.get("critical_gaps") or [])
+                or bool(keys & critical_keys),
+                "note": source.get("behavior"),
+            }
+        )
+    preserved = [
+        {
+            "capability": cap.get("capability"),
+            "count": cap.get("count"),
+            "dispositions": cap.get("dispositions"),
+        }
+        for cap in coverage.get("by_capability") or []
+        if set(cap.get("dispositions") or {}) & {contract.PRESERVE, contract.GAP}
+    ]
+    outstanding = []
+    for op in operations:
+        if op["status"] in (DONE, NOOP) or not op["included"]:
+            continue
+        row = work_row(op, tasks)
+        outstanding.append(row)
+    by_assignee: Dict[str, int] = {}
+    for row in outstanding:
+        who = row["assigned_actor"] or row["assigned_scope"] or "Unassigned"
+        by_assignee[who] = by_assignee.get(who, 0) + 1
+    uncertain = [
+        {"task_id": t["task_id"], "title": t.get("title"), "status": t.get("status")}
+        for t in tasks.values()
+        if t.get("status") in (contract.UNCERTAIN, contract.FAILED, contract.PENDING)
+    ]
+    landing_rows = [
+        {
+            "title": row.get("title") or row.get("name"),
+            "state": row.get("state"),
+            "detail": row.get("detail"),
+        }
+        for row in landing
+        if row.get("state") != "ready"
+    ]
+    checks = []
+    for check in CONTINUITY_CHECKS:
+        entry = dict(check)
+        entry.update(continuity_status(continuity.get(check["key"])))
+        group = (continuity_conflicts or {}).get(check["key"])
+        if group:
+            # Different evidence recorded from the same earlier state: neither wins.
+            entry["status"] = CONFLICT
+            entry["evidence"] = "; ".join(
+                f"{(r.get('provenance') or {}).get('actor')}: "
+                f"{((r.get('destination') or {}).get('value') or {}).get('status')}"
+                for r in group
+            )
+        checks.append(entry)
+    return {
+        "generated_at": contract.utc_now(),
+        "source": {
+            "complete": bool(visibility.get("complete")),
+            "statement": visibility.get("statement"),
+            "incomplete_scopes": list(visibility.get("incomplete_scopes") or []),
+            "freshness": source_freshness,
+        },
+        "gaps": gaps,
+        "preserved": preserved,
+        "outstanding": outstanding,
+        "outstanding_by_assignee": by_assignee,
+        "unsettled_tasks": uncertain,
+        "landing_not_ready": landing_rows,
+        "continuity": checks,
+        "all_known_tasks_complete": not outstanding and not uncertain,
+        "statement": (
+            "This checklist lists known migration outcomes and outstanding customer checks. "
+            "It does not assess tenant-wide completeness, the continuity of security "
+            "controls, external API consumers, reports or integrations, and it is not "
+            "approval to retire Purview. Generating it changed nothing in Purview."
+        ),
+    }
+
+
+def _cell(value: Any) -> str:
+    return str("" if value is None else value).replace("|", "&#124;").replace("\n", " ")
+
+
+def readiness_markdown(readiness: Dict[str, Any], account: str) -> str:
+    """The retirement-readiness checklist as an exportable Markdown document."""
+
+    lines = [
+        f"# Purview retirement readiness checklist - {account}",
+        "",
+        f"Generated {readiness['generated_at']}.",
+        "",
+        f"> {readiness['statement']}",
+        "",
+        "## Source visibility and export",
+        "",
+        f"- Inventory complete: {'yes' if readiness['source']['complete'] else 'no'}",
+    ]
+    if readiness["source"].get("statement"):
+        lines.append(f"- {readiness['source']['statement']}")
+    freshness = readiness["source"].get("freshness") or {}
+    if freshness:
+        lines.append(
+            f"- Saved inventory from {freshness.get('inventoried_at') or 'unknown'}; "
+            + (
+                "source access verified in this session."
+                if freshness.get("verified")
+                else "source freshness unverified in this session."
+            )
+        )
+    for scope in readiness["source"]["incomplete_scopes"]:
+        lines.append(
+            f"- Incomplete: {_cell(scope.get('experience'))} / {_cell(scope.get('entity'))} "
+            f"({_cell(scope.get('status'))})"
+        )
+    lines += ["", "## Gaps", ""]
+    if readiness["gaps"]:
+        lines += ["| Source | Assets | Critical | Note |", "|---|---|---|---|"]
+        for gap in readiness["gaps"]:
+            lines.append(
+                f"| {_cell(gap['source'])} | {_cell(gap['assets'])} | "
+                f"{'yes' if gap['critical'] else 'no'} | {_cell(gap['note'])} |"
+            )
+    else:
+        lines.append("No source without a validated Fabric landing path was found.")
+    lines += ["", "## Preserved or deferred metadata", ""]
+    for cap in readiness["preserved"]:
+        lines.append(f"- {_cell(cap['capability'])}: {_cell(cap['count'])}")
+    if not readiness["preserved"]:
+        lines.append("None recorded.")
+    lines += ["", "## Outstanding migration work", ""]
+    if readiness["outstanding"]:
+        lines += [
+            "| Operation | Status | Assigned | Wave | Priority |",
+            "|---|---|---|---|---|",
+        ]
+        for row in readiness["outstanding"]:
+            lines.append(
+                f"| {_cell(row['title'])} | {_cell(row['status'])} | "
+                f"{_cell(row['assigned_actor'] or row['assigned_scope'] or 'Unassigned')} | "
+                f"{_cell(row['wave'] or '-')} | {_cell(row['priority'])} |"
+            )
+    else:
+        lines.append("No outstanding planned operations.")
+    for task in readiness["unsettled_tasks"]:
+        lines.append(f"- Not settled: {_cell(task['title'])} ({_cell(task['status'])})")
+    for row in readiness["landing_not_ready"]:
+        lines.append(
+            f"- Landing not ready: {_cell(row['title'])} ({_cell(row['state'])})"
+        )
+    lines += [
+        "",
+        "## Customer continuity checks",
+        "",
+        "| Check | Security | Status | Evidence | Source |",
+        "|---|---|---|---|---|",
+    ]
+    for check in readiness["continuity"]:
+        lines.append(
+            f"| {_cell(check['title'])} | {'yes' if check['security'] else 'no'} | "
+            f"{_cell(check['status'])} | {_cell(check['evidence'])} | {_cell(check['source'])} |"
+        )
+    return "\n".join(lines) + "\n"

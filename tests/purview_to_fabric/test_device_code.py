@@ -1,0 +1,221 @@
+"""Interactive Purview sign-in with the device code flow (fallback when the notebook identity
+cannot obtain Purview tokens)."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from sempy_labs.migration._purview_to_fabric import _widget
+from sempy_labs.migration._purview_to_fabric._auth import (
+    NOTEBOOK_IDENTITY_UNSUPPORTED,
+    PurviewTokenUnavailable,
+    default_token_provider,
+    device_code_token_provider,
+)
+from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
+from tests.purview_to_fabric import fakes
+from tests.purview_to_fabric.test_widget import _stand_in
+
+USER_CODE = "P2FT-ESTC"
+SIGN_IN = "https://microsoft.com/devicelogin"
+
+
+class _FakeDeviceCredential:
+    """Stands in for azure.identity.DeviceCodeCredential."""
+
+    instances = []
+
+    def __init__(self, user="adi@contoso.com", oid="oid-adi", fail=False, **options):
+        self.options = options
+        self.requests = []
+        self.token = fakes.fake_jwt(
+            {"tid": fakes.TENANT, "upn": user, "oid": oid, "exp": 4102444800}
+        )
+        self.fail = fail
+        _FakeDeviceCredential.instances.append(self)
+
+    def get_token(self, *scopes):
+        self.requests.append(scopes)
+        self.options["prompt_callback"](SIGN_IN, USER_CODE, "2026-11-29T00:15:00+00:00")
+        if self.fail:
+            raise RuntimeError(
+                "AADSTS53003: Access has been blocked by Conditional Access policies."
+            )
+        return SimpleNamespace(token=self.token, expires_on=4102444800)
+
+
+class _NotebookIdentity:
+    """The notebook identity as it behaves in Fabric today (verified live)."""
+
+    description = "notebook identity"
+
+    def __call__(self, force_refresh=False):
+        raise PurviewTokenUnavailable(
+            "The notebook identity cannot obtain a Purview token (INTERNAL_ERROR).",
+            NOTEBOOK_IDENTITY_UNSUPPORTED,
+        )
+
+    def identity(self):
+        return self()
+
+
+def test_the_device_code_provider_prompts_once_and_keeps_the_token_in_memory():
+    prompts = []
+    provider = device_code_token_provider(
+        fakes.TENANT, prompts.append, credential_factory=_FakeDeviceCredential
+    )
+    credential = _FakeDeviceCredential.instances[-1]
+    assert credential.options["tenant_id"] == fakes.TENANT
+    token = provider()
+    assert provider() == token and len(credential.requests) == 1
+    assert credential.requests[0] == ("https://purview.azure.net/.default",)
+    assert prompts == [
+        {
+            "verification_uri": SIGN_IN,
+            "user_code": USER_CODE,
+            "expires_on": "2026-11-29T00:15:00+00:00",
+        }
+    ]
+    assert provider.interactive_user is True
+    assert provider.identity()["object_id"] == "oid-adi"
+
+
+def test_default_provider_uses_device_code_when_asked(monkeypatch):
+    import azure.identity
+
+    monkeypatch.setattr(azure.identity, "DeviceCodeCredential", _FakeDeviceCredential)
+    provider = default_token_provider(
+        purview_auth="device_code", tenant_id=fakes.TENANT, prompt=lambda info: None
+    )
+    assert provider.description == "device code sign-in" and provider.interactive_user
+
+
+def _controller(device_options=None):
+    widget = _stand_in()
+    store, fabric = MemoryStateStore(), fakes.FakeFabric()
+
+    def factory(form):
+        session, _ = fakes.make_session(
+            store=store, fabric=fabric, token=_NotebookIdentity(), fabric_assets=True
+        )
+        return session
+
+    def device(tenant, prompt):
+        return device_code_token_provider(
+            tenant,
+            prompt,
+            credential_factory=lambda **o: _FakeDeviceCredential(
+                **(device_options or {}), **o
+            ),
+        )
+
+    controller = _widget.MigrationController(
+        widget, factory, lambda: [], lambda ws: [], device_code_provider=device
+    )
+    return controller, widget, store
+
+
+def test_sign_in_is_offered_when_the_notebook_identity_is_refused_and_then_works():
+    controller, widget, store = _controller()
+    form = {
+        "purview_account": fakes.ACCOUNT,
+        "lakehouse_id": "lh",
+        "auth_mode": "default",
+    }
+    controller.handle({"action": "connect", "form": form})
+    assert widget.connection["blocked"]
+    assert widget.connection["purview_auth_failure"] == NOTEBOOK_IDENTITY_UNSUPPORTED
+    assert "Sign in to Purview" in _widget._WIDGET_JS
+
+    controller.handle({"action": "device_sign_in", "form": form})
+    assert widget.device_code == {
+        "state": "signed_in"
+    }  # the code is not kept once used
+    assert not widget.connection["blocked"]
+    assert widget.connection["purview_auth"] == "device code sign-in"
+    assert widget.connection["purview_identity"] == "adi@contoso.com"
+    controller.handle({"action": "inventory"})
+    assert widget.snapshot["status"] == "complete"
+    # The token and the user code never reach the state, report, diagnostics or traits.
+    token = _FakeDeviceCredential.instances[-1].token
+    traits = json.dumps(vars(widget), default=str)
+    for text in (
+        json.dumps(store.documents, default=str),
+        widget.report_md,
+        widget.diagnostics,
+        traits,
+    ):
+        assert token not in text and USER_CODE not in text
+
+
+def test_the_widget_shows_the_code_while_waiting():
+    controller, widget, _ = _controller()
+    shown = []
+
+    def device(tenant, prompt):
+        def record(info):
+            prompt(info)
+            shown.append(dict(widget.device_code))
+
+        return device_code_token_provider(
+            tenant, record, credential_factory=_FakeDeviceCredential
+        )
+
+    controller.device_code_provider = device
+    form = {
+        "purview_account": fakes.ACCOUNT,
+        "lakehouse_id": "lh",
+        "auth_mode": "device_code",
+    }
+    controller.handle({"action": "connect", "form": form})
+    assert shown == [
+        {
+            "verification_uri": SIGN_IN,
+            "user_code": USER_CODE,
+            "expires_on": "2026-11-29T00:15:00+00:00",
+            "state": "waiting",
+        }
+    ]
+    assert not widget.connection["blocked"]
+
+
+def test_signing_in_as_another_user_than_the_fabric_session_is_blocked():
+    controller, widget, _ = _controller(
+        {"user": "mallory@contoso.com", "oid": "oid-mallory"}
+    )
+    form = {
+        "purview_account": fakes.ACCOUNT,
+        "lakehouse_id": "lh",
+        "auth_mode": "device_code",
+    }
+    controller.handle({"action": "connect", "form": form})
+    assert widget.connection["blocked"]
+    assert "signed in to Purview as mallory@contoso.com" in widget.connection["message"]
+    assert "adi@contoso.com" in widget.connection["message"]
+
+
+def test_a_blocked_device_code_sign_in_is_explained():
+    controller, widget, _ = _controller({"fail": True})
+    form = {
+        "purview_account": fakes.ACCOUNT,
+        "lakehouse_id": "lh",
+        "auth_mode": "device_code",
+    }
+    controller.handle({"action": "connect", "form": form})
+    assert widget.device_code["state"] == "failed"
+    assert "Conditional Access" in widget.device_code["message"]
+    assert "Key Vault" in _widget._WIDGET_JS
+
+
+def test_purview_auth_accepts_only_known_values():
+    with pytest.raises(ValueError):
+        _widget.purview_to_fabric(purview_account="x", purview_auth="password")
+
+
+def test_the_sign_in_link_is_limited_to_microsoft_sign_in_pages():
+    js = _widget._WIDGET_JS
+    assert (
+        "const SIGN_IN_URL = /^https:\\/\\/(www\\.)?microsoft\\.com\\/devicelogin" in js
+    )
+    assert 'rel="noopener noreferrer"' in js

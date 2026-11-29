@@ -1,0 +1,1257 @@
+"""Data landing planning (spec FR-21..FR-24, AC-07.2, AC-08.3, AC-09.2/09.3, AC-12.2).
+
+Purview-scanned sources without a Fabric identity can land in Fabric as a
+mirrored database (a replicated copy) or a OneLake shortcut (a reference), or
+need guided setup outside this tool. Each landing unit becomes one reviewable
+operation that states what is replicated or referenced, its ongoing load and
+cost, the source protections that do not carry across, and the prerequisites
+a person must complete. The tool never creates connections, never reuses
+source credentials, and never widens a mirror's table scope or a shortcut's
+path on its own. Nothing here writes to Fabric.
+"""
+
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+from sempy_labs.migration._purview_to_fabric import _contract as contract
+from sempy_labs.migration._purview_to_fabric._coverage import (
+    is_file_type,
+    normalize_type,
+    source_for_type,
+)
+from sempy_labs.migration._purview_to_fabric._effects import dispatch_record
+from sempy_labs.migration._purview_to_fabric._fabric import (
+    FabricOperationError,
+    Unverifiable,
+)
+from sempy_labs.migration._purview_to_fabric._planning import (
+    BLOCKED,
+    DONE,
+    NEEDS_DECISION,
+    READY,
+    _block,
+    _op,
+)
+
+PHASE_DATA = "data"
+# A path a person completes outside this tool; it is never executed (AC-22.4).
+GUIDED = "guided"
+RUNNING_STATES = ("Starting", "Running", "Paused")
+# A mirror may be deleted only when no replication is active or winding down (AC-33.3).
+DELETABLE_STATES = ("Stopped", "Initialized", "Initializing")
+
+_COMMON_SQL = [
+    (
+        "identity",
+        "The source server's managed identity is enabled for Fabric mirroring",
+    ),
+    ("grants", "The connection's login has the permissions mirroring requires"),
+    ("network", "Fabric can reach the source (public endpoint, VNet or gateway)"),
+]
+_GATEWAY = (
+    "gateway",
+    "An on-premises data gateway serves the connection and is online",
+)
+MIRROR_FAMILIES: Dict[str, Dict[str, Any]] = {
+    "Azure SQL Database": {
+        "type": "AzureSqlDatabase",
+        "layout": "db_schema_table",
+        "prereqs": _COMMON_SQL,
+    },
+    "Azure SQL Managed Instance": {
+        "type": "AzureSqlMI",
+        "layout": "db_schema_table",
+        "prereqs": _COMMON_SQL,
+    },
+    "SQL Server": {
+        "type": "MSSQL",
+        "layout": "db_schema_table",
+        "prereqs": [
+            (
+                "version",
+                "The SQL Server version, edition and OS are supported for mirroring",
+            ),
+            ("change_feed", "Change feed prerequisites are configured on the source"),
+            _GATEWAY,
+            ("grants", "The connection's login has the permissions mirroring requires"),
+        ],
+    },
+    "SQL Server on Azure-Arc": {
+        "type": "MSSQL",
+        "layout": "db_schema_table",
+        "prereqs": [
+            (
+                "engine",
+                "The underlying SQL Server engine qualifies (Arc registration alone does not)",
+            ),
+            ("change_feed", "Change feed prerequisites are configured on the source"),
+            _GATEWAY,
+        ],
+    },
+    "Azure Database for PostgreSQL": {
+        "type": "AzurePostgreSql",
+        "layout": "db_schema_table",
+        "prereqs": [
+            ("flexible", "The source is a supported Flexible Server configuration"),
+            (
+                "server_parameters",
+                "Logical replication server parameters and extensions are set",
+            ),
+            ("grants", "The connection's role has the permissions mirroring requires"),
+        ],
+    },
+    "Azure Database for MySQL": {
+        "type": "AzureMySql",
+        "layout": "db_table",
+        "preview": True,
+        "prereqs": [
+            (
+                "supported",
+                "The service version and authentication are supported by the preview",
+            ),
+            ("binlog", "Binary logging settings required by mirroring are configured"),
+        ],
+    },
+    "Azure Cosmos DB for SQL API": {
+        "type": "CosmosDb",
+        "layout": "db_container",
+        "needs_database": True,
+        "prereqs": [
+            ("nosql", "The account uses the NoSQL API in a supported region"),
+            ("continuous_backup", "Continuous backup is enabled on the account"),
+        ],
+    },
+    "Snowflake": {
+        "type": "Snowflake",
+        "layout": "db_schema_table",
+        "needs_database": True,
+        "egress": True,
+        "prereqs": [
+            (
+                "warehouse",
+                "The connection's Snowflake user has a warehouse and the required grants",
+            ),
+        ],
+    },
+    "Google BigQuery": {
+        "type": "GoogleBigQuery",
+        "layout": "dataset_table",
+        "egress": True,
+        "prereqs": [
+            (
+                "service_account",
+                "The connection's service account has the required BigQuery permissions",
+            ),
+            ("change_history", "Change history is enabled on the selected tables"),
+        ],
+    },
+    "Oracle": {
+        "type": "Oracle",
+        "layout": "schema_table",
+        "prereqs": [
+            ("logminer", "Archive logging and LogMiner are enabled"),
+            _GATEWAY,
+            ("grants", "The connection's user has the privileges mirroring requires"),
+        ],
+    },
+}
+TARGET_PROTECTION = (
+    "target_protection",
+    "Equivalent protection is set up and verified in Fabric for the replicated data",
+)
+SHORTCUT_FAMILIES = {
+    "Azure Data Lake Storage Gen2": "adlsGen2",
+    "Azure Blob Storage": "azureBlobStorage",
+    "Amazon S3": "amazonS3",
+    "Azure Databricks Hive Metastore": "storage",
+    "Hive Metastore Database": "storage",
+    "Dataverse": "dataverse",
+}
+_DATASPHERE = (
+    "Set up SAP Datasphere replication into an ADLS landing zone; the Fabric-side SAP "
+    "mirror follows only after the landing zone is verified."
+)
+GUIDED_PATHS = {
+    "Azure Data Explorer": "Create a Kusto database shortcut in a Real-Time Intelligence "
+    "eventhouse to this database. It is a read-only database shortcut, not a OneLake file "
+    "shortcut, and is not created automatically.",
+    "Azure Databricks Unity Catalog": "Use an existing mirrored Azure Databricks catalog in "
+    "Fabric (match it on the Data tab) or an eligible storage path; no generic database "
+    "mirror is created.",
+    "SAP Business Warehouse": _DATASPHERE,
+    "SAP ECC": _DATASPHERE,
+    "SAP S/4HANA": _DATASPHERE,
+}
+SECURITY_GAP = (
+    "Not carried over: source row-level security, column masking, object-level "
+    "permissions and source auditing. Equivalent protection must be set up in Fabric "
+    "(workspace roles, OneLake security, SQL analytics endpoint permissions) before the "
+    "data is shared."
+)
+_QUALIFIED = re.compile(
+    r"^(?P<scheme>[a-z0-9+.\-]+)://(?P<host>[^/]+)/?(?P<rest>.*)$", re.IGNORECASE
+)
+_TABLE_NAME = re.compile(r"^[A-Za-z0-9_]{1,256}$")
+_INVALID_NAME = re.compile(r'[\\/:*?"<>|#%]')
+
+
+def split_qualified_name(
+    qualified_name: Optional[str],
+) -> Optional[Tuple[str, str, List[str]]]:
+    """``(scheme, host, path segments)`` of a qualified name, without a column part."""
+
+    match = _QUALIFIED.match(str(qualified_name or "").split("#", 1)[0])
+    if not match:
+        return None
+    segments = [s for s in match.group("rest").split("/") if s]
+    return match.group("scheme").lower(), match.group("host").lower(), segments
+
+
+# Keyword segments some Purview sources put before each name, e.g. Cosmos DB
+# ``/dbs/<db>/colls/<container>`` and Snowflake ``/databases/<db>/schemas/<s>/tables/<t>``.
+_PATH_KEYWORDS = {
+    "dbs",
+    "colls",
+    "databases",
+    "schemas",
+    "tables",
+    "views",
+    "containers",
+    "collections",
+}
+
+
+def logical_segments(segments: List[str]) -> List[str]:
+    """The name segments of a qualified-name path, without keyword segments."""
+
+    if (
+        segments
+        and len(segments) % 2 == 0
+        and all(s.lower() in _PATH_KEYWORDS for s in segments[0::2])
+    ):
+        return segments[1::2]
+    return segments
+
+
+def mirror_location(
+    layout: str, segments: List[str]
+) -> Optional[Tuple[Optional[str], str, str]]:
+    """``(database, schema, table)`` of a table asset under a mirror layout."""
+
+    segments = logical_segments(segments)
+    if layout == "schema_table" and len(segments) >= 3:
+        # Oracle: oracle://<host>:<port>/<service>/<schema>/<table>
+        return segments[-3], segments[-2], segments[-1]
+    if layout == "db_schema_table" and len(segments) >= 3:
+        return segments[0], segments[1], segments[2]
+    if layout == "db_table" and len(segments) >= 2:
+        return segments[0], segments[0], segments[1]
+    if layout == "db_container" and len(segments) >= 2:
+        return segments[0], "", segments[1]
+    if layout in ("schema_table", "dataset_table") and len(segments) >= 2:
+        return None, segments[0], segments[1]
+    return None
+
+
+def table_label(schema: Optional[str], table: str) -> str:
+    return f"{schema}.{table}" if schema else table
+
+
+def mounted_names(definition: Optional[Dict[str, Any]]) -> Optional[List[str]]:
+    """Selected tables of a mirror definition, or None when it mirrors all tables."""
+
+    mounted = ((definition or {}).get("properties") or {}).get("mountedTables")
+    if mounted is None:
+        return None
+    return sorted(
+        table_label(
+            ((t.get("source") or {}).get("typeProperties") or {}).get("schemaName"),
+            ((t.get("source") or {}).get("typeProperties") or {}).get("tableName"),
+        )
+        for t in mounted
+    )
+
+
+def _is_table_format(asset: Dict[str, Any]) -> bool:
+    """A storage path qualifies for a Tables shortcut only with a recorded Delta format."""
+
+    payload = asset.get("payload") or {}
+    attributes = payload.get("attributes") or {}
+    values = (
+        attributes.get("format"),
+        attributes.get("fileFormat"),
+        payload.get("format"),
+        asset.get("source_type"),
+    )
+    return any("delta" in str(v or "").lower() for v in values)
+
+
+_ROOT_TARGETS = ("adlsGen2", "azureBlobStorage", "amazonS3")
+
+
+def shortcut_candidates(
+    storage: List[Tuple[str, Dict[str, Any]]],
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """The storage assets to propose shortcuts for: the deepest inventoried paths.
+
+    A storage account or service has no container to reference, and a container
+    or folder with inventoried paths below it would duplicate their shortcuts,
+    so both are left out; their selected paths are proposed instead.
+    """
+
+    def path_of(asset):
+        parsed = split_qualified_name(asset.get("qualified_name"))
+        if parsed is None:
+            return None
+        return f"{parsed[1]}/" + "/".join(parsed[2]).lower()
+
+    paths = [path_of(asset) for _, asset in storage]
+    result = []
+    for (source, asset), path in zip(storage, paths):
+        parsed = split_qualified_name(asset.get("qualified_name"))
+        if SHORTCUT_FAMILIES[source] in _ROOT_TARGETS and parsed and not parsed[2]:
+            continue
+        if path and any(
+            other and other != path and other.startswith(path.rstrip("/") + "/")
+            for other in paths
+        ):
+            continue
+        result.append((source, asset))
+    return result
+
+
+def valid_shortcut_name(name: str, tables: bool) -> Optional[str]:
+    """None when valid, otherwise why (a name is never changed silently, AC-23.4)."""
+
+    if not name or name != name.strip() or name.endswith("."):
+        return "Shortcut names cannot be empty or start or end with a space or period."
+    if len(name) > 256:
+        return "Shortcut names are limited to 256 characters."
+    if tables and not _TABLE_NAME.match(name):
+        return "Table shortcut names may use letters, digits and underscores only."
+    if _INVALID_NAME.search(name):
+        return 'Shortcut names cannot contain \\ / : * ? " < > | # %.'
+    return None
+
+
+def _target_entry(target: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """The ``(kind, properties)`` of a shortcut target; Fabric adds a ``type`` key."""
+
+    return next(
+        (k, v) for k, v in target.items() if k != "type" and isinstance(v, dict)
+    )
+
+
+def target_text(target: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not target:
+        return None
+    kind, value = _target_entry(target)
+    where = value.get("location") or value.get("environmentDomain") or ""
+    rest = value.get("subpath") or (
+        "/" + str(value["tableName"]) if value.get("tableName") else ""
+    )
+    return f"{kind}: {where}{rest}"
+
+
+def same_target(
+    existing: Optional[Dict[str, Any]], wanted: Optional[Dict[str, Any]]
+) -> bool:
+    """Whether an existing shortcut target is exactly the planned one."""
+
+    if not existing or not wanted:
+        return False
+    kind, value = _target_entry(wanted)
+    current = existing.get(kind) or {}
+    return all(
+        str(current.get(k) or "").rstrip("/").lower()
+        == str(v or "").rstrip("/").lower()
+        for k, v in value.items()
+    )
+
+
+class LandingPlanner:
+    """Adds data-landing operations to a ``Planner`` (sharing its reads and decisions)."""
+
+    def __init__(self, planner, matches: List[Dict[str, Any]], workspace_id):
+        self.p = planner
+        self.matches = matches
+        self.workspace_id = workspace_id
+
+    # -- shared inputs -------------------------------------------------------------------------
+    def _checklist(self, op: Dict[str, Any], items) -> List[str]:
+        """Guided prerequisites people record as done; returns the open ones (AC-21.2)."""
+
+        open_items = []
+        for key, label in items:
+            record = self.p.decisions.record(op["op_id"], f"prereq:{key}")
+            done = record is not None and bool(
+                self.p.decisions.get(op["op_id"], f"prereq:{key}")
+            )
+            provenance = (record or {}).get("provenance") or {}
+            op["checklist"].append(
+                {
+                    "key": key,
+                    "label": label,
+                    "done": done,
+                    "by": provenance.get("actor") if done else None,
+                    "at": provenance.get("decided_at") if done else None,
+                }
+            )
+            if not done:
+                open_items.append(label)
+        return open_items
+
+    def _connection(self, op: Dict[str, Any]) -> Optional[str]:
+        """The chosen connection, verified usable by this identity (AC-21.1)."""
+
+        connection_id = self.p.decisions.get(op["op_id"], "connection")
+        op["inputs"].append(
+            {
+                "aspect": "connection",
+                "label": "Fabric connection ID",
+                "value": connection_id or "",
+                "kind": "text",
+            }
+        )
+        if not connection_id:
+            _block(
+                op,
+                NEEDS_DECISION,
+                "Choose the Fabric connection to use. The tool never creates connections "
+                "or reuses source credentials.",
+            )
+            return None
+        connection, error = self.p._read(
+            f"connection|{connection_id}",
+            lambda: self.p.fabric.get_connection(connection_id),
+        )
+        if error is not None:
+            _block(
+                op,
+                BLOCKED,
+                f"Connection {connection_id} cannot be used by your identity "
+                f"({getattr(error, 'kind', 'unverifiable')}); nothing is retried under other "
+                "credentials. Ask its owner to share it with you, or choose another.",
+            )
+            return None
+        details = connection.get("connectionDetails") or {}
+        op["warnings"].append(
+            f"Uses connection '{connection.get('displayName') or connection_id}' "
+            f"({details.get('type') or 'unknown type'})."
+        )
+        return connection_id
+
+    def _workspace(self, op: Dict[str, Any]) -> Optional[str]:
+        workspace_id = (
+            self.p.decisions.get(op["op_id"], "workspace") or self.workspace_id
+        )
+        op["inputs"].append(
+            {
+                "aspect": "workspace",
+                "label": "Target workspace ID",
+                "value": workspace_id or "",
+                "kind": "text",
+            }
+        )
+        return workspace_id
+
+    def _new_op(self, op_id: str, kind: str, title: str, **fields) -> Dict[str, Any]:
+        fields.setdefault("checklist", [])
+        fields.setdefault("inputs", [])
+        fields.setdefault("disclosures", [])
+        op = _op(op_id, kind, PHASE_DATA, title, **fields)
+        self.p._apply_edits(op)
+        self.p.ops.append(op)
+        return op
+
+    # -- build -------------------------------------------------------------------------------
+    def build(self) -> None:
+        from sempy_labs.migration._purview_to_fabric._matching import (
+            MATCHED,
+            NOT_MATCHED_BY_CHOICE,
+        )
+
+        units: Dict[str, Dict[str, Any]] = {}
+        storage: List[Tuple[str, Dict[str, Any]]] = []
+        for match in self.matches:
+            # Assets this migration landed stay here, so their landing stays verified.
+            if match["status"] in (MATCHED, NOT_MATCHED_BY_CHOICE) and not match.get(
+                "landed"
+            ):
+                continue
+            asset = self.p.assets.get(match["source_key"]) or self.p.by_key.get(
+                match["source_key"]
+            )
+            if asset is None:
+                continue
+            source = source_for_type(asset.get("source_type"))
+            if source in MIRROR_FAMILIES:
+                self._collect(units, source, asset)
+            elif source in SHORTCUT_FAMILIES:
+                storage.append((source, asset))
+            elif source in GUIDED_PATHS:
+                self._plan_guided(source, asset)
+        for source, asset in shortcut_candidates(storage):
+            self._plan_shortcut(source, asset)
+        for unit in sorted(units.values(), key=lambda u: u["key"]):
+            self._plan_mirror(unit)
+
+    def _plan_guided(self, source: str, asset: Dict[str, Any]) -> None:
+        self._new_op(
+            f"guided|{asset['object_key']}",
+            "guided_landing",
+            f"Guided landing for '{asset.get('name')}'",
+            source_keys=[asset["object_key"]],
+            source_label=f"{asset.get('name')} ({source})",
+            destination_label=source,
+            disposition=contract.GUIDED,
+            status=GUIDED,
+            note=GUIDED_PATHS[source],
+            requires="Done by a person outside this tool",
+        )
+
+    # -- mirrors (FR-22) --------------------------------------------------------------------------
+    def _collect(self, units, source: str, asset: Dict[str, Any]) -> None:
+        family = MIRROR_FAMILIES[source]
+        parsed = split_qualified_name(asset.get("qualified_name"))
+        if parsed is None:
+            return
+        _, host, segments = parsed
+        kind = normalize_type(asset.get("source_type"))
+        if re.search(r"(_db|_database)$", kind):
+            names = logical_segments(segments)
+            database = names[0] if names else None
+            unit = self._unit(units, family, source, host, database)
+            unit["database_asset"] = asset
+            return
+        located = mirror_location(family["layout"], segments)
+        if located is None:
+            return
+        database, schema, table = located
+        unit = self._unit(units, family, source, host, database)
+        entry = {
+            "key": asset["object_key"],
+            "schema": schema,
+            "table": table,
+            "name": asset.get("name"),
+        }
+        if kind.endswith("_view"):
+            entry["reason"] = (
+                "views are not mirrored; excluded, not counted as mirrored."
+            )
+            unit["excluded"].append(entry)
+        elif is_file_type(asset.get("source_type")):
+            entry["reason"] = "not a table; excluded, not counted as mirrored."
+            unit["excluded"].append(entry)
+        else:
+            unit["tables"].append(entry)
+
+    @staticmethod
+    def _unit(units, family, source, host, database):
+        key = f"{family['type']}|{host}" + (f"|{database}" if database else "")
+        key = key.lower()
+        return units.setdefault(
+            key,
+            {
+                "key": key,
+                "source": source,
+                "host": host,
+                "database": database,
+                "tables": [],
+                "excluded": [],
+                "database_asset": None,
+            },
+        )
+
+    def _plan_mirror(self, unit: Dict[str, Any]) -> None:
+        family = MIRROR_FAMILIES[unit["source"]]
+        op_id = f"mirror|{unit['key']}"
+        label = unit["database"] or unit["host"]
+        tables = sorted(unit["tables"], key=lambda t: (t["schema"], t["table"]))
+        names = [table_label(t["schema"], t["table"]) for t in tables]
+        source_keys = sorted(
+            [t["key"] for t in tables]
+            + ([unit["database_asset"]["object_key"]] if unit["database_asset"] else [])
+        )
+        name = self.p.decisions.get(op_id, "value") or re.sub(
+            r"[^A-Za-z0-9_]", "_", label
+        )
+        op = self._new_op(
+            op_id,
+            "create_mirror",
+            f"Mirror '{label}' ({unit['source']})",
+            source_keys=source_keys,
+            source_hashes=sorted(
+                self.p.by_key[k]["payload_hash"]
+                for k in source_keys
+                if k in self.p.by_key
+            ),
+            source_label=f"{unit['host']}/{unit['database'] or ''}".rstrip("/"),
+            requires="Contributor on the target workspace and permission to use the connection",
+            editable=True,
+            edit_value=name,
+            landing={"representation": "Mirrored database", "metadata": "replication"},
+        )
+        chosen = self.p.decisions.get(op_id, "tables")
+        selected = [n for n in names if chosen is None or n in set(chosen)]
+        scope = self.p.decisions.get(op_id, "scope") or "selected"
+        op["inputs"].append(
+            {
+                "aspect": "tables",
+                "label": "Tables to mirror",
+                "value": selected,
+                "kind": "multi",
+                "options": [{"value": n, "label": n} for n in names],
+            }
+        )
+        op["choices"] = [
+            {"value": "selected", "label": "Only the selected tables"},
+            {"value": "all", "label": "All current and future tables"},
+        ]
+        op["choice"], op["choice_aspect"] = scope, "scope"
+        for excluded in unit["excluded"]:
+            op["warnings"].append(f"'{excluded['name']}': {excluded['reason']}")
+        mounted = [
+            {
+                "source": {
+                    "typeProperties": {
+                        "schemaName": t["schema"],
+                        "tableName": t["table"],
+                    }
+                }
+            }
+            for t in tables
+            if table_label(t["schema"], t["table"]) in selected
+        ]
+        op["disclosures"] = self._mirror_disclosures(family, scope, len(mounted))
+        if family.get("preview"):
+            op["warnings"].append(
+                "Documented preview source: supported and not blocked."
+            )
+        op["irreversible"].append(
+            "Removing the mirror later deletes its replicated copy; source-side preparation "
+            "(change capture, users, gateway) is never reversed by this tool."
+        )
+        op["after"] = {
+            "tables": selected if scope == "selected" else "all (including future)"
+        }
+        applied = self.p._applied_id(op_id)
+        applied_kind = (dispatch_record(self.p._latest_applied_task(op_id)) or {}).get(
+            "kind"
+        )
+        if applied and applied_kind == "reuse_mirror":
+            # Someone else's mirror, recorded once: never updated or started (AC-08.3).
+            recorded = dispatch_record(self.p._latest_applied_task(op_id))
+            op.update(
+                kind="reuse_mirror",
+                status=DONE,
+                requires=None,
+                editable=False,
+                destination=dict(recorded.get("destination") or {}, item_id=applied),
+                destination_label="Existing mirrored database (reused)",
+                disclosures=[],
+                irreversible=[],
+            )
+            return
+        if applied:
+            self._plan_update(op, applied, mounted, selected, scope)
+            self._plan_start(op, unit)
+            return
+        workspace_id = self._workspace(op)
+        existing = self._existing_mirrors(unit, workspace_id)
+        if existing and self._plan_reuse(op, existing, selected):
+            return
+        open_items = self._checklist(op, list(family["prereqs"]) + [TARGET_PROTECTION])
+        connection_id = self._connection(op)
+        source_properties: Dict[str, Any] = {"connection": connection_id}
+        if family.get("needs_database"):
+            source_properties["database"] = unit["database"]
+        definition: Dict[str, Any] = {
+            "properties": {
+                "source": {"type": family["type"], "typeProperties": source_properties},
+                "target": {
+                    "type": "MountedRelationalDatabase",
+                    "typeProperties": {"format": "Delta"},
+                },
+            }
+        }
+        if scope != "all":
+            # Omitting mountedTables would mirror all current and future tables (AC-22.5).
+            definition["properties"]["mountedTables"] = mounted
+        op["destination"] = {
+            "workspace_id": workspace_id,
+            "name": name,
+            "definition": definition,
+        }
+        op["destination_label"] = f"New mirrored database '{name}'"
+        if scope == "selected" and not mounted:
+            _block(op, BLOCKED, "No eligible tables are selected.")
+        if open_items:
+            _block(
+                op,
+                NEEDS_DECISION,
+                "Guided setup pending: "
+                + "; ".join(open_items)
+                + ". The tool does not make these changes; record each one once done.",
+            )
+        if not workspace_id:
+            _block(op, NEEDS_DECISION, "Choose the target workspace.")
+        elif _INVALID_NAME.search(name) or not name.strip():
+            _block(
+                op,
+                BLOCKED,
+                "The mirrored database name is not valid; edit it (it is never renamed "
+                "silently).",
+            )
+        else:
+            items, _ = self.p._read(
+                f"ws_items|{workspace_id}",
+                lambda: self.p.fabric.list_workspace_items(workspace_id),
+            )
+            if any(
+                str(i.get("displayName")).casefold() == name.casefold()
+                and str(i.get("type")).lower() == "mirroreddatabase"
+                for i in items or []
+            ):
+                _block(
+                    op,
+                    NEEDS_DECISION,
+                    f"A mirrored database named '{name}' already exists in the workspace; "
+                    "edit the name.",
+                )
+        self._plan_start(op, unit)
+
+    @staticmethod
+    def _mirror_disclosures(family, scope: str, selected: int) -> List[str]:
+        """What a mirror replicates, runs, loads and costs (AC-09.2, AC-09.3, AC-21.4)."""
+
+        disclosures = [
+            f"Data replication: every row of "
+            f"{selected if scope == 'selected' else 'all'} table(s) is copied into OneLake "
+            "as Delta tables.",
+            "Ongoing operation: once started, source changes keep replicating until "
+            "mirroring is stopped.",
+            "Source load: an initial snapshot, then ongoing change capture.",
+            "Capacity and storage: replication uses Fabric capacity and OneLake storage.",
+            (
+                "Source costs: the source provider may charge for compute and data egress."
+                if family.get("egress")
+                else "Egress: data movement across regions may be charged."
+            ),
+            "Metadata: table and column descriptions, classifications and terms are not "
+            "migrated by mirroring.",
+            SECURITY_GAP,
+        ]
+        if scope == "all":
+            disclosures.insert(
+                0,
+                "Continuing scope: ALL current and FUTURE tables are mirrored; tables added "
+                "later start replicating without another approval.",
+            )
+        return disclosures
+
+    def _plan_reuse(self, op, existing, selected) -> bool:
+        """Record an existing representation of the source instead of creating one."""
+
+        op["choices"] = [
+            {
+                "value": m["id"],
+                "label": f"Reuse existing mirror '{m['displayName']}' ({m['id']})",
+            }
+            for m in existing
+        ] + [{"value": "new", "label": "Create a new mirror"}]
+        choice = self.p.decisions.get(op["op_id"], "reuse")
+        if choice is None and len(existing) == 1:
+            choice = existing[0]["id"]
+        op["choice"], op["choice_aspect"] = choice, "reuse"
+        chosen = next((m for m in existing if m["id"] == choice), None)
+        if chosen is None:
+            if choice != "new":
+                _block(
+                    op,
+                    NEEDS_DECISION,
+                    f"{len(existing)} existing mirrored databases represent this source; "
+                    "choose one or create a new mirror.",
+                )
+            return False
+        mounted = chosen.get("tables")
+        op.update(
+            kind="reuse_mirror",
+            requires=None,
+            editable=False,
+            destination={
+                "workspace_id": chosen["workspaceId"],
+                "item_id": chosen["id"],
+            },
+            destination_label=f"Existing mirrored database '{chosen['displayName']}'",
+            before={"tables": mounted if mounted is not None else "all"},
+            after={"tables": mounted if mounted is not None else "all"},
+            disclosures=[],
+            irreversible=[],
+            status=READY,
+        )
+        if len(existing) > 1:
+            op["warnings"].append(
+                f"{len(existing) - 1} other representation(s) of this source stay as they "
+                "are; nothing is replaced or deleted."
+            )
+        missing = [t for t in selected if mounted is not None and t not in mounted]
+        if missing:
+            op["warnings"].append(
+                f"{len(missing)} inventoried table(s) are not in this mirror; they are not "
+                "added automatically."
+            )
+        return True
+
+    def _plan_update(self, op, item_id, mounted, selected, scope) -> None:
+        """A mirror this migration created: scope changes need a new approval (AC-12.2)."""
+
+        recorded = (
+            dispatch_record(self.p._latest_applied_task(op["op_id"])) or {}
+        ).get("destination") or {}
+        workspace_id = recorded.get("workspace_id")
+        op["destination_label"] = f"Mirrored database '{recorded.get('name')}'"
+        current, error = self.p._read(
+            f"mirror_def|{item_id}",
+            lambda: self.p.fabric.get_mirror_definition(workspace_id, item_id),
+        )
+        op.update(destination={"workspace_id": workspace_id, "item_id": item_id})
+        if error is not None:
+            op["status"] = DONE
+            op["warnings"].append(
+                "The mirror's current table selection cannot be read."
+            )
+            return
+        now = mounted_names(current)
+        wanted = sorted(selected) if scope == "selected" else None
+        if now == wanted:
+            op["status"] = DONE
+            return
+        properties = dict((current or {}).get("properties") or {})
+        if wanted is None:
+            properties.pop("mountedTables", None)
+        else:
+            properties["mountedTables"] = mounted
+        op.update(
+            kind="update_mirror_tables",
+            title=op["title"].replace("Mirror", "Change the tables of mirror", 1),
+            destination={
+                "workspace_id": workspace_id,
+                "item_id": item_id,
+                "definition": {"properties": properties},
+            },
+            before={"tables": now if now is not None else "all (including future)"},
+            after={
+                "tables": wanted if wanted is not None else "all (including future)"
+            },
+            requires="Contributor on the mirror's workspace",
+        )
+        op["warnings"].append(
+            "This migration created the mirror; its table scope changes only with this approval."
+        )
+        if wanted == []:
+            _block(
+                op,
+                BLOCKED,
+                "No tables are selected; remove the mirror through undo instead.",
+            )
+
+    def _plan_start(self, mirror_op, unit) -> None:
+        op = self._new_op(
+            f"mirror_start|{unit['key']}",
+            "start_mirror",
+            f"Start replication of '{unit['database'] or unit['host']}'",
+            source_keys=list(mirror_op["source_keys"]),
+            source_label=mirror_op["source_label"],
+            destination={
+                "workspace_id": mirror_op["destination"].get("workspace_id"),
+                "item": {"op": mirror_op["op_id"]},
+            },
+            destination_label=mirror_op["destination_label"],
+            after={"replication": "running"},
+            requires="Contributor on the target workspace",
+            depends_on=[mirror_op["op_id"]],
+            disclosures=[
+                "Starts continuous replication: source load, capacity use and any source "
+                "or egress charges begin now and continue until replication is stopped.",
+                "Starting is not readiness: tables are ready only once they report "
+                "replicating (see Landing readiness).",
+            ],
+            landing={"representation": "Mirrored database", "metadata": "replication"},
+        )
+        if self.p._applied_id(op["op_id"]):
+            # Replication was started once; a table-scope change does not start it again.
+            op["status"] = DONE
+
+    def _existing_mirrors(self, unit, workspace_id) -> List[Dict[str, Any]]:
+        """Mirrored databases that already represent this physical source (AC-07.2)."""
+
+        if not workspace_id:
+            return []
+        family = MIRROR_FAMILIES[unit["source"]]
+        mirrors, _ = self.p._read(
+            f"mirrors|{workspace_id}",
+            lambda: self.p.fabric.list_mirrored_databases(workspace_id),
+        )
+        found = []
+        for mirror in mirrors or []:
+            definition, error = self.p._read(
+                f"mirror_def|{mirror['id']}",
+                lambda m=mirror: self.p.fabric.get_mirror_definition(
+                    workspace_id, m["id"]
+                ),
+            )
+            source = ((definition or {}).get("properties") or {}).get("source") or {}
+            if error is not None or source.get("type") != family["type"]:
+                continue
+            props = source.get("typeProperties") or {}
+            database = str(unit["database"] or "").casefold()
+            if (
+                family.get("needs_database")
+                and str(props.get("database") or "").casefold() != database
+            ):
+                continue
+            connection, conn_error = self.p._read(
+                f"connection|{props.get('connection')}",
+                lambda c=props.get("connection"): self.p.fabric.get_connection(c),
+            )
+            path = str(
+                ((connection or {}).get("connectionDetails") or {}).get("path") or ""
+            ).casefold()
+            if conn_error is not None or unit["host"] not in path:
+                continue
+            if database and not family.get("needs_database") and database not in path:
+                continue
+            found.append(
+                dict(mirror, workspaceId=workspace_id, tables=mounted_names(definition))
+            )
+        return found
+
+    # -- shortcuts (FR-23) -------------------------------------------------------------------------
+    def _plan_shortcut(self, source: str, asset: Dict[str, Any]) -> None:
+        target_type = SHORTCUT_FAMILIES[source]
+        op_id = f"shortcut|{asset['object_key']}"
+        verified_table = _is_table_format(asset) or target_type == "dataverse"
+        representation = self.p.decisions.get(op_id, "representation") or (
+            "Tables" if verified_table else "Files"
+        )
+        raw_name = str(asset.get("name") or "shortcut")
+        default_name = (
+            re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
+            if representation == "Tables"
+            else raw_name
+        )
+        name = self.p.decisions.get(op_id, "value") or default_name
+        op = self._new_op(
+            op_id,
+            "create_shortcut",
+            f"Shortcut to '{asset.get('name')}' ({source})",
+            source_keys=[asset["object_key"]],
+            source_hashes=[asset["payload_hash"]] if asset.get("payload_hash") else [],
+            source_label=str(asset.get("qualified_name") or asset.get("name")),
+            requires="Contributor on the target lakehouse and permission to use the connection",
+            editable=True,
+            edit_value=name,
+            landing={
+                "representation": f"{representation} shortcut",
+                "metadata": "reference",
+                "table_recognition": representation == "Tables",
+            },
+        )
+        op["choices"] = [
+            {"value": "Files", "label": "Files (exposes files, not tables)"}
+        ] + (
+            [{"value": "Tables", "label": "Tables (verified Delta table path)"}]
+            if verified_table
+            else []
+        )
+        op["choice"], op["choice_aspect"] = representation, "representation"
+        op["disclosures"] = [
+            "Data reference: nothing is copied; reads go to the source storage, which may "
+            "charge for transactions and egress.",
+            (
+                "Metadata discovery: Fabric discovers the Delta table after the shortcut "
+                "exists; table metadata waits for that discovery."
+                if representation == "Tables"
+                else "Files only: the shortcut exposes files; no table or column metadata is "
+                "migrated, and none is counted as migrated."
+            ),
+            "Access follows the connection's credentials; source permissions are not "
+            "carried over.",
+        ]
+        if representation == "Tables" and not verified_table:
+            _block(
+                op,
+                BLOCKED,
+                "A Tables shortcut needs a verified Delta table path; use Files instead.",
+            )
+        workspace_id = self._workspace(op)
+        lakehouse_id = self.p.decisions.get(op_id, "lakehouse")
+        op["inputs"].append(
+            {
+                "aspect": "lakehouse",
+                "label": "Target lakehouse ID",
+                "value": lakehouse_id or "",
+                "kind": "text",
+            }
+        )
+        target, problem = self._shortcut_target(target_type, asset, op)
+        open_items = (
+            self._checklist(
+                op,
+                [
+                    (
+                        "managed_lake",
+                        "Link to Fabric (managed-lake export) is prepared for this table",
+                    )
+                ],
+            )
+            if target_type == "dataverse"
+            else []
+        )
+        connection_id = self._connection(op)
+        if target is not None and connection_id:
+            next(iter(target.values()))["connectionId"] = connection_id
+        path = representation
+        op["destination"] = {
+            "workspace_id": workspace_id,
+            "lakehouse_id": lakehouse_id,
+            "path": path,
+            "name": name,
+            "target": target,
+        }
+        op["destination_label"] = (
+            f"{path}/{name} in lakehouse {lakehouse_id or '(choose)'}"
+        )
+        op["after"] = {"shortcut": f"{path}/{name}", "target": target_text(target)}
+        if problem:
+            _block(
+                op,
+                NEEDS_DECISION if problem.startswith("Provide") else BLOCKED,
+                problem,
+            )
+        name_problem = valid_shortcut_name(name, representation == "Tables")
+        if name_problem:
+            _block(
+                op, BLOCKED, name_problem + " Edit it; it is never renamed silently."
+            )
+        if open_items:
+            _block(
+                op,
+                NEEDS_DECISION,
+                "Guided setup pending: " + "; ".join(open_items) + ".",
+            )
+        if not workspace_id or not lakehouse_id:
+            _block(op, NEEDS_DECISION, "Choose the target workspace and lakehouse.")
+            return
+        lakehouse, lakehouse_error = self.p._read(
+            f"item|{lakehouse_id}",
+            lambda: self.p.fabric.get_item(workspace_id, lakehouse_id),
+        )
+        if lakehouse_error is not None or not lakehouse:
+            _block(
+                op, BLOCKED, "The target lakehouse cannot be found in that workspace."
+            )
+            return
+        if str(lakehouse.get("type")).lower() != "lakehouse":
+            _block(op, BLOCKED, "The target item is not a lakehouse.")
+            return
+        op["destination_label"] = (
+            f"{path}/{name} in lakehouse '{lakehouse.get('displayName')}'"
+        )
+        if self.p._applied_id(op_id):
+            op["status"] = DONE
+            return
+        existing, error = self.p._read(
+            f"shortcut|{workspace_id}|{lakehouse_id}|{path}|{name}",
+            lambda: self.p.fabric.get_shortcut(workspace_id, lakehouse_id, path, name),
+        )
+        if error is not None:
+            _block(op, BLOCKED, "Existing shortcuts in the lakehouse cannot be read.")
+        elif existing and same_target(existing.get("target"), target):
+            op.update(
+                kind="reuse_shortcut", requires=None, disclosures=op["disclosures"][1:]
+            )
+            op["warnings"].append(
+                "This shortcut already exists; it is recorded and reused."
+            )
+        elif existing:
+            op["before"] = {
+                "shortcut": f"{path}/{name}",
+                "target": target_text(existing.get("target")),
+            }
+            if self.p.decisions.get(op_id, "overwrite"):
+                op["destination"]["overwrite"] = True
+                op["irreversible"].append(
+                    "Overwriting replaces the existing shortcut's target; undo does not "
+                    "restore it automatically."
+                )
+            else:
+                _block(
+                    op,
+                    NEEDS_DECISION,
+                    f"A shortcut '{path}/{name}' already exists with a different target; "
+                    "rename this one or explicitly choose to overwrite it.",
+                )
+
+    def _shortcut_target(self, target_type, asset, op):
+        """The exact target of a shortcut; a path is never widened (AC-23.4)."""
+
+        parsed = split_qualified_name(asset.get("qualified_name"))
+        if target_type == "storage":
+            path = self.p.decisions.get(op["op_id"], "storage_path")
+            op["inputs"].append(
+                {
+                    "aspect": "storage_path",
+                    "label": "Approved backing storage path (https://<account>.dfs.core.windows.net/<container>/<path>)",
+                    "value": path or "",
+                    "kind": "text",
+                }
+            )
+            if not path:
+                return None, (
+                    "Provide the customer-approved backing storage path; metastore "
+                    "semantics are not imported and no path is inferred."
+                )
+            parsed = split_qualified_name(path)
+            if parsed is None or not parsed[1].endswith(".dfs.core.windows.net"):
+                return None, "The storage path must be an ADLS Gen2 https URL."
+            target_type = "adlsGen2"
+        if parsed is None:
+            return None, "The source path cannot be read from its qualified name."
+        _, host, segments = parsed
+        fixed = []
+        for segment in segments:
+            if "{" in segment:
+                break
+            fixed.append(segment)
+        if len(fixed) < len(segments):
+            # A resource set's qualified name is a file pattern, not a path.
+            op["warnings"].append(
+                f"This is a resource set (a file pattern). The shortcut references its "
+                f"fixed folder '/{'/'.join(fixed)}', which may also hold other files."
+            )
+            segments = fixed
+        if not segments and target_type in ("adlsGen2", "azureBlobStorage", "amazonS3"):
+            return None, "A shortcut needs a container or folder, not a whole account."
+        subpath = "/" + "/".join(segments)
+        if target_type in ("adlsGen2", "azureBlobStorage"):
+            return {
+                target_type: {"location": f"https://{host}", "subpath": subpath}
+            }, None
+        if target_type == "amazonS3":
+            op["warnings"].append(
+                "Check that the bucket's regional endpoint matches the connection."
+            )
+            return {
+                "amazonS3": {
+                    "location": f"https://{host}.s3.amazonaws.com",
+                    "subpath": subpath,
+                }
+            }, None
+        return {
+            "dataverse": {
+                "environmentDomain": f"https://{host}",
+                "tableName": segments[-1] if segments else asset.get("name"),
+            }
+        }, None
+
+
+# ---------------------------------------------------------------------------
+# Readiness (FR-24)
+# ---------------------------------------------------------------------------
+def _unknown(what: str, exc: Exception) -> Dict[str, Any]:
+    return {
+        "state": "unknown",
+        "detail": f"{what} cannot be read ({getattr(exc, 'kind', 'unverifiable')}).",
+    }
+
+
+def mirror_readiness(fabric, workspace_id: str, item_id: str) -> Dict[str, Any]:
+    """Readiness of a mirror, reported separately from its creation (AC-24.1, AC-24.3)."""
+
+    try:
+        item = fabric.get_item(workspace_id, item_id)
+    except (FabricOperationError, Unverifiable) as exc:
+        return _unknown("The mirror", exc)
+    if item is None:
+        return {
+            "state": "provisioning",
+            "detail": "Created; the item is not available yet.",
+        }
+    try:
+        status = fabric.get_mirroring_status(workspace_id, item_id)
+        tables = fabric.get_tables_mirroring_status(workspace_id, item_id)
+    except (FabricOperationError, Unverifiable) as exc:
+        return _unknown("Replication status", exc)
+    failed = [
+        table_label(t.get("schema"), t.get("table"))
+        for t in tables
+        if t.get("error") or str(t.get("status")).lower() == "failed"
+    ]
+    current = status.get("status")
+    if status.get("error"):
+        state = "failed"
+    elif current == "Initialized":
+        state = "not_started"
+    elif current in ("Stopped", "Stopping"):
+        state = "stopped"
+    elif failed:
+        state = "failed"
+    elif (
+        current == "Running"
+        and tables
+        and all(
+            str(t.get("status")).lower() in ("replicating", "running") for t in tables
+        )
+    ):
+        state = "ready"
+    else:
+        state = "initializing"
+    return {
+        "state": state,
+        "status": current,
+        "error": status.get("error"),
+        "tables": tables,
+        "failed_tables": failed,
+        "detail": {
+            "ready": "Replicating.",
+            "initializing": "Created and starting; tables are not replicated yet.",
+            "not_started": "Created; replication has not started.",
+            "stopped": "Replication is stopped.",
+            "failed": "Replication failed; the created mirror remains.",
+        }[state],
+    }
+
+
+def shortcut_readiness(fabric, destination: Dict[str, Any]) -> Dict[str, Any]:
+    """A shortcut exists; a Tables shortcut is ready only once its table is discovered (AC-24.2)."""
+
+    try:
+        existing = fabric.get_shortcut(
+            destination["workspace_id"],
+            destination["lakehouse_id"],
+            destination["path"],
+            destination["name"],
+        )
+    except (FabricOperationError, Unverifiable) as exc:
+        return _unknown("The shortcut", exc)
+    if not existing:
+        return {"state": "missing", "detail": "The shortcut no longer exists."}
+    if destination["path"] != "Tables":
+        return {
+            "state": "ready",
+            "detail": "Files reference; no table metadata is migrated.",
+        }
+    try:
+        tables = fabric.list_lakehouse_tables(
+            destination["workspace_id"], destination["lakehouse_id"]
+        )
+    except (FabricOperationError, Unverifiable):
+        tables = None
+    if tables is not None and destination["name"] in tables:
+        return {"state": "ready", "detail": "The table is discovered."}
+    return {
+        "state": "pending_discovery",
+        "detail": "Waiting for Fabric to discover the table; no table metadata is guessed.",
+    }

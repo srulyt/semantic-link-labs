@@ -1,0 +1,1089 @@
+"""Fabric side of the migration: identity, workspace scope and permission preflight.
+
+The default adapter reuses Semantic Link Labs' own Fabric functions and
+``_base_api`` (with Service Principal support), rather than a separate HTTP
+stack. Where an existing Semantic Link Labs wrapper cannot return what a
+safeguard needs (a created ID, a tag's scope, per-item label results), the
+same documented endpoint is called through ``_base_api``.
+"""
+
+from typing import Any, Dict, List, Optional, Tuple
+
+from sempy_labs.migration._purview_to_fabric._auth import (
+    identity_from_claims,
+    jwt_claims,
+)
+from sempy_labs.migration._purview_to_fabric._contract import (
+    AUTHORIZED,
+    DENIED_PERMISSION,
+    UNKNOWN,
+)
+from sempy_labs.migration._purview_to_fabric._redaction import safe_detail
+
+DOMAIN_NAME_LIMIT = 40
+DESCRIPTION_LIMIT = 256
+TAG_NAME_LIMIT = 40
+TAGS_PER_ITEM = 10
+TENANT_TAG_LIMIT = 10000
+LABEL_BATCH_LIMIT = 2000
+# Fabric's "no default label" value for a domain's defaultLabelId.
+EMPTY_LABEL_ID = "00000000-0000-0000-0000-000000000000"
+
+
+class Unverifiable(Exception):
+    """A destination fact cannot be established through a documented read."""
+
+
+class FabricOperationError(Exception):
+    """A classified Fabric failure.
+
+    ``kind`` is one of ``"denied"`` (401/403), ``"throttled"`` (429, with
+    ``retry_after`` seconds), ``"not_found"``, ``"conflict"``, ``"invalid"``,
+    ``"uncertain"`` (timeout, transport error or 5xx on a write: the change may
+    have been applied) or ``"failed"``.
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        detail: str,
+        status: Optional[int] = None,
+        retry_after: Optional[float] = None,
+    ):
+        super().__init__(detail)
+        self.kind = kind
+        self.status = status
+        self.retry_after = retry_after
+        self.detail = detail
+
+
+def classify_fabric_error(exc: BaseException, write: bool) -> FabricOperationError:
+    if isinstance(exc, FabricOperationError):
+        return exc
+    status = http_status_of(exc)
+    detail = safe_detail(str(exc), 300)
+    if status in (401, 403):
+        return FabricOperationError("denied", detail, status)
+    if status == 429:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None) or {}
+        try:
+            retry_after = float(headers.get("Retry-After") or 60)
+        except (TypeError, ValueError):
+            retry_after = 60.0
+        return FabricOperationError("throttled", detail, status, retry_after)
+    if status == 404:
+        return FabricOperationError("not_found", detail, status)
+    if status == 409:
+        return FabricOperationError("conflict", detail, status)
+    if status is not None and 400 <= status < 500:
+        return FabricOperationError("invalid", detail, status)
+    # 5xx, timeouts and transport errors: a write may have been applied.
+    return FabricOperationError("uncertain" if write else "failed", detail, status)
+
+
+def http_status_of(exc: BaseException) -> Optional[int]:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    return status if isinstance(status, int) else None
+
+
+def check_from_probe(probe, denied_statuses=(401, 403)) -> Tuple[str, Optional[str]]:
+    """Run a read probe and map its result to authorized / denied / unknown."""
+
+    try:
+        probe()
+        return AUTHORIZED, None
+    except Exception as exc:
+        status = http_status_of(exc)
+        if status in denied_statuses:
+            return DENIED_PERMISSION, f"HTTP {status}"
+        return UNKNOWN, safe_detail(str(exc), 200)
+
+
+class FabricAdapter:
+    """Interface of the Fabric side; replaced by a fake in tests and previews."""
+
+    def tenant_id(self) -> Optional[str]:
+        raise NotImplementedError
+
+    def actor(self) -> Dict[str, Optional[str]]:
+        """Non-secret identity of the current user or service principal."""
+
+        raise NotImplementedError
+
+    def resolve_workspace(self, workspace: Optional[str]) -> Tuple[str, str]:
+        raise NotImplementedError
+
+    def list_workspaces(self) -> List[Dict[str, str]]:
+        """Workspaces the current identity can access."""
+
+        raise NotImplementedError
+
+    def probe_admin_domains(self) -> None:
+        """Read tenant domains (requires Fabric administrator); raise on failure."""
+
+        raise NotImplementedError
+
+    def probe_tags(self) -> None:
+        """Read tenant tags; raise on failure."""
+
+        raise NotImplementedError
+
+    # -- Phase 2 reads (raise FabricOperationError or Unverifiable) ----------
+    def is_service_principal(self) -> bool:
+        """Whether writes run as a service principal rather than a user."""
+
+        return False
+
+    def get_item(self, workspace_id: str, item_id: str) -> Optional[Dict[str, Any]]:
+        """``{id, type, displayName, description, workspaceId, tags}`` or None if absent."""
+
+        raise NotImplementedError
+
+    def list_workspace_items(self, workspace_id: str) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def find_items_by_name(self, name: str) -> List[Dict[str, Any]]:
+        """Items with this display name in the workspaces the identity can access."""
+
+        raise NotImplementedError
+
+    def list_domains(self) -> List[Dict[str, Any]]:
+        """``{id, displayName, description, parentDomainId}`` for every Fabric domain."""
+
+        raise NotImplementedError
+
+    def get_workspace_domain(self, workspace_id: str) -> Optional[str]:
+        """The workspace's current domain ID (None when unassigned)."""
+
+        raise NotImplementedError
+
+    def list_tags(self) -> List[Dict[str, Any]]:
+        """``{id, displayName, scope: {type, domainId}}`` for every Fabric tag."""
+
+        raise NotImplementedError
+
+    def list_labels(self) -> List[Dict[str, Any]]:
+        """``{id, name, priority}`` of the tenant's sensitivity labels."""
+
+        raise Unverifiable("Sensitivity labels cannot be listed.")
+
+    def get_item_label(self, workspace_id: str, item_id: str) -> Optional[str]:
+        """The item's current sensitivity label ID (None when unlabeled)."""
+
+        raise Unverifiable("The item's current label cannot be read.")
+
+    def get_domain_default_label(self, domain_id: str) -> Optional[str]:
+        """The domain's default sensitivity label ID (None when not set)."""
+
+        raise Unverifiable("The domain's default sensitivity label cannot be read.")
+
+    # -- Phase 2 writes (raise FabricOperationError) ----------------------------
+    def create_domain(
+        self, name: str, description: Optional[str], parent_id: Optional[str]
+    ) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def update_domain_description(self, domain_id: str, description: str) -> None:
+        raise NotImplementedError
+
+    def assign_workspace_domain(self, domain_id: str, workspace_id: str) -> None:
+        raise NotImplementedError
+
+    def set_item_description(
+        self, workspace_id: str, item_id: str, description: str
+    ) -> None:
+        raise NotImplementedError
+
+    def create_tag(self, name: str, domain_id: Optional[str]) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def apply_tags(
+        self, workspace_id: str, item_id: str, item_type: str, tag_ids: List[str]
+    ) -> None:
+        raise NotImplementedError
+
+    def set_label(self, label_id: str, items: List[Dict[str, str]]) -> Dict[str, str]:
+        """Assign a label; returns ``{item_id: "Succeeded" | other status}`` per item."""
+
+        raise NotImplementedError
+
+    # -- Phase 3: names, dependency reads and reversals ------------------------------
+    def workspace_name(self, workspace_id: str) -> Optional[str]:
+        """The workspace's display name, or None when it cannot be read."""
+
+        return None
+
+    def list_domain_workspaces(self, domain_id: str) -> List[str]:
+        """IDs of the workspaces assigned to a domain."""
+
+        raise NotImplementedError
+
+    def list_tag_assignments(
+        self, tag_ids: List[str]
+    ) -> Dict[str, List[Dict[str, str]]]:
+        """``{tag_id: [{workspace_id, item_id, name}]}``: every item each tag is applied to.
+
+        Raises
+        ------
+        Unverifiable
+            When the tenant-wide assignments cannot be established.
+        """
+
+        raise Unverifiable("The items a tag is applied to cannot be listed.")
+
+    def delete_domain(self, domain_id: str) -> None:
+        raise NotImplementedError
+
+    def unassign_workspace_domain(self, domain_id: str, workspace_id: str) -> None:
+        raise NotImplementedError
+
+    def unapply_tags(
+        self, workspace_id: str, item_id: str, item_type: str, tag_ids: List[str]
+    ) -> None:
+        raise NotImplementedError
+
+    def delete_tag(self, tag_id: str) -> None:
+        raise NotImplementedError
+
+    # -- Phase 4: connections, mirrors, shortcuts (FR-21..FR-24) -------------------------
+    def get_connection(self, connection_id: str) -> Dict[str, Any]:
+        """``{id, displayName, connectivityType, connectionDetails: {type, path}}``.
+
+        Raises ``FabricOperationError`` (``denied`` / ``not_found``) when the
+        current identity cannot use it (AC-21.1).
+        """
+
+        raise NotImplementedError
+
+    def list_lakehouse_tables(self, workspace_id: str, lakehouse_id: str) -> List[str]:
+        raise NotImplementedError
+
+    def list_mirrored_databases(self, workspace_id: str) -> List[Dict[str, Any]]:
+        """``{id, displayName}`` of the workspace's mirrored databases."""
+
+        raise NotImplementedError
+
+    def get_mirror_definition(self, workspace_id: str, item_id: str) -> Dict[str, Any]:
+        """The decoded ``mirroring.json`` part of a mirrored database."""
+
+        raise NotImplementedError
+
+    def create_mirrored_database(
+        self, workspace_id: str, name: str, definition: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def update_mirror_definition(
+        self, workspace_id: str, item_id: str, definition: Dict[str, Any]
+    ) -> None:
+        raise NotImplementedError
+
+    def start_mirroring(self, workspace_id: str, item_id: str) -> None:
+        raise NotImplementedError
+
+    def stop_mirroring(self, workspace_id: str, item_id: str) -> None:
+        raise NotImplementedError
+
+    def get_mirroring_status(self, workspace_id: str, item_id: str) -> Dict[str, Any]:
+        """``{status, error}`` of a mirrored database."""
+
+        raise NotImplementedError
+
+    def get_tables_mirroring_status(
+        self, workspace_id: str, item_id: str
+    ) -> List[Dict[str, Any]]:
+        """``[{schema, table, status, error}]``."""
+
+        raise NotImplementedError
+
+    def delete_mirrored_database(self, workspace_id: str, item_id: str) -> None:
+        raise NotImplementedError
+
+    def get_shortcut(
+        self, workspace_id: str, lakehouse_id: str, path: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        """The shortcut ``{path, name, target}`` or None when it does not exist."""
+
+        raise NotImplementedError
+
+    def create_shortcut(
+        self,
+        workspace_id: str,
+        lakehouse_id: str,
+        path: str,
+        name: str,
+        target: Dict[str, Any],
+        overwrite: bool = False,
+    ) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def delete_shortcut(
+        self, workspace_id: str, lakehouse_id: str, path: str, name: str
+    ) -> None:
+        """Delete the shortcut object only; the target's content is never touched."""
+
+        raise NotImplementedError
+
+
+class SemanticLinkFabricAdapter(FabricAdapter):
+    """Fabric adapter built on Semantic Link Labs functions."""
+
+    def tenant_id(self) -> Optional[str]:
+        from sempy_labs._helper_functions import get_tenant_id
+
+        try:
+            tenant = get_tenant_id()
+        except Exception:
+            tenant = None
+        return tenant or self.actor().get("tenant_id")
+
+    def _fabric_token(self) -> Optional[str]:
+        from sempy_labs._authentication import token_provider
+
+        service_principal = token_provider.get()
+        if service_principal is not None:
+            return service_principal.get_token("pbi").token
+        try:
+            import notebookutils
+
+            return notebookutils.credentials.getToken("pbi")
+        except Exception:
+            return None
+
+    def actor(self) -> Dict[str, Optional[str]]:
+        token = self._fabric_token()
+        return identity_from_claims(jwt_claims(token)) if token else {}
+
+    def resolve_workspace(self, workspace: Optional[str]) -> Tuple[str, str]:
+        from sempy_labs._helper_functions import resolve_workspace_name_and_id
+
+        name, workspace_id = resolve_workspace_name_and_id(workspace)
+        return name, str(workspace_id)
+
+    def list_workspaces(self) -> List[Dict[str, str]]:
+        from sempy_labs._helper_functions import _base_api
+
+        responses = _base_api(
+            request="/v1/workspaces", uses_pagination=True, client="fabric_sp"
+        )
+        return [
+            {"id": str(v.get("id")), "name": str(v.get("displayName") or "")}
+            for response in responses
+            for v in response.get("value", [])
+            if v.get("id")
+        ]
+
+    def probe_admin_domains(self) -> None:
+        from sempy_labs.admin import list_domains
+
+        list_domains()
+
+    def probe_tags(self) -> None:
+        from sempy_labs._tags import list_tags
+
+        list_tags()
+
+    # -- Phase 2 -------------------------------------------------------------
+    @staticmethod
+    def _call(fn, write: bool = False):
+        try:
+            return fn()
+        except FabricOperationError:
+            raise
+        except Exception as exc:
+            raise classify_fabric_error(exc, write) from exc
+
+    def is_service_principal(self) -> bool:
+        from sempy_labs._authentication import token_provider
+
+        return token_provider.get() is not None
+
+    @staticmethod
+    def _item_record(item: Dict[str, Any]) -> Dict[str, Any]:
+        # Items - Get/List Items omit "tags" when no tag is applied (as with
+        # "folderId" and "sensitivityLabel"); a successful read is definitive.
+        if isinstance(item, dict) and item.get("id"):
+            item.setdefault("tags", [])
+        return item
+
+    def get_item(self, workspace_id, item_id):
+        from sempy_labs._helper_functions import _base_api
+
+        try:
+            return self._item_record(
+                self._call(
+                    lambda: _base_api(
+                        request=f"/v1/workspaces/{workspace_id}/items/{item_id}",
+                        client="fabric_sp",
+                    ).json()
+                )
+            )
+        except FabricOperationError as exc:
+            if exc.kind == "not_found":
+                return None
+            raise
+
+    def get_item_label(self, workspace_id, item_id):
+        # Get Item returns "sensitivityLabel": {"id"} and omits it when unlabeled.
+        item = self.get_item(workspace_id, item_id)
+        if item is None:
+            raise Unverifiable("The item cannot be read, so its label is unknown.")
+        return (item.get("sensitivityLabel") or {}).get("id")
+
+    def list_workspace_items(self, workspace_id):
+        from sempy_labs._helper_functions import _base_api
+
+        responses = self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/items",
+                uses_pagination=True,
+                client="fabric_sp",
+            )
+        )
+        return [self._item_record(v) for r in responses for v in r.get("value", [])]
+
+    def find_items_by_name(self, name):
+        if not hasattr(self, "_item_index"):
+            index: Dict[str, List[Dict[str, Any]]] = {}
+            for workspace in self.list_workspaces():
+                try:
+                    items = self.list_workspace_items(workspace["id"])
+                except FabricOperationError:
+                    continue
+                for item in items:
+                    item.setdefault("workspaceId", workspace["id"])
+                    key = str(item.get("displayName") or "").casefold()
+                    index.setdefault(key, []).append(item)
+            self._item_index = index
+        return list(self._item_index.get(str(name or "").casefold(), []))
+
+    def list_domains(self):
+        from sempy_labs.admin import list_domains
+
+        frame = self._call(list_domains)
+        return [
+            {
+                "id": row["Domain ID"],
+                "displayName": row["Domain Name"],
+                "description": row["Description"],
+                "parentDomainId": row["Parent Domain ID"],
+            }
+            for _, row in frame.iterrows()
+        ]
+
+    def get_workspace_domain(self, workspace_id):
+        from sempy_labs._helper_functions import _base_api
+
+        payload = self._call(
+            lambda: _base_api(
+                request=f"/v1/admin/workspaces/{workspace_id}", client="fabric_sp"
+            ).json()
+        )
+        # Workspaces - Get Workspace (admin) omits "domainId" when the workspace is
+        # in no domain; only a response that is not a workspace record is unknown.
+        if not isinstance(payload, dict) or not payload.get("id"):
+            raise Unverifiable(
+                "The workspace's domain is not returned by the admin API."
+            )
+        return payload.get("domainId")
+
+    def get_domain_default_label(self, domain_id):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.admin.list_domains does not return defaultLabelId. Get Domain
+        # omits it when the domain has no default label (verified live).
+        payload = self._call(
+            lambda: _base_api(
+                request=f"/v1/admin/domains/{domain_id}", client="fabric_sp"
+            ).json()
+        )
+        if not isinstance(payload, dict) or not payload.get("id"):
+            raise Unverifiable("The domain is not returned by the admin API.")
+        label = payload.get("defaultLabelId")
+        return None if not label or label == EMPTY_LABEL_ID else str(label)
+
+    def list_tags(self):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.list_tags drops each tag's scope, which tag safeguards need.
+        responses = self._call(
+            lambda: _base_api(
+                request="/v1/tags", uses_pagination=True, client="fabric_sp"
+            )
+        )
+        return [v for r in responses for v in r.get("value", [])]
+
+    def create_domain(self, name, description, parent_id):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.admin.create_domain does not return the created domain's ID.
+        payload = {"displayName": name}
+        if description:
+            payload["description"] = description
+        if parent_id:
+            payload["parentDomainId"] = parent_id
+        return self._call(
+            lambda: _base_api(
+                request="/v1/admin/domains",
+                method="post",
+                payload=payload,
+                status_codes=201,
+                client="fabric_sp",
+            ).json(),
+            write=True,
+        )
+
+    def update_domain_description(self, domain_id, description):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.admin.update_domain rejects contributors_scope=None and always resends displayName.
+        self._call(
+            lambda: _base_api(
+                request=f"/v1/admin/domains/{domain_id}",
+                method="patch",
+                payload={"description": description},
+                client="fabric_sp",
+            ),
+            write=True,
+        )
+
+    def assign_workspace_domain(self, domain_id, workspace_id):
+        from sempy_labs.admin import assign_domain_workspaces
+
+        self._call(
+            lambda: assign_domain_workspaces(domain_id, [workspace_id]), write=True
+        )
+
+    def set_item_description(self, workspace_id, item_id, description):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.update_item resolves items by name and always renames them.
+        self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/items/{item_id}",
+                method="patch",
+                payload={"description": description},
+                client="fabric_sp",
+            ),
+            write=True,
+        )
+
+    def create_tag(self, name, domain_id):
+        from sempy_labs._helper_functions import _base_api
+
+        # Documented path; sempy_labs.admin.create_tags posts to another URL and
+        # supports neither domain scope nor returning the created tag IDs.
+        payload: Dict[str, Any] = {"createTagsRequest": [{"displayName": name}]}
+        payload["scope"] = (
+            {"type": "Domain", "domainId": domain_id}
+            if domain_id
+            else {"type": "Tenant"}
+        )
+        response = self._call(
+            lambda: _base_api(
+                request="/v1/admin/tags/bulkCreateTags",
+                method="post",
+                payload=payload,
+                status_codes=201,
+                client="fabric_sp",
+            ).json(),
+            write=True,
+        )
+        tags = response.get("tags") or []
+        if len(tags) != 1:
+            raise FabricOperationError(
+                "uncertain", "The tag creation response is not definitive."
+            )
+        return tags[0]
+
+    def apply_tags(self, workspace_id, item_id, item_type, tag_ids):
+        from sempy_labs._tags import apply_tags
+
+        self._call(
+            lambda: apply_tags(
+                item=item_id, type=item_type, tags=list(tag_ids), workspace=workspace_id
+            ),
+            write=True,
+        )
+
+    def set_label(self, label_id, items):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.admin.bulk_set_labels discards the per-item results (AC-27.4).
+        response = self._call(
+            lambda: _base_api(
+                request="/v1/admin/items/bulkSetLabels",
+                method="post",
+                payload={
+                    "items": [{"id": i["id"], "type": i["type"]} for i in items],
+                    "labelId": label_id,
+                    "assignmentMethod": "Standard",
+                },
+            ).json(),
+            write=True,
+        )
+        return {
+            str(s.get("id")): str(s.get("status") or "Unknown")
+            for s in (response or {}).get("itemsChangeLabelStatus", [])
+        }
+
+    # -- Phase 3 -------------------------------------------------------------
+    def workspace_name(self, workspace_id):
+        from sempy_labs._helper_functions import resolve_workspace_name
+
+        if not hasattr(self, "_workspace_names"):
+            self._workspace_names: Dict[str, Optional[str]] = {}
+        if workspace_id not in self._workspace_names:
+            try:
+                self._workspace_names[workspace_id] = resolve_workspace_name(
+                    workspace_id
+                )
+            except Exception:
+                self._workspace_names[workspace_id] = None
+        return self._workspace_names[workspace_id]
+
+    def list_domain_workspaces(self, domain_id):
+        from sempy_labs.admin import list_domain_workspaces
+
+        frame = self._call(lambda: list_domain_workspaces(domain_id))
+        return [str(w) for w in frame["Workspace ID"]]
+
+    def list_tag_assignments(self, tag_ids):
+        from sempy_labs._helper_functions import _base_api
+
+        # The admin item APIs do not return item tags (verified live); Items - List
+        # Items does. A tag is only proven unused when every workspace is readable.
+        try:
+            pages = self._call(
+                lambda: _base_api(
+                    request="/v1/admin/workspaces",
+                    uses_pagination=True,
+                    client="fabric_sp",
+                )
+            )
+        except FabricOperationError as exc:
+            raise Unverifiable(
+                f"The tenant's workspaces cannot be listed ({exc.kind})."
+            ) from exc
+        wanted = set(tag_ids)
+        result: Dict[str, List[Dict[str, str]]] = {t: [] for t in tag_ids}
+        unreadable: List[str] = []
+        for page in pages:
+            for workspace in page.get("workspaces", page.get("value", [])):
+                if workspace.get("state") not in (None, "Active"):
+                    continue
+                workspace_id = str(workspace.get("id"))
+                for tag in workspace.get("tags") or []:
+                    if tag.get("id") in wanted:
+                        result[tag["id"]].append(
+                            {
+                                "workspace_id": workspace_id,
+                                "item_id": None,
+                                "name": f"workspace {workspace.get('name') or workspace_id}",
+                            }
+                        )
+                try:
+                    items = self.list_workspace_items(workspace_id)
+                except FabricOperationError:
+                    unreadable.append(str(workspace.get("name") or workspace_id))
+                    continue
+                for item in items:
+                    for tag in item.get("tags") or []:
+                        if tag.get("id") in wanted:
+                            result[tag["id"]].append(
+                                {
+                                    "workspace_id": workspace_id,
+                                    "item_id": str(item.get("id")),
+                                    "name": str(item.get("displayName") or ""),
+                                }
+                            )
+        if unreadable:
+            shown = ", ".join(sorted(unreadable)[:5])
+            raise Unverifiable(
+                f"{len(unreadable)} workspace(s) cannot be read with your access "
+                f"({shown}{', ...' if len(unreadable) > 5 else ''}), so other uses of "
+                "the tag are unknown."
+            )
+        return result
+
+    def delete_domain(self, domain_id):
+        from sempy_labs.admin import delete_domain
+
+        self._call(lambda: delete_domain(domain_id), write=True)
+
+    def unassign_workspace_domain(self, domain_id, workspace_id):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.admin.unassign_domain_workspaces accepts workspace names only.
+        self._call(
+            lambda: _base_api(
+                request=f"/v1/admin/domains/{domain_id}/unassignWorkspaces",
+                method="post",
+                payload={"workspacesIds": [workspace_id]},
+                client="fabric_sp",
+            ),
+            write=True,
+        )
+
+    def unapply_tags(self, workspace_id, item_id, item_type, tag_ids):
+        from sempy_labs._tags import unapply_tags
+
+        self._call(
+            lambda: unapply_tags(
+                item=item_id, type=item_type, tags=list(tag_ids), workspace=workspace_id
+            ),
+            write=True,
+        )
+
+    def delete_tag(self, tag_id):
+        from sempy_labs.admin import delete_tag
+
+        self._call(lambda: delete_tag(tag_id), write=True)
+
+    # -- Phase 4 -------------------------------------------------------------
+    def get_connection(self, connection_id):
+        from sempy_labs._helper_functions import _base_api
+
+        # Semantic Link Labs has no single-connection read; a connection the
+        # identity cannot use is reported as denied or not found (AC-21.1).
+        return self._call(
+            lambda: _base_api(
+                request=f"/v1/connections/{connection_id}", client="fabric_sp"
+            ).json()
+        )
+
+    def list_lakehouse_tables(self, workspace_id, lakehouse_id):
+        from sempy_labs._helper_functions import _base_api
+
+        responses = self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/lakehouses/{lakehouse_id}/tables",
+                uses_pagination=True,
+                client="fabric_sp",
+            )
+        )
+        return [str(t.get("name")) for r in responses for t in r.get("data", [])]
+
+    def list_mirrored_databases(self, workspace_id):
+        from sempy_labs.mirrored_database import list_mirrored_databases
+
+        frame = self._call(lambda: list_mirrored_databases(workspace=workspace_id))
+        return [
+            {
+                "id": row["Mirrored Database Id"],
+                "displayName": row["Mirrored Database Name"],
+            }
+            for _, row in frame.iterrows()
+        ]
+
+    def get_mirror_definition(self, workspace_id, item_id):
+        import base64
+        import json
+
+        from sempy_labs._helper_functions import _base_api
+
+        result = self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/mirroredDatabases/{item_id}/getDefinition",
+                method="post",
+                lro_return_json=True,
+                status_codes=None,
+                client="fabric_sp",
+            )
+        )
+        for part in (result.get("definition") or {}).get("parts", []):
+            if part.get("path") == "mirroring.json":
+                return json.loads(base64.b64decode(part["payload"]).decode("utf-8"))
+        raise Unverifiable("The mirror definition has no mirroring.json part.")
+
+    @staticmethod
+    def _definition_parts(definition):
+        import base64
+        import json
+
+        payload = base64.b64encode(json.dumps(definition).encode("utf-8")).decode(
+            "utf-8"
+        )
+        return {
+            "parts": [
+                {
+                    "path": "mirroring.json",
+                    "payload": payload,
+                    "payloadType": "InlineBase64",
+                }
+            ]
+        }
+
+    def create_mirrored_database(self, workspace_id, name, definition):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.mirrored_database.create_mirrored_database takes no definition
+        # and does not return the created item.
+        return self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/mirroredDatabases",
+                method="post",
+                payload={
+                    "displayName": name,
+                    "definition": self._definition_parts(definition),
+                },
+                lro_return_json=True,
+                status_codes=[201, 202],
+                client="fabric_sp",
+            ),
+            write=True,
+        )
+
+    def update_mirror_definition(self, workspace_id, item_id, definition):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.mirrored_database.update_mirrored_database_definition base64-encodes a dict and
+        # uses an undocumented part path (mirroredDatabase.json instead of mirroring.json).
+        self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/mirroredDatabases/{item_id}/updateDefinition",
+                method="post",
+                payload={"definition": self._definition_parts(definition)},
+                lro_return_status_code=True,
+                status_codes=None,
+                client="fabric_sp",
+            ),
+            write=True,
+        )
+
+    def start_mirroring(self, workspace_id, item_id):
+        from sempy_labs.mirrored_database import start_mirroring
+
+        self._call(lambda: start_mirroring(item_id, workspace=workspace_id), write=True)
+
+    def stop_mirroring(self, workspace_id, item_id):
+        from sempy_labs.mirrored_database import stop_mirroring
+
+        self._call(lambda: stop_mirroring(item_id, workspace=workspace_id), write=True)
+
+    def get_mirroring_status(self, workspace_id, item_id):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.mirrored_database.get_mirroring_status prints the error and drops it.
+        response = self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/mirroredDatabases/{item_id}/getMirroringStatus",
+                method="post",
+                client="fabric_sp",
+            ).json()
+        )
+        error = response.get("error")
+        return {
+            "status": response.get("status"),
+            "error": (
+                safe_detail(str(error.get("message") or error), 300) if error else None
+            ),
+        }
+
+    def get_tables_mirroring_status(self, workspace_id, item_id):
+        from sempy_labs.mirrored_database import get_tables_mirroring_status
+
+        frame = self._call(
+            lambda: get_tables_mirroring_status(item_id, workspace=workspace_id)
+        )
+
+        def text(value):
+            # The wrapper casts columns to str, which turns a missing error into "None".
+            value = None if value is None else str(value).strip()
+            return (
+                None if not value or value.lower() in ("none", "nan", "<na>") else value
+            )
+
+        return [
+            {
+                "schema": text(row["Source Schema Name"]),
+                "table": text(row["Source Table Name"]),
+                "status": text(row["Status"]),
+                "error": text(row["Error Message"]),
+            }
+            for _, row in frame.iterrows()
+        ]
+
+    def delete_mirrored_database(self, workspace_id, item_id):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.mirrored_database.delete_mirrored_database looks the item up first, so an
+        # already-deleted mirror fails as a lookup error instead of the 404 undo treats as done.
+        self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/mirroredDatabases/{item_id}",
+                method="delete",
+                client="fabric_sp",
+            ),
+            write=True,
+        )
+
+    def get_shortcut(self, workspace_id, lakehouse_id, path, name):
+        from sempy_labs._helper_functions import _base_api
+
+        try:
+            return self._call(
+                lambda: _base_api(
+                    request=f"/v1/workspaces/{workspace_id}/items/{lakehouse_id}/shortcuts/{path}/{name}",
+                    client="fabric_sp",
+                ).json()
+            )
+        except FabricOperationError as exc:
+            if exc.kind == "not_found":
+                return None
+            raise
+
+    def create_shortcut(
+        self, workspace_id, lakehouse_id, path, name, target, overwrite=False
+    ):
+        from sempy_labs._helper_functions import _base_api
+
+        # sempy_labs.lakehouse.create_shortcut supports only Tables, ADLS/S3, alters
+        # the name and has no conflict policy; the documented call is used instead.
+        policy = "CreateOrOverwrite" if overwrite else "Abort"
+        return self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/items/{lakehouse_id}/shortcuts"
+                f"?shortcutConflictPolicy={policy}",
+                method="post",
+                payload={"path": path, "name": name, "target": target},
+                status_codes=[200, 201],
+                client="fabric_sp",
+            ).json(),
+            write=True,
+        )
+
+    def delete_shortcut(self, workspace_id, lakehouse_id, path, name):
+        from sempy_labs.lakehouse import delete_shortcut
+
+        self._call(
+            lambda: delete_shortcut(
+                shortcut_name=name,
+                shortcut_path=path,
+                lakehouse=lakehouse_id,
+                workspace=workspace_id,
+            ),
+            write=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Permission preflight (FR-02)
+# ---------------------------------------------------------------------------
+def run_preflight(
+    fabric: FabricAdapter,
+    destination_workspace_id: Optional[str],
+    purview_experiences: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Report the permissions and prerequisites for each proposed operation.
+
+    Only reads are attempted. Where authorization for a write cannot be
+    established without attempting the write, the result is ``unknown``,
+    never ``authorized`` (AC-02.2). Services remain authoritative at execution.
+    """
+
+    checks: List[Dict[str, Any]] = []
+
+    for experience, info in purview_experiences.items():
+        state = info.get("state")
+        result = {"present": AUTHORIZED, "absent": AUTHORIZED}.get(state, UNKNOWN)
+        if info.get("reason") == "ACCESS_DENIED":
+            result = DENIED_PERMISSION
+        checks.append(
+            {
+                "operation": f"Inventory Purview {experience.replace('_', ' ').title()}",
+                "requires": "Purview reader role on the scopes to inventory",
+                "result": result,
+                "detail": (
+                    "Not present for this account."
+                    if state == "absent"
+                    else None if state == "present" else info.get("reason")
+                ),
+            }
+        )
+
+    domains, domains_detail = check_from_probe(fabric.probe_admin_domains)
+    checks.append(
+        {
+            "operation": "Read Fabric domains",
+            "requires": "Fabric administrator",
+            "result": domains,
+            "detail": domains_detail,
+        }
+    )
+    checks.append(
+        {
+            "operation": "Create or update Fabric domains",
+            "requires": "Fabric administrator",
+            "result": DENIED_PERMISSION if domains == DENIED_PERMISSION else UNKNOWN,
+            "detail": (
+                "Blocked: the current identity cannot read tenant domains, so it lacks the "
+                "Fabric administrator authority needed to create them."
+                if domains == DENIED_PERMISSION
+                else "Read access confirmed; create permission is only verified by the "
+                "service when an approved operation runs."
+            ),
+        }
+    )
+    tags, tags_detail = check_from_probe(fabric.probe_tags)
+    checks.append(
+        {
+            "operation": "Read Fabric tags",
+            "requires": "Fabric tag read access",
+            "result": tags,
+            "detail": tags_detail,
+        }
+    )
+    checks.append(
+        {
+            "operation": "Apply tags, descriptions and labels to Fabric items",
+            "requires": "Contributor (or higher) on each target workspace and item; "
+            "label usage rights for labels",
+            "result": UNKNOWN,
+            "detail": "Write permission is per item and cannot be proven without writing; "
+            "it is checked again when each approved operation runs.",
+        }
+    )
+
+    accessible: List[Dict[str, str]] = []
+    workspaces_result, workspaces_detail = check_from_probe(
+        lambda: accessible.extend(fabric.list_workspaces())
+    )
+    destination_visible = (
+        any(w["id"] == destination_workspace_id for w in accessible)
+        if destination_workspace_id
+        else None
+    )
+    checks.append(
+        {
+            "operation": "Access the migration workspace",
+            "requires": "Workspace role on the migration workspace",
+            "result": (
+                AUTHORIZED
+                if destination_visible
+                else (
+                    DENIED_PERMISSION
+                    if destination_visible is False and workspaces_result == AUTHORIZED
+                    else UNKNOWN
+                )
+            ),
+            "detail": workspaces_detail,
+        }
+    )
+    return {
+        "checks": checks,
+        "workspaces": {
+            "result": workspaces_result,
+            "accessible_count": len(accessible),
+            "accessible": accessible[:500],
+            "statement": (
+                f"The current identity can access {len(accessible)} workspace(s). Other "
+                "workspaces are inaccessible to it and are not evidence of absence."
+                if workspaces_result == AUTHORIZED
+                else "Accessible workspaces could not be listed."
+            ),
+        },
+    }

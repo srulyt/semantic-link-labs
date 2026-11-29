@@ -1,0 +1,585 @@
+"""Regressions for response shapes and layouts observed against a live tenant.
+
+The shapes are sanitized copies of real Purview and Fabric responses; names and
+IDs are synthetic.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from sempy_labs.migration._purview_to_fabric._coverage import outcome_for
+from sempy_labs.migration._purview_to_fabric._fabric import (
+    SemanticLinkFabricAdapter,
+    Unverifiable,
+    classify_fabric_error,
+)
+from sempy_labs.migration._purview_to_fabric._landing import mirror_location
+from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
+from tests.purview_to_fabric import fakes
+
+WS = "aaaaaaaa-1111-0000-0000-000000000001"
+ITEM = "aaaaaaaa-2222-0000-0000-000000000001"
+LABEL = "aaaaaaaa-3333-0000-0000-000000000001"
+
+
+def _fabric_api(monkeypatch, responses):
+    import sempy_labs._helper_functions as helpers
+
+    def fake_base_api(request, **kwargs):
+        payload = responses[request]
+        if isinstance(payload, Exception):
+            raise payload
+        if kwargs.get("uses_pagination"):
+            return [payload]
+        return SimpleNamespace(json=lambda: payload)
+
+    monkeypatch.setattr(helpers, "_base_api", fake_base_api)
+    return SemanticLinkFabricAdapter()
+
+
+# Fabric -------------------------------------------------------------------------------------
+def test_an_item_read_without_tags_has_no_tags_and_its_label_is_read(monkeypatch):
+    # Items - Get Item omits "tags" (and "folderId") when none are set.
+    adapter = _fabric_api(
+        monkeypatch,
+        {
+            f"/v1/workspaces/{WS}/items/{ITEM}": {
+                "id": ITEM,
+                "type": "Lakehouse",
+                "displayName": "SalesLakehouse",
+                "description": "",
+                "workspaceId": WS,
+                "logicalId": None,
+                "sensitivityLabel": {"id": LABEL},
+            }
+        },
+    )
+    assert adapter.get_item(WS, ITEM)["tags"] == []
+    assert adapter.get_item_label(WS, ITEM) == LABEL
+
+
+def test_a_domain_default_label_is_read_and_absent_means_none(monkeypatch):
+    # Live: Domains - Get Domain omits "defaultLabelId" when no default label is set.
+    domain = "aaaaaaaa-4444-0000-0000-000000000002"
+    adapter = _fabric_api(
+        monkeypatch,
+        {
+            f"/v1/admin/domains/{domain}": {"id": domain, "displayName": "Finance"},
+            f"/v1/admin/domains/{domain}-l": {"id": domain, "defaultLabelId": LABEL},
+            f"/v1/admin/domains/{domain}-e": {
+                "id": domain,
+                "defaultLabelId": "00000000-0000-0000-0000-000000000000",
+            },
+            f"/v1/admin/domains/{domain}-x": {"errorCode": "DomainNotFound"},
+        },
+    )
+    assert adapter.get_domain_default_label(domain) is None
+    assert adapter.get_domain_default_label(f"{domain}-l") == LABEL
+    assert adapter.get_domain_default_label(f"{domain}-e") is None
+    with pytest.raises(Unverifiable):
+        adapter.get_domain_default_label(f"{domain}-x")
+
+
+def test_a_workspace_in_no_domain_is_read_as_having_none(monkeypatch):
+    other = "aaaaaaaa-1111-0000-0000-000000000002"
+    domain = "aaaaaaaa-4444-0000-0000-000000000001"
+    adapter = _fabric_api(
+        monkeypatch,
+        {
+            f"/v1/admin/workspaces/{WS}": {
+                "id": WS,
+                "name": "P2F Test - Commercial",
+                "state": "Active",
+                "type": "Workspace",
+                "tags": [],
+            },
+            f"/v1/admin/workspaces/{other}": {
+                "id": other,
+                "name": "Enterprise Insights",
+                "type": "Workspace",
+                "domainId": domain,
+            },
+            "/v1/admin/workspaces/unexpected": {"value": []},
+        },
+    )
+    assert adapter.get_workspace_domain(WS) is None
+    assert adapter.get_workspace_domain(other) == domain
+    with pytest.raises(Unverifiable):
+        adapter.get_workspace_domain("unexpected")
+
+
+# Purview ------------------------------------------------------------------------------------
+def _inventoried(**options):
+    session, http = fakes.make_session(
+        store=MemoryStateStore(), fabric_assets=True, live_shapes=True, **options
+    )
+    session.connect()
+    snapshot = session.inventory()
+    return session, http, snapshot
+
+
+def _extraction(session, snapshot, entity):
+    return next(
+        e
+        for e in session.state.records(
+            "extractions", snapshot_id=snapshot["snapshot_id"]
+        )
+        if e["entity"] == entity
+    )
+
+
+def _objects(session, snapshot):
+    return session.state.records("source_objects", snapshot_id=snapshot["snapshot_id"])
+
+
+def test_readable_unified_catalog_scopes_are_read_when_others_are_denied():
+    # Live: /businessdomains (the probe) answered 403 while /policies answered 200.
+    session, http, snapshot = _inventoried(uc_policies_only=True)
+    assert _extraction(session, snapshot, "policies")["status"] == "extracted"
+    for entity in (
+        "governance_domains",
+        "glossary_terms",
+        "data_products",
+        "objectives",
+    ):
+        assert _extraction(session, snapshot, entity)["status"] == "denied"
+    assert session.coverage()["visibility"]["complete"] is False
+    assert http.mutating_calls() == []
+
+
+def test_objectives_are_named_by_their_definition():
+    # Live: an objective has "definition" and no "name".
+    session, http = fakes.make_session(store=MemoryStateStore(), live_shapes=True)
+    fakes.patch_route(
+        http,
+        "GET",
+        "/objectives",
+        lambda p: {
+            "value": [
+                {"id": "okr-1", "definition": "Reduce downtime by 15%", "domain": "d"}
+            ]
+        },
+    )
+    session.connect()
+    snapshot = session.inventory()
+    okr = next(
+        o for o in _objects(session, snapshot) if o["object_type"] == "objective"
+    )
+    assert okr["name"] == "Reduce downtime by 15%"
+
+
+def test_data_asset_cde_links_are_read_through_critical_data_columns():
+    session, http, snapshot = _inventoried()
+    kinds = {
+        c["params"].get("entityType")
+        for c in http.calls
+        if "/dataAssets/" in c["url"] and c["url"].endswith("/relationships")
+    }
+    assert kinds == {"DATAPRODUCT", "TERM", "CRITICALDATACOLUMN"}
+    assert _extraction(session, snapshot, "data_asset_relationships")["status"] == (
+        "extracted"
+    )
+
+
+def test_a_rejected_relationship_read_is_a_failure_not_an_empty_answer():
+    session, http = fakes.make_session(
+        store=MemoryStateStore(), fabric_assets=True, live_shapes=True
+    )
+    request = http.request
+
+    def reject_terms(method, url, params=None, **kwargs):
+        if (
+            url.endswith("/relationships")
+            and (params or {}).get("entityType") == "TERM"
+        ):
+            http.calls.append({"method": method, "url": url, "params": params})
+            return fakes.FakeResponse(
+                400, {"error": {"code": "DataCatalogInvalidEntity"}}
+            )
+        return request(method, url, params=params, **kwargs)
+
+    http.request = reject_terms
+    session.connect()
+    snapshot = session.inventory()
+    extraction = _extraction(session, snapshot, "data_asset_relationships")
+    assert extraction["status"] == "partial"
+    assert "failed" in extraction["detail"]
+    assert session.coverage()["visibility"]["complete"] is False
+
+
+def test_glossary_objects_are_counted_once_with_their_categories():
+    session, http, snapshot = _inventoried()
+    objects = _objects(session, snapshot)
+    by_type = {}
+    for obj in objects:
+        by_type.setdefault(obj["object_type"], []).append(obj)
+    assert [o["name"] for o in by_type["glossary_category"]] == ["Finance"]
+    assert not any(
+        str(o.get("source_type") or "").startswith("AtlasGlossary") for o in objects
+    )
+    assert sorted(o["name"] for o in by_type["glossary_term"]) == ["Margin", "Revenue"]
+    hydrated = [
+        g for c in http.calls if "/entity/bulk" in c["url"] for g in c["params"]["guid"]
+    ]
+    assert (
+        "t-revenue" not in hydrated
+    )  # the glossary search hit is not hydrated as an asset
+
+
+def test_unused_builtin_classifications_are_not_counted():
+    session, _, snapshot = _inventoried()
+    names = {
+        o["name"]
+        for o in _objects(session, snapshot)
+        if o["object_type"] == "classification"
+    }
+    # Built-ins are kept only when an asset uses them; custom ones always.
+    assert "MICROSOFT.PERSONAL.NAME" in names and "CONTOSO.CUSTOMER_ID" in names
+    assert "MICROSOFT.GOVERNMENT.CYPRUS.TAX.IDENTIFICATION.NUMBER" not in names
+    detail = _extraction(session, snapshot, "data_map_type_definitions")["detail"]
+    assert "1 built-in classification definition(s)" in detail
+
+
+def test_builtin_classifications_are_all_kept_when_assets_were_not_fully_read():
+    session, _, snapshot = _inventoried(fail_bulk=True)
+    names = {
+        o["name"]
+        for o in _objects(session, snapshot)
+        if o["object_type"] == "classification"
+    }
+    assert "MICROSOFT.GOVERNMENT.CYPRUS.TAX.IDENTIFICATION.NUMBER" in names
+
+
+def test_builtin_classification_rule():
+    from sempy_labs.migration._purview_to_fabric._purview import (
+        is_builtin_classification,
+    )
+
+    assert is_builtin_classification(
+        {
+            "name": "MICROSOFT.GOVERNMENT.CYPRUS.TAX.IDENTIFICATION.NUMBER",
+            "createdBy": "admin",
+        }
+    )
+    assert not is_builtin_classification({"name": "CONTOSO.PART_NUMBER"})
+
+
+def test_lineage_processes_and_blob_accounts_have_their_own_outcomes():
+    session, _, snapshot = _inventoried()
+    objects = {o["source_id"]: o for o in _objects(session, snapshot)}
+    process = objects["g-process"]
+    assert process["object_type"] == "lineage_process"
+    assert outcome_for(process)["disposition"] == "Preserve/defer"
+    assert outcome_for(objects["g-account"])["source"] == "Azure Blob Storage"
+    capabilities = {c["capability"] for c in session.coverage()["by_capability"]}
+    assert {"Lineage processes", "Glossary categories (Data Map)"} <= capabilities
+
+
+# Landing ------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "layout,qualified_path,expected",
+    [
+        (
+            "db_container",
+            ["dbs", "orders", "colls", "order_events"],
+            ("orders", "", "order_events"),
+        ),
+        (
+            "db_schema_table",
+            ["databases", "SALES_DW", "schemas", "PUBLIC", "tables", "DEMAND_FORECAST"],
+            ("SALES_DW", "PUBLIC", "DEMAND_FORECAST"),
+        ),
+        ("schema_table", ["ERP", "SCM", "SUPPLIERS"], ("ERP", "SCM", "SUPPLIERS")),
+        ("schema_table", ["FIN", "GL_BALANCES"], (None, "FIN", "GL_BALANCES")),
+        ("db_schema_table", ["SalesDb", "dbo", "Orders"], ("SalesDb", "dbo", "Orders")),
+    ],
+)
+def test_mirror_locations_follow_purview_qualified_name_layouts(
+    layout, qualified_path, expected
+):
+    assert mirror_location(layout, qualified_path) == expected
+
+
+def _plan_ops(session):
+    return {op["op_id"]: op for op in session.plan()["operations"]}
+
+
+def test_mirrors_are_named_by_their_database():
+    session, _, _ = _inventoried()
+    titles = {
+        op["title"]
+        for op in session.plan()["operations"]
+        if op["kind"] == "create_mirror"
+    }
+    assert "Mirror 'orders' (Azure Cosmos DB for SQL API)" in titles
+    assert "Mirror 'SALES_DW' (Snowflake)" in titles
+    assert "Mirror 'ERP' (Oracle)" in titles
+
+
+def test_only_the_deepest_storage_paths_get_shortcuts():
+    session, _, _ = _inventoried()
+    ops = _plan_ops(session)
+    shortcuts = {k for k in ops if k.startswith("shortcut|")}
+    assert "shortcut|data_map:asset:g-adls-path" in shortcuts
+    assert "shortcut|data_map:asset:g-adls-rs" in shortcuts
+    # The account root, the service root and the filesystem above the paths are left out.
+    for parent in ("g-account", "g-adls-svc", "g-adls-fs"):
+        assert f"shortcut|data_map:asset:{parent}" not in shortcuts
+    resource_set = ops["shortcut|data_map:asset:g-adls-rs"]
+    assert any("fixed folder '/telemetry/raw'" in w for w in resource_set["warnings"])
+
+
+def test_a_tag_differing_only_in_separators_needs_an_explicit_choice():
+    # Purview tag names cannot contain spaces; Fabric has "Finance Certified".
+    fabric = fakes.FakeFabric()
+    fabric.tags = [
+        t for t in fabric.tags if t["displayName"].casefold() != "finance-certified"
+    ]
+    fabric.tags.append(
+        {
+            "id": "aaaaaaaa-5555-0000-0000-000000000001",
+            "displayName": "Finance Certified",
+            "scope": {"type": "Tenant"},
+        }
+    )
+    session, _ = fakes.make_session(fabric=fabric, fabric_assets=True)
+    session.connect()
+    session.inventory()
+    op = _plan_ops(session)["tag|finance-certified"]
+    assert op["status"] == "needs_decision"
+    assert {c["value"] for c in op["choices"]} == {
+        "aaaaaaaa-5555-0000-0000-000000000001",
+        "create",
+    }
+    session.decide(op["op_id"], "reuse", "aaaaaaaa-5555-0000-0000-000000000001")
+    assert _plan_ops(session)["tag|finance-certified"]["kind"] == "reuse_tag"
+    session.decide(op["op_id"], "reuse", "create")
+    created = _plan_ops(session)["tag|finance-certified"]
+    assert created["kind"] == "create_tag" and created["status"] == "ready"
+
+
+TAG = "aaaaaaaa-6666-0000-0000-000000000001"
+OTHER_WS = "aaaaaaaa-1111-0000-0000-000000000003"
+
+
+def _workspaces(*entries):
+    return {"workspaces": [dict(e, state="Active", type="Workspace") for e in entries]}
+
+
+def test_tag_uses_are_read_from_each_workspace_item_list(monkeypatch):
+    # Admin item lists carry no tags at all; List Items returns them when applied.
+    adapter = _fabric_api(
+        monkeypatch,
+        {
+            "/v1/admin/workspaces": _workspaces(
+                {"id": WS, "name": "P2F Test - Commercial", "tags": []}
+            ),
+            f"/v1/workspaces/{WS}/items": {
+                "value": [
+                    {
+                        "id": ITEM,
+                        "displayName": "SalesLakehouse",
+                        "tags": [{"id": TAG, "displayName": "Gold_Dataset"}],
+                    },
+                    {
+                        "id": "aaaaaaaa-2222-0000-0000-000000000002",
+                        "displayName": "MarketingLakehouse",
+                    },
+                ]
+            },
+        },
+    )
+    uses = adapter.list_tag_assignments([TAG])
+    assert uses[TAG] == [
+        {"workspace_id": WS, "item_id": ITEM, "name": "SalesLakehouse"}
+    ]
+
+
+def test_tag_uses_are_unknown_when_a_workspace_cannot_be_read(monkeypatch):
+    adapter = _fabric_api(
+        monkeypatch,
+        {
+            "/v1/admin/workspaces": _workspaces(
+                {"id": WS, "name": "P2F Test - Commercial"},
+                {"id": OTHER_WS, "name": "Someone's workspace"},
+            ),
+            f"/v1/workspaces/{WS}/items": {"value": []},
+            f"/v1/workspaces/{OTHER_WS}/items": RuntimeError(
+                "401 Unauthorized: User is not authorized"
+            ),
+        },
+    )
+    with pytest.raises(Unverifiable, match="1 workspace"):
+        adapter.list_tag_assignments([TAG])
+
+
+def test_workspace_level_tags_count_as_uses(monkeypatch):
+    adapter = _fabric_api(
+        monkeypatch,
+        {
+            "/v1/admin/workspaces": _workspaces(
+                {"id": WS, "name": "Sales", "tags": [{"id": TAG}]}
+            ),
+            f"/v1/workspaces/{WS}/items": {"value": []},
+        },
+    )
+    assert adapter.list_tag_assignments([TAG])[TAG][0]["item_id"] is None
+
+
+# Reconciled writes and undo ------------------------------------------------------------------
+LH_TAGS = f"item_tags|{fakes.WS_SALES}/{fakes.ITEM_LH}"
+
+
+def _uncertain_tag_write():
+    fabric = fakes.FakeFabric()
+    fabric.tags.append(
+        {"id": "t-old", "displayName": "Old", "scope": {"type": "Tenant"}}
+    )
+    fabric._item(fakes.WS_SALES, fakes.ITEM_LH)["tags"] = [
+        {"id": "t-old", "displayName": "Old"}
+    ]
+    # Live: SLL's apply_tags POST succeeded, then its success message failed to print.
+    # The adapter classifies that non-HTTP failure of a write as an uncertain outcome.
+    error = classify_fabric_error(
+        UnicodeEncodeError("charmap", "x", 0, 1, "undefined"), True
+    )
+    assert error.kind == "uncertain"
+    fabric.fail["apply_tags_after"] = [error]
+    session, _ = fakes.make_session(
+        fabric=fabric, store=MemoryStateStore(), fabric_assets=True
+    )
+    session.connect()
+    session.inventory()
+    session.approve()
+    first = session.execute()
+    assert LH_TAGS in first["uncertain"]
+    writes = len(fabric.writes)
+    second = session.execute()
+    assert (
+        LH_TAGS in second["applied"] and len(fabric.writes) == writes
+    )  # reconciled, not retried
+    return session, fabric
+
+
+def test_a_reconciled_tag_write_records_what_it_added_and_is_undone():
+    session, fabric = _uncertain_tag_write()
+    task = session.state.get("tasks", LH_TAGS)
+    assert task["outcomes"][-1]["detail"].startswith("Reconciled")
+    assert (
+        "t-old" not in task["result"]["applied_tags"] and task["result"]["applied_tags"]
+    )
+    undo = {op["reverses"]: op for op in session.plan_undo([LH_TAGS])["operations"]}
+    assert undo[LH_TAGS]["status"] == "ready"
+    session.approve_undo()
+    session.execute_undo()
+    assert fabric._item(fakes.WS_SALES, fakes.ITEM_LH)["tags"] == [
+        {"id": "t-old", "displayName": "Old"}
+    ]
+
+
+def test_a_tag_result_without_its_additions_blocks_undo_instead_of_skipping_it():
+    session, fabric = _uncertain_tag_write()
+    task = session.state.get("tasks", LH_TAGS)
+    # A task recorded before additions were kept for reconciled writes.
+    session.state.update("tasks", LH_TAGS, result={"id": task["result"]["id"]})
+    undo = {op["reverses"]: op for op in session.plan_undo([LH_TAGS])["operations"]}
+    assert undo[LH_TAGS]["status"] == "blocked"
+    assert "remove the migration's tags manually" in " ".join(undo[LH_TAGS]["blockers"])
+
+
+# Fabric notebook runtime ------------------------------------------------------------------------
+_GET_TOKEN_500 = (
+    "An error occurred while calling z:mssparkutils.credentials.getToken.\n: java.io.IOException: 500 "
+    '{"code":"INTERNAL_ERROR","subCode":0,"message":"An internal error occurred.","httpStatusCode":500} '
+    "[BEGIN_IMPULSE_EXCEPTION] [ImpulseErrorCode:Spark_System_TM_INTERNAL_ERROR]\n\tat com.microsoft.azure.trident"
+)
+
+
+def test_a_notebook_purview_token_failure_is_short_and_actionable(monkeypatch):
+    import sys
+    import types
+
+    from sempy_labs.migration._purview_to_fabric._auth import notebook_token_provider
+
+    def get_token(audience):
+        raise RuntimeError(_GET_TOKEN_500)
+
+    stub = types.ModuleType("notebookutils")
+    stub.credentials = SimpleNamespace(getToken=get_token)
+    monkeypatch.setitem(sys.modules, "notebookutils", stub)
+    with pytest.raises(RuntimeError) as raised:
+        notebook_token_provider()()
+    message = str(raised.value)
+    assert "INTERNAL_ERROR" in message and "Key Vault" in message
+    assert "java" not in message and len(message) < 400
+
+
+class _FakeSpark:
+    def __init__(self):
+        self.sql_statements, self.saved = [], []
+
+    def sql(self, statement):
+        self.sql_statements.append(statement)
+
+    def createDataFrame(self, rows, schema):
+        spark = self
+
+        class _Writer:
+            def format(self, fmt):
+                return self
+
+            def mode(self, mode):
+                self.mode_ = mode
+                return self
+
+            def save(self, path):
+                spark.saved.append((path, self.mode_))
+
+        return SimpleNamespace(write=_Writer())
+
+
+def _lease_store(monkeypatch, existing):
+    import sys
+    import types
+
+    import sempy_labs._helper_functions as helpers
+    from sempy_labs.migration._purview_to_fabric._state import LakehouseStateStore
+
+    spark = _FakeSpark()
+    tables = set(existing)
+    delta = types.ModuleType("delta")
+    delta.tables = types.ModuleType("delta.tables")
+    delta.tables.DeltaTable = SimpleNamespace(
+        isDeltaTable=lambda s, path: path in tables
+    )
+    monkeypatch.setitem(sys.modules, "delta", delta)
+    monkeypatch.setitem(sys.modules, "delta.tables", delta.tables)
+    monkeypatch.setattr(helpers, "_pure_python_notebook", lambda: False)
+    monkeypatch.setattr(helpers, "_create_spark_session", lambda: spark)
+    store = object.__new__(LakehouseStateStore)
+    store._lease_table_ready = False
+    path = "abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/dbo/purview_migration_leases"
+    store._path = lambda collection: path
+    return store, spark, path
+
+
+def test_an_existing_lease_table_is_used_without_ddl(monkeypatch):
+    # Live: CREATE TABLE IF NOT EXISTS delta.`<path>` fails on an existing table in a
+    # schema-enabled lakehouse (SCHEMA_NOT_FOUND), so every claim after the first failed.
+    store, spark, path = _lease_store(
+        monkeypatch,
+        existing=[
+            "abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/dbo/purview_migration_leases"
+        ],
+    )
+    store._spark()
+    store._spark()
+    assert spark.sql_statements == [] and spark.saved == []
+
+
+def test_a_missing_lease_table_is_created_once_without_ddl(monkeypatch):
+    store, spark, path = _lease_store(monkeypatch, existing=[])
+    store._spark()
+    store._spark()
+    assert spark.saved == [(path, "ignore")] and spark.sql_statements == []

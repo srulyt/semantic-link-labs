@@ -1,0 +1,656 @@
+"""Versioned, machine-readable migration-state contract (spec FR-42, FR-43).
+
+The state is a JSON-serializable document made of record collections. Every
+record carries a stable ``record_id`` and a ``revision``; a changed record is
+saved as a new revision, so earlier revisions remain in the persisted history.
+Records are plain dictionaries: properties this version does not know about
+are carried through a read-modify-save cycle untouched (AC-42.4).
+"""
+
+import copy
+import hashlib
+import json
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+CONTRACT_NAME = "sempy_labs.purview_to_fabric.state"
+CONTRACT_VERSION = 1
+# Versions this release can open. Upgrades are registered in _UPGRADES.
+SUPPORTED_CONTRACT_VERSIONS = (1,)
+
+COLLECTIONS = (
+    "migration",
+    "snapshots",
+    "extractions",
+    "source_objects",
+    "relationships",
+    "suggestions",
+    "decisions",
+    "plans",
+    "approvals",
+    "tasks",
+    "events",
+)
+
+# ---------------------------------------------------------------------------
+# Vocabulary
+# ---------------------------------------------------------------------------
+# MVP dispositions (spec "MVP coverage contract").
+EXECUTE = "Execute"
+GUIDED = "Guided"
+PRESERVE = "Preserve/defer"
+GAP = "Gap"
+STRETCH = "Stretch"
+DISPOSITIONS = (EXECUTE, GUIDED, PRESERVE, GAP, STRETCH)
+
+# Operation outcome states (AC-35.1).
+PLANNED = "planned"
+APPROVED = "approved"
+APPLIED = "applied"
+PENDING = "pending"
+BLOCKED = "blocked"
+UNCERTAIN = "uncertain"
+DEFERRED = "deferred"
+FAILED = "failed"
+REVERSED = "reversed"
+OPERATION_STATES = (
+    PLANNED,
+    APPROVED,
+    APPLIED,
+    PENDING,
+    BLOCKED,
+    UNCERTAIN,
+    DEFERRED,
+    FAILED,
+    REVERSED,
+)
+
+# Extraction (per source entity) outcomes.
+EXTRACTED = "extracted"
+EXTRACTED_EMPTY = "extracted_empty"
+PARTIAL = "partial"
+DENIED = "denied"
+EXTRACTION_FAILED = "failed"
+NOT_PRESENT = "not_present"
+NOT_EXTRACTED = "not_extracted"
+SKIPPED = "skipped"
+EXTRACTION_STATES = (
+    EXTRACTED,
+    EXTRACTED_EMPTY,
+    PARTIAL,
+    DENIED,
+    EXTRACTION_FAILED,
+    NOT_PRESENT,
+    NOT_EXTRACTED,
+    SKIPPED,
+)
+# Outcomes after which the entity is fully known (empty included, AC-04.2).
+COMPLETE_EXTRACTION_STATES = (EXTRACTED, EXTRACTED_EMPTY, NOT_PRESENT)
+
+# Snapshot status.
+SNAPSHOT_IN_PROGRESS = "in_progress"
+SNAPSHOT_COMPLETE = "complete"
+SNAPSHOT_INCOMPLETE = "incomplete"
+
+# Permission check results (FR-02); a check that would need a write is UNKNOWN.
+AUTHORIZED = "authorized"
+DENIED_PERMISSION = "denied"
+UNKNOWN = "unknown"
+
+
+class StateCompatibilityError(Exception):
+    """The saved state cannot be used by this version (AC-37.3, AC-43.4)."""
+
+
+_BOOKKEEPING_FIELDS = ("revision", "saved_at", "contract_version")
+
+
+def _comparable(record: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in record.items() if k not in _BOOKKEEPING_FIELDS}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def payload_hash(value: Any) -> str:
+    """Stable hash of a payload, used to tell source revisions apart."""
+
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+# Purview reports some values that change without any metadata change (seen live):
+# relationship lists come back in a different order on each read, and built-in
+# type definitions carry replica-specific timestamps. They are ignored when telling
+# source revisions apart; the payload itself is kept exactly as read.
+_TYPE_DEFINITION_OBJECTS = ("classification", "custom_attribute_template")
+_TYPE_DEFINITION_BOOKKEEPING = ("createTime", "updateTime")
+
+
+def revision_hash(object_type: str, payload: Dict[str, Any]) -> str:
+    """Hash of the metadata a source object carries, used to detect source changes."""
+
+    view = dict(payload)
+    if object_type in _TYPE_DEFINITION_OBJECTS:
+        for field in _TYPE_DEFINITION_BOOKKEEPING:
+            view.pop(field, None)
+    related = view.get("relationshipAttributes")
+    if isinstance(related, dict):
+        view["relationshipAttributes"] = {
+            name: (
+                sorted(value, key=canonical_json) if isinstance(value, list) else value
+            )
+            for name, value in related.items()
+        }
+    return payload_hash(view)
+
+
+def object_key(experience: str, object_type: str, source_id: Any) -> str:
+    """Stable identity of a source object across snapshots."""
+
+    return f"{experience}:{object_type}:{source_id}"
+
+
+# ---------------------------------------------------------------------------
+# Record builders
+# ---------------------------------------------------------------------------
+def make_migration(
+    tenant_id: Optional[str],
+    purview_account: str,
+    workspace_id: Optional[str],
+    workspace_name: Optional[str],
+    actor: Optional[str],
+    migration_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    migration_id = migration_id or new_id()
+    return {
+        "record_id": migration_id,
+        "migration_id": migration_id,
+        "tenant_id": tenant_id,
+        "source": {"purview_account": purview_account},
+        "destination": {"workspace_id": workspace_id, "workspace_name": workspace_name},
+        "created_at": utc_now(),
+        "created_by": actor,
+    }
+
+
+def make_snapshot(
+    migration_id: str, actor: Optional[str], scope: Dict[str, Any]
+) -> Dict[str, Any]:
+    snapshot_id = new_id()
+    return {
+        "record_id": snapshot_id,
+        "snapshot_id": snapshot_id,
+        "migration_id": migration_id,
+        "kind": "inventory",
+        "status": SNAPSHOT_IN_PROGRESS,
+        "scope": scope,
+        "started_at": utc_now(),
+        "completed_at": None,
+        "actor": actor,
+        "source_revision": None,
+        "counts": {},
+    }
+
+
+def make_extraction(
+    snapshot_id: str,
+    entity: str,
+    experience: str,
+    status: str,
+    row_count: int = 0,
+    pages: int = 0,
+    error_class: Optional[str] = None,
+    detail: Optional[str] = None,
+) -> Dict[str, Any]:
+    return {
+        "record_id": f"{snapshot_id}|{entity}",
+        "snapshot_id": snapshot_id,
+        "entity": entity,
+        "experience": experience,
+        "status": status,
+        "row_count": row_count,
+        "pages": pages,
+        "error_class": error_class,
+        "detail": detail,
+        "recorded_at": utc_now(),
+    }
+
+
+def make_source_object(
+    snapshot_id: str,
+    experience: str,
+    object_type: str,
+    source_id: Any,
+    name: Optional[str],
+    payload: Dict[str, Any],
+    source_type: Optional[str] = None,
+    qualified_name: Optional[str] = None,
+    parent_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    key = object_key(experience, object_type, source_id)
+    return {
+        "record_id": f"{snapshot_id}|{key}",
+        "snapshot_id": snapshot_id,
+        "object_key": key,
+        "experience": experience,
+        "object_type": object_type,
+        "source_id": str(source_id),
+        "name": name,
+        "qualified_name": qualified_name,
+        "source_type": source_type,
+        "parent_key": parent_key,
+        "payload": payload,
+        "payload_hash": revision_hash(object_type, payload),
+    }
+
+
+def make_relationship(
+    snapshot_id: str,
+    from_key: str,
+    relation: str,
+    to_key: str,
+    properties: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    return {
+        "record_id": f"{snapshot_id}|{from_key}|{relation}|{to_key}",
+        "snapshot_id": snapshot_id,
+        "from_key": from_key,
+        "relation": relation,
+        "to_key": to_key,
+        "properties": properties or {},
+    }
+
+
+def make_suggestion(
+    migration_id: str,
+    source_key: str,
+    operation: str,
+    proposed: Dict[str, Any],
+    alternatives: Optional[List[Dict[str, Any]]] = None,
+    basis: Optional[str] = None,
+    snapshot_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    suggestion_id = new_id()
+    return {
+        "record_id": suggestion_id,
+        "suggestion_id": suggestion_id,
+        "migration_id": migration_id,
+        "snapshot_id": snapshot_id,
+        "source_key": source_key,
+        "operation": operation,
+        "proposed": proposed,
+        "alternatives": alternatives or [],
+        "basis": basis,
+        "created_at": utc_now(),
+    }
+
+
+def make_decision(
+    migration_id: str,
+    suggestion_id: Optional[str],
+    source_key: str,
+    choice: str,
+    destination: Optional[Dict[str, Any]],
+    actor: Optional[str],
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """An actor's choice, kept distinct from the suggestion it answers (AC-42.2)."""
+
+    decision_id = new_id()
+    return {
+        "record_id": decision_id,
+        "decision_id": decision_id,
+        "migration_id": migration_id,
+        "suggestion_id": suggestion_id,
+        "source_key": source_key,
+        "choice": choice,
+        "destination": destination,
+        "provenance": {"actor": actor, "decided_at": utc_now(), "reason": reason},
+    }
+
+
+def make_task(
+    migration_id: str,
+    operation: str,
+    scope: Dict[str, Any],
+    plan_revision: Optional[str] = None,
+    dependencies: Optional[List[str]] = None,
+    assignment: Optional[str] = None,
+    wave: Optional[str] = None,
+    task_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """A unit of approved work and its full history (AC-42.3).
+
+    Plan operations use their deterministic operation ID as ``task_id`` so the
+    same operation keeps one task across plan revisions and sessions.
+    """
+
+    task_id = task_id or new_id()
+    return {
+        "record_id": task_id,
+        "task_id": task_id,
+        "migration_id": migration_id,
+        "operation": operation,
+        "scope": scope,
+        "dependencies": list(dependencies or []),
+        "assignment": assignment,
+        "wave": wave,
+        "plan_revision": plan_revision,
+        "approval": None,
+        "status": PLANNED,
+        "outcomes": [],
+        "history": [{"at": utc_now(), "status": PLANNED}],
+    }
+
+
+def make_plan(
+    migration_id: str,
+    snapshot_id: Optional[str],
+    revision: int,
+    operations: List[Dict[str, Any]],
+    fingerprint: str,
+    actor: Optional[str],
+) -> Dict[str, Any]:
+    """One revision of a migration plan (FR-09, FR-10)."""
+
+    plan_id = f"{migration_id}|plan|{revision}"
+    return {
+        "record_id": plan_id,
+        "plan_id": plan_id,
+        "migration_id": migration_id,
+        "snapshot_id": snapshot_id,
+        "revision": revision,
+        "fingerprint": fingerprint,
+        "operations": operations,
+        "created_at": utc_now(),
+        "created_by": actor,
+    }
+
+
+def make_approval(
+    migration_id: str,
+    plan: Dict[str, Any],
+    operation_fingerprints: Dict[str, str],
+    actor: Optional[str],
+) -> Dict[str, Any]:
+    """An actor's explicit approval of a subset of one plan revision (FR-11)."""
+
+    approval_id = new_id()
+    return {
+        "record_id": approval_id,
+        "approval_id": approval_id,
+        "migration_id": migration_id,
+        "plan_id": plan["plan_id"],
+        "plan_revision": plan["revision"],
+        "plan_fingerprint": plan["fingerprint"],
+        "operations": dict(operation_fingerprints),
+        "actor": actor,
+        "approved_at": utc_now(),
+        "revoked": False,
+    }
+
+
+def make_event(
+    migration_id: str, kind: str, actor: Optional[str], properties: Dict[str, Any]
+) -> Dict[str, Any]:
+    """A local report event (spec Telemetry & Analytics); never sent anywhere."""
+
+    event_id = new_id()
+    return {
+        "record_id": event_id,
+        "migration_id": migration_id,
+        "kind": kind,
+        "actor": actor,
+        "at": utc_now(),
+        "properties": properties,
+    }
+
+
+# ---------------------------------------------------------------------------
+# State document
+# ---------------------------------------------------------------------------
+class MigrationState:
+    """In-memory view of one migration's state.
+
+    Collections map ``record_id`` to the latest revision of each record.
+    :meth:`pending_records` returns what changed since the last save so stores
+    can append only new revisions.
+    """
+
+    def __init__(self, document: Optional[Dict[str, Any]] = None):
+        self.extra: Dict[str, Any] = {}
+        self.upgraded_from: Optional[int] = None
+        self.collections: Dict[str, Dict[str, Dict[str, Any]]] = {
+            name: {} for name in COLLECTIONS
+        }
+        self._dirty: Dict[str, set] = {name: set() for name in COLLECTIONS}
+        # Earlier revisions of updated records, per collection.
+        self.superseded: Dict[str, List[Dict[str, Any]]] = {}
+        if document is not None:
+            self._load(document)
+
+    # -- records ------------------------------------------------------------
+    def put(self, collection: str, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Insert or update a record; a changed record gets a new revision."""
+
+        if collection not in self.collections:
+            raise KeyError(f"Unknown collection '{collection}'.")
+        record_id = record.get("record_id")
+        if not record_id:
+            raise ValueError("A state record needs a 'record_id'.")
+        record = copy.deepcopy(record)
+        current = self.collections[collection].get(record_id)
+        if current is not None:
+            if canonical_json(_comparable(current)) == canonical_json(
+                _comparable(record)
+            ):
+                return current
+            record["revision"] = int(current.get("revision", 1)) + 1
+            # Earlier revisions stay in the history (stores that rewrite a whole
+            # document persist them; append-only stores already hold them).
+            self.superseded.setdefault(collection, []).append(current)
+        else:
+            record["revision"] = int(record.get("revision") or 1)
+        record["contract_version"] = CONTRACT_VERSION
+        self.collections[collection][record_id] = record
+        self._dirty[collection].add(record_id)
+        return record
+
+    def update(self, collection: str, record_id: str, **changes: Any) -> Dict[str, Any]:
+        """Save a new revision of an existing record with ``changes`` applied."""
+
+        current = self.collections[collection].get(record_id)
+        if current is None:
+            raise KeyError(f"No '{collection}' record '{record_id}'.")
+        record = copy.deepcopy(current)
+        record.update(changes)
+        return self.put(collection, record)
+
+    def get(self, collection: str, record_id: str) -> Optional[Dict[str, Any]]:
+        """The latest revision of a record. Treat it as read-only; use :meth:`update`."""
+
+        return self.collections[collection].get(record_id)
+
+    def records(self, collection: str, **filters: Any) -> List[Dict[str, Any]]:
+        return [
+            record
+            for record in self.collections[collection].values()
+            if all(record.get(k) == v for k, v in filters.items())
+        ]
+
+    @property
+    def migration(self) -> Optional[Dict[str, Any]]:
+        records = list(self.collections["migration"].values())
+        return records[0] if records else None
+
+    def pending_records(self) -> Dict[str, List[Dict[str, Any]]]:
+        return {
+            name: [self.collections[name][rid] for rid in sorted(ids)]
+            for name, ids in self._dirty.items()
+            if ids
+        }
+
+    def mark_saved(self) -> None:
+        self._dirty = {name: set() for name in COLLECTIONS}
+
+    def merge_from(self, document: Dict[str, Any]) -> int:
+        """Adopt newer revisions saved by other sessions; return how many were adopted.
+
+        Records changed in this session but not yet saved are kept. Records
+        another session saved with a higher revision replace stale copies, so a
+        session never acts on, or writes back, an outdated view (FR-14).
+        """
+
+        adopted = 0
+        for name in COLLECTIONS:
+            for record in document.get(name, []):
+                record_id = record.get("record_id")
+                if not record_id or record_id in self._dirty[name]:
+                    continue
+                current = self.collections[name].get(record_id)
+                if current is None or int(record.get("revision", 1)) > int(
+                    current.get("revision", 1)
+                ):
+                    self.collections[name][record_id] = record
+                    adopted += 1
+        return adopted
+
+    def dirty_ids(self, collection: str) -> set:
+        return set(self._dirty[collection])
+
+    # -- snapshots ------------------------------------------------------------
+    def snapshots(self) -> List[Dict[str, Any]]:
+        return sorted(
+            self.records("snapshots"), key=lambda s: s.get("started_at") or ""
+        )
+
+    def latest_snapshot(self, completed_only: bool = False) -> Optional[Dict[str, Any]]:
+        snapshots = self.snapshots()
+        if completed_only:
+            snapshots = [
+                s for s in snapshots if s.get("status") != SNAPSHOT_IN_PROGRESS
+            ]
+        return snapshots[-1] if snapshots else None
+
+    # -- serialization ------------------------------------------------------
+    def to_document(self) -> Dict[str, Any]:
+        document = dict(self.extra)
+        document.update(
+            {
+                "contract": CONTRACT_NAME,
+                "contract_version": CONTRACT_VERSION,
+            }
+        )
+        if self.upgraded_from is not None:
+            document["upgraded_from"] = self.upgraded_from
+        for name in COLLECTIONS:
+            document[name] = [
+                self.collections[name][rid] for rid in sorted(self.collections[name])
+            ]
+        if any(self.superseded.values()):
+            document["superseded"] = {
+                name: records for name, records in self.superseded.items() if records
+            }
+        return document
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_document(), ensure_ascii=False, indent=1, default=str)
+
+    def _load(self, document: Dict[str, Any]) -> None:
+        document, upgraded_from = upgrade_document(document)
+        self.upgraded_from = upgraded_from
+        for key, value in document.items():
+            if key in COLLECTIONS:
+                for record in value:
+                    self.collections[key][record["record_id"]] = record
+            elif key == "superseded" and isinstance(value, dict):
+                self.superseded = {
+                    name: list(records)
+                    for name, records in value.items()
+                    if isinstance(records, list)
+                }
+            elif key not in ("contract", "contract_version", "upgraded_from"):
+                self.extra[key] = value
+
+
+def check_document(document: Any) -> int:
+    """Validate a saved document's envelope and return its contract version.
+
+    Raises
+    ------
+    StateCompatibilityError
+        For an unknown, newer, invalid or corrupted contract (AC-43.4).
+    """
+
+    if not isinstance(document, dict):
+        raise StateCompatibilityError(
+            "The saved migration state is not a JSON object; it may be corrupted. "
+            "Export the raw state for recovery before continuing."
+        )
+    if document.get("contract") != CONTRACT_NAME:
+        raise StateCompatibilityError(
+            f"The saved state is not a '{CONTRACT_NAME}' document "
+            f"(found '{document.get('contract')}')."
+        )
+    version = document.get("contract_version")
+    if not isinstance(version, int):
+        raise StateCompatibilityError(
+            "The saved state has no valid 'contract_version'."
+        )
+    if version > CONTRACT_VERSION:
+        raise StateCompatibilityError(
+            f"The saved state uses contract version {version}, which is newer than this "
+            f"version of Semantic Link Labs supports ({CONTRACT_VERSION}). Upgrade "
+            "semantic-link-labs; nothing was changed."
+        )
+    if version not in SUPPORTED_CONTRACT_VERSIONS and version not in _UPGRADES:
+        raise StateCompatibilityError(
+            f"Contract version {version} is no longer supported and has no upgrade path."
+        )
+    for name in COLLECTIONS:
+        records = document.get(name, [])
+        if not isinstance(records, list) or any(
+            not isinstance(r, dict) or not r.get("record_id") for r in records
+        ):
+            raise StateCompatibilityError(
+                f"The '{name}' collection of the saved state is invalid or corrupted."
+            )
+    return version
+
+
+# version -> function(document) returning the document at version + 1.
+_UPGRADES: Dict[int, Callable[[Dict[str, Any]], Dict[str, Any]]] = {}
+
+
+def upgrade_document(document: Any) -> Tuple[Dict[str, Any], Optional[int]]:
+    """Return ``(document at CONTRACT_VERSION, original version or None)``.
+
+    The input is never modified, so the original state stays recoverable
+    (AC-43.3).
+    """
+
+    version = check_document(document)
+    if version == CONTRACT_VERSION:
+        return document, None
+    upgraded = copy.deepcopy(document)
+    while version < CONTRACT_VERSION:
+        upgraded = _UPGRADES[version](upgraded)
+        version += 1
+        upgraded["contract_version"] = version
+    return upgraded, int(document["contract_version"])
+
+
+def iter_records(document: Dict[str, Any]) -> Iterable[Tuple[str, Dict[str, Any]]]:
+    for name in COLLECTIONS:
+        for record in document.get(name, []):
+            yield name, record

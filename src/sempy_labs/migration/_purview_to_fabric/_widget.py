@@ -1,0 +1,2018 @@
+# flake8: noqa: E501
+"""Interactive Purview to Fabric migration tool (anywidget)."""
+
+import json
+from typing import Any, Callable, Dict, List, Optional
+from uuid import UUID
+
+from sempy._utils._log import log
+from sempy_labs._authentication import token_provider as _service_principal_context
+from sempy_labs._ui_components import (
+    DARK_THEME_VARS as _UI_DARK_VARS,
+    ICONS as _UI_ICONS,
+    LIGHT_THEME_VARS as _UI_LIGHT_VARS,
+    SEARCH_SELECT_CSS as _UI_SEARCH_SELECT_CSS,
+    SEARCH_SELECT_JS as _UI_SEARCH_SELECT_JS,
+    fullscreen_css as _ui_fullscreen_css,
+    fullscreen_setup_js as _ui_fullscreen_setup_js,
+    render_attribution_html as _ui_render_attribution_html,
+    run_widget_task as _run_widget_task,
+    scoped_attribution_css as _ui_scoped_attribution_css,
+    scoped_button_press_css as _ui_scoped_button_press_css,
+    scoped_header_css as _ui_scoped_header_css,
+)
+from sempy_labs.migration._purview_to_fabric import _contract as contract
+from sempy_labs.migration._purview_to_fabric._auth import device_code_token_provider
+from sempy_labs.migration._purview_to_fabric._coverage import outcome_for
+from sempy_labs.migration._purview_to_fabric._delegation import (
+    CONTINUITY_STATUSES,
+    TENANT_SCOPE,
+    VISIBILITY_NOTICE,
+    assignment_of,
+    op_scope,
+    readiness_markdown as render_readiness,
+    wave_summaries,
+)
+from sempy_labs.migration._purview_to_fabric._redaction import safe_detail
+from sempy_labs.migration._purview_to_fabric._report import (
+    export_diagnostics,
+    render_markdown,
+)
+
+MAX_UI_OBJECTS = 5000
+# Operations written per kernel call; between calls the UI can pause or cancel (FR-18).
+EXECUTION_BATCH = 10
+
+_WIDGET_CSS = """
+.slls-p2f { __LIGHT_THEME__
+    width:100%; max-width:1240px; min-height:560px; margin:auto; overflow:hidden;
+    border:1px solid var(--ui-border); border-radius:12px; background:var(--ui-bg);
+    color:var(--ui-text); box-shadow:var(--ui-shadow-sm);
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Helvetica,Arial,sans-serif;
+    font-size:13px; -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale;
+}
+.slls-p2f.slls-p2f-dark { __DARK_THEME__ color-scheme:dark; }
+@media (prefers-color-scheme:dark) { .slls-p2f.slls-p2f-auto { __DARK_THEME__ color-scheme:dark; } }
+.slls-p2f * { box-sizing:border-box; }
+.slls-p2f button, .slls-p2f input, .slls-p2f select { font:inherit; }
+.slls-p2f-header { display:flex; align-items:center; gap:12px; padding:16px 20px; border-bottom:1px solid var(--ui-border); }
+.slls-p2f-mark { width:36px; height:36px; border-radius:8px; display:flex; align-items:center; justify-content:center; background:var(--ui-bg-secondary); color:var(--ui-accent); }
+.slls-p2f-mark svg { width:19px; height:19px; }
+.slls-p2f-heading { min-width:0; margin-right:auto; }
+.slls-p2f-title { margin:0; font-size:20px; line-height:1.2; font-weight:650; }
+.slls-p2f-subtitle { margin-top:3px; font-size:12.5px; color:var(--ui-text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.slls-p2f-tabs { display:flex; gap:2px; padding:0 16px; border-bottom:1px solid var(--ui-border); overflow-x:auto; }
+.slls-p2f-tab { display:inline-flex; align-items:center; gap:7px; padding:11px 12px; border:0; border-bottom:2px solid transparent; background:transparent; color:var(--ui-text-secondary); cursor:pointer; white-space:nowrap; }
+.slls-p2f-tab:hover { color:var(--ui-text); }
+.slls-p2f-tab.active { color:var(--ui-accent); border-bottom-color:var(--ui-accent); font-weight:600; }
+.slls-p2f-tab:disabled { opacity:.45; cursor:not-allowed; }
+.slls-p2f-tab svg { width:15px; height:15px; }
+.slls-p2f-step { font-size:11px; color:var(--ui-text-tertiary); font-variant-numeric:tabular-nums; }
+.slls-p2f-body { padding:18px 20px; }
+.slls-p2f-pane { display:none; }
+.slls-p2f-pane.active { display:block; }
+.slls-p2f-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; align-items:start; }
+.slls-p2f-card { border:1px solid var(--ui-border); border-radius:8px; background:var(--ui-bg-tertiary); padding:16px; margin-bottom:16px; }
+.slls-p2f-card-head { display:flex; align-items:center; gap:8px; margin-bottom:12px; }
+.slls-p2f-card-title { margin:0; margin-right:auto; font-size:14px; font-weight:650; }
+.slls-p2f-card-head svg { width:16px; height:16px; color:var(--ui-text-secondary); }
+.slls-p2f-hint { color:var(--ui-text-secondary); font-size:12.5px; line-height:1.5; margin:0 0 12px; }
+.slls-p2f-field { display:flex; flex-direction:column; gap:5px; margin-bottom:12px; }
+.slls-p2f-field > span { font-size:12px; font-weight:600; color:var(--ui-text-secondary); }
+.slls-p2f-input { width:100%; min-height:36px; padding:7px 10px; border:1px solid var(--ui-border-strong); border-radius:8px; background:var(--ui-bg); color:var(--ui-text); outline:none; }
+.slls-p2f-input:focus { border-color:var(--ui-accent); box-shadow:0 0 0 3px var(--ui-accent-soft); }
+.slls-p2f-row { display:flex; gap:8px; align-items:center; }
+.slls-p2f-row > .slls-ss { flex:1; min-width:0; }
+.slls-p2f-segment { display:inline-flex; align-self:flex-start; border:1px solid var(--ui-border-strong); border-radius:8px; overflow:hidden; }
+.slls-p2f-segment button { border:0; padding:7px 12px; background:var(--ui-bg); color:var(--ui-text-secondary); cursor:pointer; }
+.slls-p2f-segment button.active { background:var(--ui-accent-soft); color:var(--ui-accent); font-weight:600; }
+.slls-p2f-btn { display:inline-flex; align-items:center; gap:7px; min-height:34px; padding:7px 14px; border:1px solid var(--ui-border-strong); border-radius:8px; background:var(--ui-bg); color:var(--ui-text); cursor:pointer; }
+.slls-p2f-btn:hover:not(:disabled) { background:var(--ui-bg-hover); }
+.slls-p2f-btn.primary { background:var(--ui-accent); border-color:var(--ui-accent); color:var(--ui-on-accent); font-weight:600; }
+.slls-p2f-btn.primary:hover:not(:disabled) { background:var(--ui-accent-hover); }
+.slls-p2f-btn:disabled { opacity:.5; cursor:not-allowed; }
+.slls-p2f-btn svg { width:15px; height:15px; }
+.slls-p2f-facts { display:grid; grid-template-columns:150px minmax(0,1fr); gap:7px 12px; margin:0; }
+.slls-p2f-facts dt { color:var(--ui-text-secondary); font-size:12px; }
+.slls-p2f-facts dd { margin:0; overflow-wrap:anywhere; }
+.slls-p2f-mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; }
+.slls-p2f-pill { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:11.5px; font-weight:600; white-space:nowrap; border:1px solid var(--ui-border); background:var(--ui-bg-secondary); color:var(--ui-text-secondary); }
+.slls-p2f-pill.good { background:var(--ui-accent-soft); border-color:transparent; color:var(--ui-accent); }
+.slls-p2f-pill.bad { background:var(--ui-danger-bg); border-color:var(--ui-danger-border); color:var(--ui-danger-text); }
+.slls-p2f-pill.warn { background:transparent; border-style:dashed; border-color:var(--ui-text-tertiary); color:var(--ui-text); }
+.slls-p2f-pill.d-execute { background:var(--ui-accent-soft); border-color:transparent; color:var(--ui-accent); }
+.slls-p2f-pill.d-guided { background:transparent; border:1px dashed var(--ui-accent); color:var(--ui-accent); }
+.slls-p2f-pill.d-preserve { background:var(--ui-bg-secondary); color:var(--ui-text-secondary); }
+.slls-p2f-pill.d-gap { background:var(--ui-danger-bg); border-color:var(--ui-danger-border); color:var(--ui-danger-text); }
+.slls-p2f-pill.d-stretch { background:transparent; border:1px dotted var(--ui-text-tertiary); color:var(--ui-text-secondary); }
+.slls-p2f-banner { display:flex; gap:10px; align-items:flex-start; padding:11px 14px; border-radius:8px; margin-bottom:14px; border:1px solid var(--ui-border); background:var(--ui-bg-secondary); line-height:1.5; }
+.slls-p2f-banner svg { width:16px; height:16px; flex:0 0 auto; margin-top:2px; }
+.slls-p2f-banner.error { background:var(--ui-danger-bg); border-color:var(--ui-danger-border); color:var(--ui-danger-text); }
+.slls-p2f-banner.success { background:var(--ui-accent-soft); border-color:transparent; }
+.slls-p2f-cards { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; margin-bottom:16px; }
+.slls-p2f-stat { border:1px solid var(--ui-border); border-radius:8px; padding:12px 14px; background:var(--ui-bg); }
+.slls-p2f-stat-label { font-size:12px; color:var(--ui-text-secondary); display:flex; align-items:center; gap:6px; }
+.slls-p2f-stat-value { font-size:24px; font-weight:650; margin-top:4px; font-variant-numeric:tabular-nums; }
+.slls-p2f-stat-sub { font-size:11.5px; color:var(--ui-text-tertiary); margin-top:2px; }
+.slls-p2f-tablewrap { overflow:auto; max-height:420px; border:1px solid var(--ui-border); border-radius:8px; background:var(--ui-bg); }
+.slls-p2f-table { width:100%; border-collapse:collapse; font-size:12.5px; }
+.slls-p2f-table th { position:sticky; top:0; z-index:1; text-align:left; padding:8px 10px; background:var(--ui-bg-secondary); color:var(--ui-text-secondary); font-weight:600; border-bottom:1px solid var(--ui-border); white-space:nowrap; }
+.slls-p2f-table td { padding:7px 10px; border-bottom:1px solid var(--ui-border); vertical-align:top; overflow-wrap:anywhere; }
+.slls-p2f-table td.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.slls-p2f-table tr:last-child td { border-bottom:0; }
+.slls-p2f-muted { color:var(--ui-text-tertiary); }
+.slls-p2f-toolbar { display:flex; gap:8px; align-items:center; margin-bottom:10px; flex-wrap:wrap; }
+.slls-p2f-search { position:relative; flex:1; min-width:200px; }
+.slls-p2f-search svg { position:absolute; left:10px; top:10px; width:15px; height:15px; color:var(--ui-text-tertiary); }
+.slls-p2f-search input { padding-left:32px; }
+.slls-p2f-progress { margin:12px 0; }
+.slls-p2f-track { height:8px; border-radius:999px; background:var(--ui-bg-secondary); border:1px solid var(--ui-border); overflow:hidden; }
+.slls-p2f-fill { height:100%; background:var(--ui-accent); transition:width .3s cubic-bezier(.4,0,.2,1); }
+.slls-p2f-progress-label { margin-top:6px; font-size:12px; color:var(--ui-text-secondary); }
+.slls-p2f-empty { padding:26px; text-align:center; color:var(--ui-text-tertiary); }
+.slls-p2f-later { display:flex; gap:12px; align-items:flex-start; }
+.slls-p2f-later svg { width:20px; height:20px; color:var(--ui-accent); flex:0 0 auto; }
+.slls-p2f-later ul { margin:8px 0 0; padding-left:18px; color:var(--ui-text-secondary); line-height:1.6; }
+.slls-p2f-attribution { padding:0 20px 14px; }
+.slls-p2f-note { margin-top:5px; font-size:12px; line-height:1.45; color:var(--ui-text-secondary); }
+.slls-p2f-note.bad { color:var(--ui-danger-text); }
+.slls-p2f-note.warn { color:var(--ui-text); font-style:italic; }
+.slls-p2f-inline { margin-top:7px; }
+.slls-p2f-check { display:flex; gap:6px; align-items:flex-start; margin:3px 0; font-size:12px; line-height:1.4; color:var(--ui-text-secondary); }
+.slls-p2f-check input { margin-top:2px; }
+details.slls-p2f-inline > summary { cursor:pointer; font-size:12px; color:var(--ui-accent); }
+select.slls-p2f-inline, button.slls-p2f-inline { max-width:100%; }
+.slls-p2f-table input[type=checkbox] { width:16px; height:16px; accent-color:var(--ui-accent); }
+.slls-p2f .slls-p2f-attribution .sl-attribution { margin:0; padding:0; }
+@media (max-width:860px) { .slls-p2f-grid { grid-template-columns:1fr; } .slls-p2f-cards { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+""".replace("__LIGHT_THEME__", _UI_LIGHT_VARS).replace("__DARK_THEME__", _UI_DARK_VARS)
+_WIDGET_CSS += "\n" + _UI_SEARCH_SELECT_CSS
+_WIDGET_CSS += _ui_scoped_header_css(".slls-p2f")
+_WIDGET_CSS += _ui_scoped_button_press_css(".slls-p2f")
+_WIDGET_CSS += _ui_scoped_attribution_css(".slls-p2f")
+_WIDGET_CSS += _ui_fullscreen_css(".slls-p2f", "slls-p2f-fs", bg_var="var(--ui-bg)")
+
+_WIDGET_JS = r"""
+function render({ model, el }) {
+    const I = {
+        sun: `__I_SUN__`, moon: `__I_MOON__`, fullscreen: `__I_FULLSCREEN__`, fullscreenExit: `__I_FULLSCREEN_EXIT__`,
+        swap: `__I_SWAP__`, refresh: `__I_REFRESH__`, search: `__I_SEARCH__`, link: `__I_LINK__`, shield: `__I_SHIELD__`,
+        scan: `__I_SCAN__`, book: `__I_BOOK__`, database: `__I_DATABASE__`, workflow: `__I_WORKFLOW__`, play: `__I_PLAY__`,
+        history: `__I_HISTORY__`, alert: `__I_ALERT__`, check: `__I_CHECK__`, info: `__I_INFO__`, download: `__I_DOWNLOAD__`,
+        sync: `__I_SYNC__`, users: `__I_USERS__`,
+    };
+    const TABS = [
+        ["connect", "Connect", I.link], ["inventory", "Inventory", I.scan], ["definitions", "Definitions", I.book],
+        ["data", "Data", I.database], ["associations", "Associations", I.workflow], ["tasks", "Tasks & waves", I.users],
+        ["execute", "Execute", I.play], ["history", "History", I.history], ["readiness", "Readiness", I.check],
+    ];
+    const DISPOSITION_CLASS = { "Execute": "d-execute", "Guided": "d-guided", "Preserve/defer": "d-preserve", "Gap": "d-gap", "Stretch": "d-stretch" };
+    const RESULT_CLASS = { authorized: "good", denied: "bad", unknown: "warn" };
+    const EXTRACTION_CLASS = { extracted: "good", extracted_empty: "good", not_present: "", partial: "warn", denied: "bad", failed: "bad", not_extracted: "warn", skipped: "warn" };
+    // Every value that came from Purview, Fabric or the state is untrusted: it is only ever
+    // inserted through esc(), never as markup, and never followed as a link (FR-36).
+    const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+    const pill = (text, cls) => `<span class="slls-p2f-pill ${cls || ""}">${esc(text)}</span>`;
+    const label = (value) => String(value || "").replace(/_/g, " ");
+    const dispatch = (action, payload = {}) => {
+        model.set("pending_action", { action, ...payload });
+        model.set("run", Number(model.get("run") || 0) + 1);
+        model.save_changes();
+    };
+    const s = { tab: model.get("tab") || "connect", assetQuery: "", assetFilter: "", objectQuery: "", form: Object.assign({}, model.get("form") || {}) };
+
+    const root = document.createElement("div");
+    root.className = "slls-p2f";
+    el.appendChild(root);
+    const applyTheme = () => {
+        root.classList.remove("slls-p2f-dark", "slls-p2f-auto");
+        const dark = model.get("dark_mode");
+        if (dark === true) root.classList.add("slls-p2f-dark");
+        else if (dark == null) root.classList.add("slls-p2f-auto");
+    };
+    applyTheme();
+
+    root.innerHTML = `
+        <div class="slls-p2f-header">
+            <div class="slls-p2f-mark">${I.sync}</div>
+            <div class="slls-p2f-heading"><h2 class="slls-p2f-title">Purview to Fabric Migration</h2><div class="slls-p2f-subtitle" data-subtitle></div></div>
+            <button class="sl-reload-btn" data-reload title="Reload workspaces">${I.refresh}</button>
+            <button class="sl-change-btn" data-change title="Change Purview account or migration state">${I.swap}</button>
+            <button class="sl-theme-btn" data-fullscreen title="Full screen"></button>
+            <button class="sl-theme-btn" data-theme title="Toggle light/dark mode"></button>
+        </div>
+        <div class="slls-p2f-tabs" role="tablist"></div>
+        <div class="slls-p2f-body">
+            <div data-status></div>
+            ${TABS.map(([key]) => `<div class="slls-p2f-pane" data-pane="${key}"></div>`).join("")}
+        </div>
+        <div class="slls-p2f-attribution">__SLLS_ATTRIBUTION__</div>`;
+    const $ = (selector) => root.querySelector(selector);
+    const pane = (key) => root.querySelector(`[data-pane="${key}"]`);
+
+    const themeBtn = $("[data-theme]");
+    const drawThemeButton = () => { themeBtn.innerHTML = model.get("dark_mode") ? I.sun : I.moon; };
+    themeBtn.addEventListener("click", () => { model.set("dark_mode", !model.get("dark_mode")); model.save_changes(); });
+    sllsSetupFullscreen(root, $("[data-fullscreen]"), "slls-p2f-fs", I.fullscreen, I.fullscreenExit);
+    $("[data-change]").addEventListener("click", () => { s.tab = "connect"; draw(); });
+    $("[data-reload]").addEventListener("click", () => dispatch("reload_workspaces"));
+
+    // ---------------------------------------------------------------- Connect form (built once)
+    const connectPane = pane("connect");
+    connectPane.innerHTML = `
+        <div class="slls-p2f-grid">
+            <div>
+                <div class="slls-p2f-card">
+                    <div class="slls-p2f-card-head">${I.link}<h3 class="slls-p2f-card-title">Connect</h3></div>
+                    <p class="slls-p2f-hint">Choose the Purview account to migrate and the lakehouse that stores this migration's state. Sharing that lakehouse shares the migration history, never tokens or approvals.</p>
+                    <label class="slls-p2f-field"><span>Purview account</span><input class="slls-p2f-input" data-form="purview_account" placeholder="e.g. contoso-purview" autocomplete="off" spellcheck="false"></label>
+                    <div class="slls-p2f-field"><span>Migration workspace</span><div class="slls-p2f-row" data-ws></div></div>
+                    <div class="slls-p2f-field"><span>Migration-state lakehouse</span><div class="slls-p2f-row" data-lh></div></div>
+                    <div class="slls-p2f-field"><span>Purview authentication</span>
+                        <div class="slls-p2f-segment" data-auth>
+                            <button type="button" data-auth-mode="default">Notebook / active credential</button>
+                            <button type="button" data-auth-mode="key_vault">Service principal (Key Vault)</button>
+                            <button type="button" data-auth-mode="device_code">Sign in (device code)</button>
+                        </div>
+                    </div>
+                    <div data-kv>
+                        <label class="slls-p2f-field"><span>Key Vault URI</span><input class="slls-p2f-input" data-form="key_vault_uri" placeholder="https://my-vault.vault.azure.net/" autocomplete="off"></label>
+                        <label class="slls-p2f-field"><span>Secret name: tenant ID</span><input class="slls-p2f-input" data-form="key_vault_tenant_id" autocomplete="off"></label>
+                        <label class="slls-p2f-field"><span>Secret name: client ID</span><input class="slls-p2f-input" data-form="key_vault_client_id" autocomplete="off"></label>
+                        <label class="slls-p2f-field"><span>Secret name: client secret</span><input class="slls-p2f-input" data-form="key_vault_client_secret" autocomplete="off"></label>
+                        <p class="slls-p2f-hint">Only secret <em>names</em> are entered here; values are read from Key Vault at run time and never saved.</p>
+                    </div>
+                    <p class="slls-p2f-hint" data-device-hint>Fabric notebooks cannot get Purview tokens for the notebook identity, so the tool asks you to sign in to Purview with a code. Some organizations block this sign-in method (Conditional Access); use a service principal from Key Vault then.</p>
+                    <button class="slls-p2f-btn primary" data-connect>${I.link}<span>Connect</span></button>
+                </div>
+            </div>
+            <div data-connection></div>
+        </div>
+        <div data-preflight></div>`;
+    connectPane.querySelectorAll("[data-form]").forEach((input) => {
+        input.value = s.form[input.dataset.form] || "";
+        input.addEventListener("input", () => { s.form[input.dataset.form] = input.value; });
+    });
+    const wsPicker = createSearchSelect({
+        placeholder: "Select a workspace", searchPlaceholder: "Search workspaces", ariaLabel: "Migration workspace", emptyLabel: "No workspaces",
+        onChange: (value) => {
+            s.form.workspace_id = value; s.form.workspace_name = wsPicker.label; s.form.lakehouse_id = ""; s.form.lakehouse_name = "";
+            drawPickers();
+            if (!(model.get("lakehouses") || {})[value]) dispatch("load_lakehouses", { workspace_id: value });
+        },
+    });
+    const lhPicker = createSearchSelect({
+        placeholder: "Select a lakehouse", searchPlaceholder: "Search lakehouses", ariaLabel: "Migration-state lakehouse", emptyLabel: "No lakehouses in this workspace",
+        onChange: (value) => { s.form.lakehouse_id = value; s.form.lakehouse_name = lhPicker.label; },
+    });
+    $("[data-ws]").appendChild(wsPicker.el);
+    $("[data-lh]").appendChild(lhPicker.el);
+    const drawPickers = () => {
+        const toOptions = (items) => (items || []).map((x) => ({ value: x.id, label: x.name }));
+        wsPicker.setOptions(toOptions(model.get("workspaces")), s.form.workspace_id || "");
+        lhPicker.setOptions(toOptions((model.get("lakehouses") || {})[s.form.workspace_id]), s.form.lakehouse_id || "");
+        const busy = !!model.get("busy");
+        wsPicker.setDisabled(busy); lhPicker.setDisabled(busy);
+    };
+    const drawAuth = () => {
+        const mode = s.form.auth_mode || "default";
+        connectPane.querySelectorAll("[data-auth-mode]").forEach((b) => b.classList.toggle("active", b.dataset.authMode === mode));
+        $("[data-kv]").style.display = mode === "key_vault" ? "" : "none";
+        $("[data-device-hint]").style.display = mode === "key_vault" ? "none" : "";
+    };
+    connectPane.querySelectorAll("[data-auth-mode]").forEach((b) => b.addEventListener("click", () => { s.form.auth_mode = b.dataset.authMode; drawAuth(); }));
+    $("[data-connect]").addEventListener("click", () => dispatch("connect", { form: Object.assign({}, s.form) }));
+
+    // ---------------------------------------------------------------- Sections
+    const facts = (rows) => `<dl class="slls-p2f-facts">${rows.map(([k, v, mono]) => `<dt>${esc(k)}</dt><dd class="${mono ? "slls-p2f-mono" : ""}">${v === undefined || v === null || v === "" ? '<span class="slls-p2f-muted">&ndash;</span>' : esc(v)}</dd>`).join("")}</dl>`;
+    const card = (icon, title, body, extra = "") => `<div class="slls-p2f-card"><div class="slls-p2f-card-head">${icon}<h3 class="slls-p2f-card-title">${esc(title)}</h3>${extra}</div>${body}</div>`;
+    const table = (headers, rows, empty) => rows.length
+        ? `<div class="slls-p2f-tablewrap"><table class="slls-p2f-table"><thead><tr>${headers.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`
+        : `<div class="slls-p2f-empty">${esc(empty)}</div>`;
+    const banner = (kind, icon, html) => `<div class="slls-p2f-banner ${kind}">${icon}<div>${html}</div></div>`;
+    const connected = () => { const c = model.get("connection") || {}; return !!c.migration_id && !c.blocked; };
+    const coverage = () => model.get("coverage") || {};
+
+    // Only Microsoft sign-in pages are linked; anything else is shown as text (FR-36).
+    const SIGN_IN_URL = /^https:\/\/(www\.)?microsoft\.com\/devicelogin\/?$|^https:\/\/login\.microsoft(online)?\.com\/[A-Za-z0-9_\-\/.?=&]*$/;
+    function deviceCodeCard() {
+        const d = model.get("device_code") || {};
+        const c = model.get("connection") || {};
+        if (d.state === "waiting") {
+            const url = SIGN_IN_URL.test(d.verification_uri || "") ? `<a href="${esc(d.verification_uri)}" target="_blank" rel="noopener noreferrer">${esc(d.verification_uri)}</a>` : esc(d.verification_uri);
+            return banner("", I.shield, `<strong>Sign in to Purview.</strong> Open ${url} and enter the code <span class="slls-p2f-mono"><strong>${esc(d.user_code)}</strong></span>. Sign in with the account you use in Fabric; the tool continues when you finish. The code expires at ${esc(d.expires_on)}.`);
+        }
+        if (d.state === "failed") return banner("error", I.alert, `<strong>Purview sign-in did not complete.</strong> ${esc(d.message)} If your organization blocks device code sign-in, use a service principal from Key Vault.`);
+        if (c.purview_auth_failure === "notebook_identity_unsupported") {
+            return banner("", I.info, `<strong>Purview needs a sign-in.</strong> Fabric does not issue Purview tokens for the notebook identity. <button class="slls-p2f-btn" data-device-sign-in ${busyAttr()}>${I.shield}<span>Sign in to Purview</span></button> or choose a service principal from Key Vault.`);
+        }
+        return "";
+    }    function drawConnection() {
+        const c = model.get("connection") || {};
+        const box = $("[data-connection]");
+        if (!c.purview_account) {
+            box.innerHTML = card(I.info, "How this works", `<p class="slls-p2f-hint">The tool reads Purview and never changes it. Each phase &mdash; Inventory, Definitions, Data and Associations &mdash; is planned, reviewed and approved before anything is written to Fabric, and every step is recorded so the migration can be resumed or handed to a colleague.</p>`);
+            return;
+        }
+        const exp = Object.values(c.experiences || {}).map((x) => `${pill(`${x.label}: ${x.state}`, x.state === "present" ? "good" : x.state === "absent" ? "" : "bad")} `).join("");
+        const blocked = (c.blocked ? banner("error", I.alert, `<strong>Blocked.</strong> ${esc(c.message)}`) : "") +
+            (c.source_access && c.source_access.available === false ? banner("", I.info, `<strong>Purview not readable.</strong> ${esc(c.source_access.detail)}`) : "") +
+            (c.read_only ? banner("error", I.alert, `<strong>Read-only.</strong> ${esc(c.read_only)}`) : "");
+        box.innerHTML = card(I.shield, "Connection", deviceCodeCard() + blocked + facts([
+            ["Tenant", c.tenant_id, true], ["Purview account", c.purview_account], ["Purview identity", c.purview_identity],
+            ["Purview authentication", c.purview_auth], ["Workspace", c.workspace_name], ["Actor", (c.actor || {}).name],
+            ["Migration ID", c.migration_id, true], ["Migration state", c.state_store],
+        ]) + (exp ? `<div style="margin-top:12px">${exp}</div>` : ""));
+    }
+    function drawPreflight() {
+        const p = model.get("preflight") || {};
+        const box = $("[data-preflight]");
+        if (!p.checks) { box.innerHTML = ""; return; }
+        const rows = p.checks.map((x) => `<tr><td>${esc(x.operation)}</td><td>${esc(x.requires)}</td><td>${pill(x.result, RESULT_CLASS[x.result])}</td><td>${esc(x.detail)}</td></tr>`);
+        const ws = p.workspaces || {};
+        box.innerHTML = card(I.shield, "Permission preflight", `<p class="slls-p2f-hint">Checks only read. A write that cannot be proven without writing is <strong>unknown</strong>, never assumed authorized; the service decides at execution. ${esc(ws.statement)}</p>` + table(["Operation", "Requires", "Result", "Detail"], rows, "No checks."),
+            `<button class="slls-p2f-btn" data-preflight-run ${model.get("busy") ? "disabled" : ""}>${I.refresh}<span>Recheck</span></button>`);
+    }
+
+    function dispositionCards() {
+        const cov = coverage();
+        if (!cov.by_disposition) return "";
+        const lower = cov.total_is_lower_bound ? "+" : "";
+        return `<div class="slls-p2f-cards">${(cov.dispositions || []).map((d) => {
+            const pct = (cov.percentages || {})[d];
+            return `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${pill(d, DISPOSITION_CLASS[d])}</div><div class="slls-p2f-stat-value">${esc(cov.by_disposition[d])}${cov.by_disposition[d] ? lower : ""}</div><div class="slls-p2f-stat-sub">${pct === null || pct === undefined ? "share undefined" : `${esc(pct)}% of objects`}</div></div>`;
+        }).join("")}</div>`;
+    }
+    function drawInventory() {
+        const box = pane("inventory");
+        if (!connected()) { box.innerHTML = `<div class="slls-p2f-empty">Connect to a Purview account first.</div>`; return; }
+        const snap = model.get("snapshot") || {};
+        const prog = model.get("progress") || {};
+        const busy = !!model.get("busy");
+        const statusText = { complete: "Complete", incomplete: "Incomplete", in_progress: busy ? "Running" : "Interrupted" }[snap.status] || "Not run";
+        const statusClass = { complete: "good", incomplete: "warn", in_progress: busy ? "" : "bad" }[snap.status] || "";
+        const progress = busy && prog.total ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * prog.current / prog.total)}%"></div></div><div class="slls-p2f-progress-label">Reading ${esc(label(prog.label))} (${esc(prog.current + 1 > prog.total ? prog.total : prog.current + 1)} of ${esc(prog.total)})</div></div>` : "";
+        const cov = coverage();
+        const vis = cov.visibility || {};
+        const counts = Object.entries(snap.counts || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${pill(`${label(k)}: ${v}`)} `).join("");
+        const changes = snap.changes_since_previous ? `<div class="slls-p2f-hint" style="margin-top:10px">Since the previous snapshot: ${esc(snap.changes_since_previous.new)} new, ${esc(snap.changes_since_previous.changed)} changed, ${esc(snap.changes_since_previous.not_seen)} not seen, ${esc(snap.changes_since_previous.unchanged)} unchanged.</div>` : "";
+        const header = card(I.scan, "Inventory", `<p class="slls-p2f-hint">Reads the accessible Data Map and Unified Catalog metadata into a new snapshot. Nothing is written to Purview or Fabric. Progress is saved after every scope, so an interrupted inventory is never mistaken for a complete one.</p>` + progress +
+            (snap.snapshot_id ? facts([["Snapshot", snap.snapshot_id, true], ["Status", statusText], ["Started", snap.started_at], ["Completed", snap.completed_at], ["Secrets redacted", snap.redactions]]) + `<div style="margin-top:12px">${counts}</div>` + changes : ""),
+            `${snap.status ? pill(statusText, statusClass) : ""}<button class="slls-p2f-btn primary" data-inventory ${busy ? "disabled" : ""}>${I.play}<span>${snap.snapshot_id ? "Run again" : "Run inventory"}</span></button>`);
+        const visBanner = vis.statement ? banner(vis.complete ? "success" : "error", vis.complete ? I.check : I.alert, esc(vis.statement)) : "";
+        const ext = (model.get("extractions") || []).map((e) => `<tr><td>${esc(label(e.entity))}</td><td>${esc(label(e.experience))}</td><td>${pill(label(e.status), EXTRACTION_CLASS[e.status])}</td><td class="num">${esc(e.row_count)}</td><td>${esc(e.detail)}</td></tr>`);
+        const scopes = card(I.info, "Scopes read", table(["Scope", "Experience", "Outcome", "Rows", "Detail"], ext, "No scopes yet."));
+        const caps = (cov.by_capability || []).map((c) => `<tr><td>${esc(c.capability)}</td><td>${esc(c.kind)}</td><td>${Object.entries(c.dispositions).map(([d, n]) => `${pill(`${d} ${n}`, DISPOSITION_CLASS[d])} `).join("")}</td><td>${esc(c.destination)}</td></tr>`);
+        const srcs = (cov.by_source || []).map((x) => `<tr><td>${esc(x.source)}</td><td>${pill(x.disposition, DISPOSITION_CLASS[x.disposition])}${x.stretch ? ` ${pill("Stretch", "d-stretch")}` : ""}</td><td class="num">${esc(x.assets)}</td><td class="num">${esc(x.file_assets)}</td><td>${esc(x.destination)}</td><td>${esc(x.behavior)}</td></tr>`);
+        const q = s.assetQuery.trim().toLowerCase();
+        const assets = (cov.assets || []).filter((a) => (!s.assetFilter || a.disposition === s.assetFilter) && (!q || `${a.name} ${a.qualified_name} ${a.source} ${a.source_type}`.toLowerCase().includes(q)));
+        const assetRows = assets.slice(0, 500).map((a) => `<tr><td>${esc(a.name)}<div class="slls-p2f-muted slls-p2f-mono">${esc(a.qualified_name)}</div></td><td>${esc(a.source)}<div class="slls-p2f-muted">${esc(a.source_type)}</div></td><td>${pill(a.disposition, DISPOSITION_CLASS[a.disposition])}</td><td>${esc(a.note)}</td></tr>`);
+        const filter = `<div class="slls-p2f-toolbar"><div class="slls-p2f-search">${I.search}<input class="slls-p2f-input" data-asset-search placeholder="Search assets" value="${esc(s.assetQuery)}"></div><select class="slls-p2f-input" style="width:auto" data-asset-filter><option value="">All outcomes</option>${(cov.dispositions || []).map((d) => `<option ${s.assetFilter === d ? "selected" : ""}>${esc(d)}</option>`).join("")}</select><span class="slls-p2f-muted">${esc(assets.length)} asset(s)${assets.length > 500 ? ", first 500 shown" : ""}</span></div>`;
+        const partner = cov.partner_consideration ? banner("error", I.alert, esc(cov.partner_consideration)) : "";
+        const coverageCards = cov.by_disposition ? card(I.shield, "Coverage", visBanner + partner + dispositionCards() + (cov.percentage_note ? `<p class="slls-p2f-hint">${esc(cov.percentage_note)}</p>` : "") +
+            `<h4>By metadata capability</h4>` + table(["Capability", "Kind", "Outcomes", "Destination"], caps, "Nothing inventoried.") +
+            `<h4>By source</h4>` + table(["Purview source", "Landing", "Assets", "File assets", "Fabric option", "MVP behavior"], srcs, "No technical assets.") +
+            `<h4>Assets</h4>` + filter + table(["Asset", "Source", "Outcome", "Note"], assetRows, "No assets match."),
+            `<button class="slls-p2f-btn" data-report>${I.download}<span>Download report</span></button><button class="slls-p2f-btn" data-diagnostics>${I.download}<span>Diagnostics</span></button>`) : "";
+        box.innerHTML = header + (snap.snapshot_id ? scopes + coverageCards : "");
+        const search = box.querySelector("[data-asset-search]");
+        if (search && s.focusAssetSearch) { search.focus(); search.setSelectionRange(search.value.length, search.value.length); s.focusAssetSearch = false; }
+    }
+    // ---------------------------------------------------------------- Plan, matches, execution
+    const OP_STATUS_CLASS = { ready: "good", applied: "good", noop: "", needs_decision: "warn", blocked: "bad", deferred: "", excluded: "", manual: "warn", guided: "warn" };
+    const OUTCOME_CLASS = { applied: "good", pending: "warn", uncertain: "warn", blocked: "bad", failed: "bad", deferred: "", reversed: "" };
+    const MATCH_CLASS = { matched: "good", candidate: "warn", ambiguous: "warn", unresolved: "bad", unverified: "bad", unmatched: "", no_match: "" };
+    const KIND_LABEL = {
+        create_domain: "Create domain", reuse_domain: "Reuse domain", set_domain_description: "Update domain description",
+        assign_workspace_domain: "Assign workspace to domain", set_item_description: "Set item description",
+        create_tag: "Create tag", reuse_tag: "Reuse tag", apply_item_tags: "Apply item tags", set_item_label: "Assign sensitivity label",
+        delete_domain: "Delete created domain", restore_domain_description: "Restore domain description",
+        restore_workspace_domain: "Restore workspace domain", restore_item_description: "Restore item description",
+        remove_item_tags: "Remove added tags", delete_tag: "Delete created tag", keep: "Keep reused resource",
+        manual_label: "Review label manually", undo: "Undo",
+        create_mirror: "Create mirrored database", reuse_mirror: "Reuse mirrored database", update_mirror_tables: "Change mirrored tables",
+        start_mirror: "Start replication", stop_mirror: "Stop replication", delete_mirror: "Delete created mirror",
+        create_shortcut: "Create shortcut", reuse_shortcut: "Reuse shortcut", delete_shortcut: "Remove created shortcut",
+        guided_landing: "Guided landing", manual_mirror_tables: "Review mirrored tables manually",
+    };
+    const READINESS_CLASS = { ready: "good", initializing: "warn", provisioning: "warn", not_started: "warn", pending_discovery: "warn", stopped: "", failed: "bad", missing: "bad", unknown: "warn" };
+    function landingControls(op) {
+        const id = esc(op.op_id);
+        let html = "";
+        if (op.outcome !== "applied" && op.status !== "applied") {
+            (op.inputs || []).forEach((input) => {
+                const aspect = esc(input.aspect);
+                if (input.kind === "multi") {
+                    html += `<div class="slls-p2f-inline"><div class="slls-p2f-muted">${esc(input.label)}</div>${(input.options || []).map((o) => `<label class="slls-p2f-check"><input type="checkbox" data-multi="${id}" data-aspect="${aspect}" value="${esc(o.value)}" ${(input.value || []).includes(o.value) ? "checked" : ""} ${busyAttr()}><span>${esc(o.label)}</span></label>`).join("")}</div>`;
+                } else {
+                    html += `<div class="slls-p2f-row slls-p2f-inline"><input class="slls-p2f-input" placeholder="${esc(input.label)}" title="${esc(input.label)}" aria-label="${esc(input.label)}" data-input="${id}" data-aspect="${aspect}" value="${esc(input.value)}"><button class="slls-p2f-btn" data-input-save="${id}" data-aspect="${aspect}" ${busyAttr()}>Save</button></div>`;
+                }
+            });
+        }
+        if ((op.checklist || []).length) {
+            html += `<div class="slls-p2f-inline"><div class="slls-p2f-muted">Guided setup, done outside this tool and recorded here</div>${op.checklist.map((c) => `<label class="slls-p2f-check"><input type="checkbox" data-prereq="${id}" data-key="${esc(c.key)}" ${c.done ? "checked" : ""} ${busyAttr()}><span>${esc(c.label)}${c.done ? ` <span class="slls-p2f-muted">(${esc(c.by)})</span>` : ""}</span></label>`).join("")}</div>`;
+        }
+        if ((op.disclosures || []).length) {
+            html += `<details class="slls-p2f-inline" ${op.phase === "data" ? "open" : ""}><summary>What this replicates, references and costs</summary>${op.disclosures.map((d) => `<div class="slls-p2f-note">${esc(d)}</div>`).join("")}</details>`;
+        }
+        return html;
+    };
+    const fmt = (v) => v === null || v === undefined || v === "" ? "\u2013" : Array.isArray(v) ? (v.length ? v.map(fmt).join(", ") : "none")
+        : typeof v === "object" ? Object.entries(v).filter(([k]) => k !== "known").map(([k, x]) => `${label(k)}: ${fmt(x)}`).join("; ") : String(v);
+    const plan = () => model.get("plan") || {};
+    const planOps = (phase) => (plan().operations || []).filter((o) => !phase || o.phase === phase);
+    const busyAttr = () => (model.get("busy") ? "disabled" : "");
+    function needPlan(box) {
+        if (!connected()) { box.innerHTML = `<div class="slls-p2f-empty">Connect to a Purview account first.</div>`; return true; }
+        if (!(model.get("snapshot") || {}).snapshot_id) { box.innerHTML = `<div class="slls-p2f-empty">Run an inventory first.</div>`; return true; }
+        if (!plan().plan_id) {
+            box.innerHTML = card(I.book, "Plan", `<p class="slls-p2f-hint">Planning matches assets to Fabric items and reads the destination's current state. It never changes anything.</p><button class="slls-p2f-btn primary" data-plan ${busyAttr()}>${I.play}<span>Build plan</span></button>`);
+            return true;
+        }
+        return false;
+    }
+    const APPROVAL_PILL = { approved: ["approved", "good"], earlier: ["approved in an earlier session: approve again", "warn"], stale: ["changed since approval", "bad"] };
+    const approvalPill = (op) => op.approval ? pill(...(APPROVAL_PILL[op.approval] || [op.approval, ""])) : "";
+    const needsAttest = (op) => !op.attestation && (op.blockers || []).some((b) => b.includes("record the review"));
+    function opControls(op) {
+        const id = esc(op.op_id);
+        let html = "";
+        if (op.choices && op.choices.length && op.choice_aspect) {
+            html += `<select class="slls-p2f-input slls-p2f-inline" data-choice="${id}" data-aspect="${esc(op.choice_aspect)}" ${busyAttr()}><option value="">Choose\u2026</option>${op.choices.map((c) => `<option value="${esc(c.value)}" ${c.value === op.choice ? "selected" : ""}>${esc(c.label)}</option>`).join("")}</select>`;
+        }
+        if (op.editable && op.outcome !== "applied") {
+            html += s.editing === op.op_id
+                ? `<div class="slls-p2f-row slls-p2f-inline"><input class="slls-p2f-input" data-edit-input="${id}" value="${esc(op.edit_value !== undefined && op.edit_value !== null ? op.edit_value : typeof op.after === "object" && op.after ? op.after.name : op.after)}"><button class="slls-p2f-btn" data-edit-save="${id}" ${busyAttr()}>Save</button></div>`
+                : `<button class="slls-p2f-btn slls-p2f-inline" data-edit="${id}">Edit value</button>`;
+        }
+        if (needsAttest(op)) {
+            html += `<button class="slls-p2f-btn slls-p2f-inline" data-attest="${id}" ${busyAttr()}>${s.confirmAttest === op.op_id ? "Confirm: I verified these effects" : "Record authorized review"}</button>`;
+        }
+        return html;
+    }
+    function opRow(op) {
+        const id = esc(op.op_id);
+        const locked = op.outcome === "applied" || op.status === "applied" || op.status === "noop";
+        const notes = [
+            ...(op.blockers || []).map((b) => `<div class="slls-p2f-note bad">${esc(b)}</div>`),
+            ...(op.warnings || []).map((w) => `<div class="slls-p2f-note">${esc(w)}</div>`),
+            ...(op.irreversible || []).map((w) => `<div class="slls-p2f-note warn">${esc(w)}</div>`),
+            op.note ? `<div class="slls-p2f-note">${esc(op.note)}</div>` : "",
+        ].join("");
+        const approval = approvalPill(op);
+        const outcome = op.outcome ? `<div class="slls-p2f-inline">${pill(label(op.outcome), OUTCOME_CLASS[op.outcome])} <span class="slls-p2f-muted">${esc(op.outcome_detail)}</span></div>` : "";
+        return `<tr><td><input type="checkbox" data-include="${id}" ${op.included ? "checked" : ""} ${locked ? "disabled" : busyAttr()} title="Include in the plan" aria-label="Include ${esc(op.title)}"></td>
+            <td><strong>${esc(KIND_LABEL[op.kind] || label(op.kind))}</strong><div class="slls-p2f-muted">${esc(op.title)}</div></td>
+            <td>${esc(op.source_label)}</td><td>${esc(op.destination_label)}</td>
+            <td><span class="slls-p2f-muted">${esc(fmt(op.before))}</span> \u2192 ${esc(fmt(op.after))}</td>
+            <td>${esc(op.requires || "No write")}</td><td>${pill(op.disposition, DISPOSITION_CLASS[op.disposition])}</td>
+            <td>${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${approval}${notes}${opControls(op)}${landingControls(op)}${outcome}</td></tr>`;
+    }
+    const planTable = (phase) => table(["", "Operation", "Source", "Destination", "Before \u2192 after", "Requires", "Disposition", "Status"], planOps(phase).map(opRow), "No operations in this phase.");
+    const planButtons = () => `<span class="slls-p2f-muted">Plan revision ${esc(plan().revision)}</span><button class="slls-p2f-btn" data-plan ${busyAttr()}>${I.refresh}<span>Refresh plan</span></button>`;
+    function drawDefinitions() {
+        const box = pane("definitions");
+        if (needPlan(box)) return;
+        box.innerHTML = card(I.book, "Definitions", `<p class="slls-p2f-hint">Fabric domains from Purview governance domains, and the tag definitions native asset tags need. Names are never truncated and existing domains or tags are only reused by explicit choice. Owners are preserved, never granted roles.</p>` + planTable("definitions"), planButtons());
+    }
+    function drawAssociations() {
+        const box = pane("associations");
+        if (needPlan(box)) return;
+        const deferred = (plan().deferred || []).map((d) => `<tr><td>${esc(d.capability)}</td><td class="num">${esc(d.count)}</td><td>${esc(d.reason)}</td></tr>`);
+        box.innerHTML = card(I.workflow, "Associations", `<p class="slls-p2f-hint">Workspace placement, item descriptions, native tags and existing sensitivity labels for matched items. Existing Fabric values are kept unless you choose to replace them.</p>` + planTable("associations"), planButtons()) +
+            card(I.info, "Preserved, not migrated", `<p class="slls-p2f-hint">These stay in the migration state with their source identities. Nothing is turned into tags, glossary objects, labels or permissions.</p>` + table(["Metadata", "Count", "Why"], deferred, "Nothing deferred."));
+    }
+    function drawData() {
+        const box = pane("data");
+        if (needPlan(box)) return;
+        const p = plan();
+        const rows = (p.matches || []).map((m) => {
+            const options = (m.candidates || []).map((c) => `<option value="${esc(JSON.stringify({ workspace_id: c.workspace_id, item_id: c.item_id }))}">${esc(`${c.name} (${c.type}) in ${c.workspace_id}`)}</option>`).join("");
+            const chooser = ["candidate", "ambiguous", "unresolved", "unmatched", "no_match"].includes(m.status) && (options || m.status !== "unmatched")
+                ? `<select class="slls-p2f-input slls-p2f-inline" data-match="${esc(m.source_key)}" ${busyAttr()}><option value="">Choose\u2026</option>${options}<option value="none">Do not match</option></select>` : "";
+            const item = m.item ? `${esc(m.item.type)} '${esc(m.item.displayName)}'${m.item_level ? "" : ` <span class="slls-p2f-muted">(inside the item: not item-equivalent)</span>`}` : "";
+            return `<tr><td>${esc(m.name)}<div class="slls-p2f-muted slls-p2f-mono">${esc(m.qualified_name)}</div></td><td>${esc(m.source)}</td><td>${pill(label(m.status), MATCH_CLASS[m.status])}<div class="slls-p2f-muted">${esc(m.detail || m.basis)}</div>${chooser}</td><td>${item}</td></tr>`;
+        });
+        const cov = coverage();
+        const srcRows = (cov.by_source || []).map((x) => `<tr><td>${esc(x.source)}</td><td>${pill(x.disposition, DISPOSITION_CLASS[x.disposition])}</td><td class="num">${esc(x.assets)}</td><td>${esc(x.destination)}</td></tr>`);
+        const landing = model.get("landing") || {};
+        const readyRows = (landing.rows || []).map((r) => `<tr><td>${esc(r.title)}</td><td class="slls-p2f-mono">${esc(r.created)}</td><td>${pill(label(r.state), READINESS_CLASS[r.state])}</td><td>${esc(r.detail)}${(r.failed_tables || []).length ? `<div class="slls-p2f-note bad">Failed tables: ${esc(r.failed_tables.join(", "))}</div>` : ""}${r.error ? `<div class="slls-p2f-note bad">${esc(r.error)}</div>` : ""}</td><td>${esc(r.checked_at)}</td></tr>`);
+        box.innerHTML = card(I.database, "Asset matching", `<p class="slls-p2f-hint">Assets are matched only through a stable Fabric identity or your explicit choice. Same-name items are candidates, never selected automatically; a destination that disappeared is unresolved, never rematched by name. Sources without a Fabric identity can land below as a mirror or shortcut.</p>` + table(["Asset", "Source", "Match", "Fabric item"], rows, "No assets with a Fabric identity or name candidate."), planButtons()) +
+            card(I.database, "Landing plan", `<p class="slls-p2f-hint">A mirror replicates a copy and keeps running; a shortcut references data in place. Choose a connection you may use (the tool never creates one or reuses source credentials), record the guided setup once it is done, and review what each landing replicates and costs. Table scope never grows without a new approval, and a Files shortcut never counts as table metadata migration.</p>` + planTable("data"), planButtons()) +
+            card(I.sync, "Landing readiness", `<p class="slls-p2f-hint">Created is not the same as ready: a mirror is ready once its tables replicate, a Tables shortcut once Fabric discovers its table. Work on landed items waits for a verified identity.</p>` + table(["Landing", "Created", "Readiness", "Detail", "Checked"], readyRows, "Nothing has landed yet, or readiness has not been checked."),
+                `<button class="slls-p2f-btn" data-readiness ${busyAttr()}>${I.refresh}<span>Check readiness</span></button>`) +
+            card(I.database, "Landing options by source", table(["Purview source", "Landing", "Assets", "Fabric option"], srcRows, "No technical assets."));
+    }
+    function drawExecute() {
+        const box = pane("execute");
+        if (needPlan(box)) return;
+        const ops = planOps();
+        const count = (pred) => ops.filter(pred).length;
+        const ready = count((o) => o.status === "ready" && o.included && o.outcome !== "applied");
+        const approved = count((o) => o.approval === "approved" && o.outcome !== "applied");
+        const stale = count((o) => o.approval === "stale");
+        const earlier = count((o) => o.approval === "earlier" && o.outcome !== "applied");
+        const ex = model.get("execution") || {};
+        const running = !!ex.running && !s.paused;
+        const outcomeOps = ops.filter((o) => o.outcome);
+        const outcomes = outcomeOps.map((o) => `<tr><td>${esc(KIND_LABEL[o.kind] || o.kind)}<div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${pill(label(o.outcome), OUTCOME_CLASS[o.outcome])}</td><td>${esc(o.outcome_detail)}</td><td>${esc(o.outcome_actor)}</td><td>${esc(o.outcome_at)}</td></tr>`);
+        const done = count((o) => o.outcome === "applied");
+        const progress = approved + done ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * done / (approved + done))}%"></div></div><div class="slls-p2f-progress-label">${esc(done)} applied, ${esc(approved)} approved and waiting${running ? " \u2013 running" : ""}</div></div>` : "";
+        const stats = [["Ready to approve", ready], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Need attention", count((o) => ["pending", "blocked", "uncertain", "failed"].includes(o.outcome))]];
+        box.innerHTML = card(I.play, "Review, approve and execute",
+            `<p class="slls-p2f-hint">Only operations you approve run, in dependency order. Any later change to an operation's source, destination or plan entry voids its approval. Permission denials leave work pending without trying another identity, and unconfirmed writes are checked in Fabric before any retry.</p>` +
+            (earlier ? banner("", I.info, `${esc(earlier)} operation(s) were approved in an earlier session. A saved approval authorizes nothing by itself: review them and approve again in this session.`) : "") +
+            `<div class="slls-p2f-cards">${stats.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(v)}</div></div>`).join("")}</div>` + progress +
+            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-approve ${ready && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(ready)} ready operation(s)</span></button>` +
+            `<button class="slls-p2f-btn primary" data-execute ${approved && !running ? busyAttr() : "disabled"}>${I.play}<span>Execute approved</span></button>` +
+            `<button class="slls-p2f-btn" data-pause ${running ? "" : "disabled"}>Pause</button><button class="slls-p2f-btn" data-cancel ${approved || running ? "" : "disabled"}>Cancel</button></div>`,
+            planButtons()) +
+            card(I.history, "Outcomes", table(["Operation", "Outcome", "Detail", "Actor", "When"], outcomes, "Nothing has been executed yet."));
+    }
+    // ---------------------------------------------------------------- Tasks, waves and priorities (FR-44, FR-52, FR-53)
+    const PRIORITY_CLASS = { critical: "bad", high: "warn", medium: "", low: "" };
+    const WAVE_CLASS = { complete: "good", "in progress": "warn", blocked: "bad", "not started": "" };
+    const option = (value, text, current) => `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${esc(text)}</option>`;
+    function drawTasks() {
+        const box = pane("tasks");
+        if (needPlan(box)) return;
+        const t = model.get("tasks") || {};
+        s.taskSelect = s.taskSelect || {};
+        s.taskFilter = s.taskFilter || { actor: "", scope: "", wave: "" };
+        s.org = s.org || {};
+        const f = s.taskFilter;
+        const all = planOps();
+        const byId = Object.fromEntries(all.map((o) => [o.op_id, o]));
+        const same = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
+        const visible = all.filter((o) => {
+            if (f.actor === "__mine" && !same(o.assigned_actor, t.me)) return false;
+            if (f.actor === "__none" && (o.assigned_actor || o.assigned_scope)) return false;
+            if (f.actor && !f.actor.startsWith("__") && !same(o.assigned_actor, f.actor)) return false;
+            if (f.scope && o.scope !== f.scope && o.assigned_scope !== f.scope) return false;
+            if (f.wave === "__none" ? !!o.wave : f.wave && o.wave !== f.wave) return false;
+            return true;
+        });
+        const selected = visible.filter((o) => s.taskSelect[o.op_id]).map((o) => o.op_id);
+        const scopes = t.scopes || [];
+        const waves = (t.waves || []).filter((w) => w.wave);
+        const fresh = t.source_freshness || {};
+        const banners = banner("", I.info, esc(t.notice)) +
+            (fresh.snapshot_id && !fresh.verified ? banner("", I.alert, `<strong>Source freshness unverified.</strong> Saved inventory from ${esc(fresh.inventoried_at)} by ${esc(fresh.inventoried_by)}. ${esc(fresh.detail)}`) : "") +
+            (t.read_only ? banner("error", I.alert, esc(t.read_only)) : "");
+        const filters = `<div class="slls-p2f-toolbar">
+            <select class="slls-p2f-input" style="width:auto" data-task-filter="actor" aria-label="Filter by assignee">${option("", "Everyone", f.actor)}${option("__mine", "Assigned to me", f.actor)}${option("__none", "Unassigned", f.actor)}${(t.actors || []).map((a) => option(a, a, f.actor)).join("")}</select>
+            <select class="slls-p2f-input" style="width:auto" data-task-filter="scope" aria-label="Filter by scope">${option("", "All scopes", f.scope)}${scopes.map(([id, name]) => option(id, name || id, f.scope)).join("")}</select>
+            <select class="slls-p2f-input" style="width:auto" data-task-filter="wave" aria-label="Filter by wave">${option("", "All waves", f.wave)}${option("__none", "No wave", f.wave)}${waves.map((w) => option(w.wave, w.wave, f.wave)).join("")}</select>
+            <label class="slls-p2f-check"><input type="checkbox" data-task-select-all ${visible.length && selected.length === visible.length ? "checked" : ""} ${busyAttr()}><span>Select all shown</span></label>
+            <span class="slls-p2f-muted">${esc(visible.length)} of ${esc(all.length)} operation(s), ${esc(selected.length)} selected</span></div>`;
+        const dis = selected.length ? busyAttr() : "disabled";
+        const org = `<div class="slls-p2f-toolbar">
+            <input class="slls-p2f-input" style="width:14em" data-org="actor" placeholder="Assignee (e.g. ren@contoso.com)" aria-label="Assignee" value="${esc(s.org.actor)}">
+            <select class="slls-p2f-input" style="width:auto" data-org="scope" aria-label="Assigned scope">${option("", "No scope", s.org.scope || "")}${scopes.map(([id, name]) => option(id, name || id, s.org.scope || "")).join("")}</select>
+            <button class="slls-p2f-btn" data-org-assign ${dis}>${I.users}<span>Assign</span></button>
+            <input class="slls-p2f-input" style="width:9em" data-org="wave" list="slls-p2f-waves" placeholder="Wave name" aria-label="Wave" value="${esc(s.org.wave)}"><datalist id="slls-p2f-waves">${waves.map((w) => `<option value="${esc(w.wave)}">`).join("")}</datalist>
+            <button class="slls-p2f-btn" data-org-wave ${dis}><span>Set wave</span></button></div>
+            <div class="slls-p2f-toolbar">
+            <select class="slls-p2f-input" style="width:auto" data-org="level" aria-label="Priority">${option("", "Clear priority", s.org.level || "")}${["critical", "high", "medium", "low"].map((l) => option(l, l, s.org.level || "")).join("")}</select>
+            <input class="slls-p2f-input" style="width:12em" data-org="rationale" placeholder="Rationale" aria-label="Rationale" value="${esc(s.org.rationale)}">
+            <input class="slls-p2f-input" style="width:12em" data-org="evidence" placeholder="Usage evidence" aria-label="Usage evidence" value="${esc(s.org.evidence)}">
+            <input class="slls-p2f-input" style="width:12em" data-org="evidence_source" placeholder="Evidence source" aria-label="Evidence source" value="${esc(s.org.evidence_source)}">
+            <button class="slls-p2f-btn" data-org-priority ${dis}><span>Set priority</span></button></div>`;
+        const rows = visible.map((o) => {
+            const waits = (o.depends_on || []).map((d) => byId[d]).filter((d) => d && !["applied", "noop"].includes(d.status) && d.outcome !== "applied")
+                .map((d) => `<div class="slls-p2f-note warn">${esc(d.title)} (${esc(label(d.status))}${d.wave ? `, ${esc(d.wave)}` : ""})</div>`).join("");
+            const assigned = o.assigned_actor || o.assigned_scope ? `${esc(o.assigned_actor || "")}${o.assigned_scope ? `<div class="slls-p2f-muted">${esc(o.assigned_scope_name || o.assigned_scope)}</div>` : ""}` : pill("unassigned");
+            return `<tr><td><input type="checkbox" data-task-select="${esc(o.op_id)}" ${s.taskSelect[o.op_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)}"></td>
+                <td><strong>${esc(KIND_LABEL[o.kind] || label(o.kind))}</strong><div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${esc(o.scope_name || o.scope)}</td><td>${assigned}</td>
+                <td style="white-space:nowrap">${o.wave ? esc(o.wave) : '<span class="slls-p2f-muted">&ndash;</span>'}</td><td>${pill(o.priority || "unknown", PRIORITY_CLASS[o.priority] || "")}${o.priority_note ? `<div class="slls-p2f-muted">${esc(o.priority_note)}</div>` : ""}</td>
+                <td>${pill(label(o.outcome === "applied" ? "applied" : o.status), OP_STATUS_CLASS[o.outcome === "applied" ? "applied" : o.status])} ${approvalPill(o)}${(o.blockers || []).slice(0, 2).map((b) => `<div class="slls-p2f-note bad">${esc(b)}</div>`).join("")}</td><td>${waits}</td></tr>`;
+        });
+
+        const tasksCard = card(I.users, "Tasks", `<p class="slls-p2f-hint">Assign work to a person or a workspace scope, group it into waves and record the customer's priorities. None of this grants access or approves anything: each person reviews and approves their own executable work, and changing an assignment, wave or priority voids affected approvals.</p>` +
+            banners + filters + org + table(["", "Operation", "Scope", "Assigned", "Wave", "Priority", "Status", "Waits for"], rows, "No operations match the filter."), planButtons());
+        const waveRows = (t.waves || []).map((w) => {
+            const pre = (w.external_prerequisites || []).map((p) => `<div class="slls-p2f-note ${p.done ? "" : "warn"}">${esc(p.title)} (${esc(p.wave || "no wave")}: ${esc(label(p.status))})</div>`).join("");
+            const actions = w.wave ? `<button class="slls-p2f-btn" data-wave-approve="${esc(w.wave)}" ${w.ready ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(w.ready)}</span></button> <button class="slls-p2f-btn primary" data-wave-execute="${esc(w.wave)}" ${w.approved_now ? busyAttr() : "disabled"}>${I.play}<span>Execute</span></button>` : '<span class="slls-p2f-muted">Not run by a wave</span>';
+            return `<tr><td><strong>${esc(w.label)}</strong></td><td class="num">${esc(w.count)}</td><td>${pill(w.priority, PRIORITY_CLASS[w.priority] || "")}</td><td>${pill(w.status, WAVE_CLASS[w.status] || "")}</td>
+                <td>${esc(w.ready)} ready, ${esc(w.approved_now)} approved, ${esc(w.done)} done, ${esc(w.blocked)} blocked</td><td>${pre || '<span class="slls-p2f-muted">&ndash;</span>'}</td><td>${actions}</td></tr>`;
+        });
+        const wavesCard = card(I.workflow, "Waves", `<p class="slls-p2f-hint">Each wave is approved and executed on its own. Work outside the running wave, including work in no wave, is left as it is; a prerequisite from another wave must be complete before dependent work runs, and completed work is never repeated.</p>` +
+            table(["Wave", "Operations", "Priority", "Status", "Progress", "Prerequisites in other waves", ""], waveRows, "No operations yet."));
+        box.innerHTML = tasksCard + wavesCard;
+    }
+    // ---------------------------------------------------------------- Retirement readiness (FR-51)
+    const CONTINUITY_CLASS = { confirmed: "good", not_confirmed: "bad", unverified: "warn", unavailable: "warn", unknown: "", conflict: "bad" };
+    function drawReadiness() {
+        const box = pane("readiness");
+        if (!connected()) { box.innerHTML = `<div class="slls-p2f-empty">Connect to a Purview account first.</div>`; return; }
+        const r = model.get("readiness") || {};
+        const refresh = `<button class="slls-p2f-btn" data-readiness-refresh ${busyAttr()}>${I.refresh}<span>${r.generated_at ? "Refresh" : "Build checklist"}</span></button>`;
+        if (!r.generated_at) {
+            box.innerHTML = card(I.check, "Retirement readiness", `<p class="slls-p2f-hint">Collects the known migration outcomes and the checks the customer still owns before deciding anything about Purview. It reads saved state and Fabric only.</p>`, refresh);
+            return;
+        }
+        const src = r.source || {};
+        const fresh = src.freshness || {};
+        const scopes = (src.incomplete_scopes || []).map((x) => `<tr><td>${esc(label(x.experience))}</td><td>${esc(label(x.entity))}</td><td>${pill(label(x.status), EXTRACTION_CLASS[x.status])}</td><td>${esc(x.detail)}</td></tr>`);
+        const sourceCard = card(I.scan, "Source visibility and export", facts([["Inventory complete", src.complete ? "yes" : "no"], ["Saved inventory", fresh.inventoried_at], ["Source access this session", fresh.verified ? "verified" : "unverified"]]) +
+            (src.statement ? `<p class="slls-p2f-hint">${esc(src.statement)}</p>` : "") + (scopes.length ? table(["Experience", "Scope", "Outcome", "Detail"], scopes, "") : "") +
+            `<h4>Preserved or deferred metadata</h4>` + table(["Metadata", "Count"], (r.preserved || []).map((c) => `<tr><td>${esc(c.capability)}</td><td class="num">${esc(c.count)}</td></tr>`), "None recorded."));
+        const gapsCard = card(I.alert, "Gaps", table(["Purview source", "Assets", "Critical", "Note"], (r.gaps || []).map((g) => `<tr><td>${esc(g.source)}</td><td class="num">${esc(g.assets)}</td><td>${g.critical ? pill("critical", "bad") : ""}</td><td>${esc(g.note)}</td></tr>`), "No source without a validated Fabric landing path."));
+        const owners = Object.entries(r.outstanding_by_assignee || {});
+        const outRows = (r.outstanding || []).slice(0, 300).map((o) => `<tr><td><strong>${esc(KIND_LABEL[o.kind] || label(o.kind))}</strong><div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${esc(o.scope_name || o.scope)}</td><td>${esc(o.assigned_actor || o.assigned_scope || "Unassigned")}</td><td>${esc(o.wave || "\u2013")}</td><td>${pill(o.priority, PRIORITY_CLASS[o.priority] || "")}</td><td>${pill(label(o.status), OP_STATUS_CLASS[o.status])}</td></tr>`);
+        const notes = (r.unsettled_tasks || []).map((x) => `<div class="slls-p2f-note warn">Not settled: ${esc(x.title)} (${esc(label(x.status))})</div>`).join("") +
+            (r.landing_not_ready || []).map((x) => `<div class="slls-p2f-note warn">Landing not ready: ${esc(x.title)} (${esc(label(x.state))})</div>`).join("");
+        const workCard = card(I.users, "Outstanding migration work", (owners.length ? statCards(owners) : "") + notes + table(["Operation", "Scope", "Assigned", "Wave", "Priority", "Status"], outRows, "No outstanding planned operations."));
+        const checks = (r.continuity || []).map((c) => `<tr><td>${esc(c.title)}${c.security ? ` ${pill("security", "warn")}` : ""}</td><td>${pill(label(c.status), CONTINUITY_CLASS[c.status])}${c.by ? `<div class="slls-p2f-muted">${esc(c.by)}, ${esc(c.at)}</div>` : ""}</td><td>${esc(c.evidence)}</td><td>${esc(c.source)}</td>
+            <td><div class="slls-p2f-row" style="flex-wrap:wrap"><select class="slls-p2f-input" style="width:auto" data-cont-status="${esc(c.key)}" aria-label="Status">${option("", "Status\u2026", "")}${["confirmed", "not_confirmed", "unverified", "unavailable"].map((x) => option(x, label(x), "")).join("")}</select>
+            <input class="slls-p2f-input" style="width:9em" data-cont-evidence="${esc(c.key)}" placeholder="Evidence" aria-label="Evidence"><input class="slls-p2f-input" style="width:8em" data-cont-source="${esc(c.key)}" placeholder="Source" aria-label="Source"><button class="slls-p2f-btn" style="flex:none" data-cont-save="${esc(c.key)}" ${busyAttr()}>Save</button></div></td></tr>`);
+        const checksCard = card(I.shield, "Customer continuity checks", `<p class="slls-p2f-hint">Record what the customer has confirmed. Without evidence a check stays unknown; the tool does not test these itself.</p>` +
+            table(["Check", "Status", "Evidence", "Source", "Record evidence"], checks, ""));
+        box.innerHTML = banner("", I.info, esc(r.statement)) + card(I.check, "Retirement readiness checklist", facts([["Generated", r.generated_at], ["All known tasks complete", r.all_known_tasks_complete ? "yes (not a retirement verdict)" : "no"]]),
+            refresh + `<button class="slls-p2f-btn" data-readiness-download>${I.download}<span>Download</span></button>`) + sourceCard + gapsCard + workCard + checksCard;
+    }    function drawLater() { drawDefinitions(); drawData(); drawAssociations(); drawTasks(); drawExecute(); drawHistory(); }
+    const PROVENANCE = { original: ["Original", ""], superseding: ["Superseding", "warn"], undo: ["Undo", "bad"] };
+    const statCards = (pairs) => `<div class="slls-p2f-cards">${pairs.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(v)}</div></div>`).join("")}</div>`;
+    function undoRow(op) {
+        const notes = [
+            ...(op.blockers || []).map((b) => `<div class="slls-p2f-note ${op.status === "manual" ? "warn" : "bad"}">${esc(b)}</div>`),
+            ...(op.warnings || []).map((w) => `<div class="slls-p2f-note">${esc(w)}</div>`),
+            ...(op.irreversible || []).map((w) => `<div class="slls-p2f-note warn">${esc(w)}</div>`),
+            op.note ? `<div class="slls-p2f-note">${esc(op.note)}</div>` : "",
+        ].join("");
+        const approval = approvalPill(op);
+        const outcome = op.outcome ? `<div class="slls-p2f-inline">${pill(label(op.outcome), OUTCOME_CLASS[op.outcome])} <span class="slls-p2f-muted">${esc(op.outcome_detail)}</span></div>` : "";
+        return `<tr><td><strong>${esc(KIND_LABEL[op.kind] || label(op.kind))}</strong><div class="slls-p2f-muted">${esc(op.title)}</div></td>
+            <td>${esc(op.destination_label)}</td><td><span class="slls-p2f-muted">${esc(fmt(op.before))}</span> \u2192 ${esc(fmt(op.after))}</td>
+            <td>${esc(op.requires || "No write")}</td><td>${pill(label(op.status === "ready" ? "reversible" : op.status === "noop" ? "nothing to reverse" : op.status), OP_STATUS_CLASS[op.status])} ${approval}${notes}${opControls(op)}${outcome}</td></tr>`;
+    }
+    function drawHistory() {
+        const box = pane("history");
+        if (!connected()) { box.innerHTML = `<div class="slls-p2f-empty">Connect to a Purview account first.</div>`; return; }
+        s.undoSelect = s.undoSelect || {};
+        const h = model.get("history") || {};
+        const ra = model.get("reassessment") || {};
+        const u = model.get("undo") || {};
+        const running = !!model.get("busy");
+        const list = (title, items) => (items || []).length ? `<div class="slls-p2f-note">${esc(title)}: ${esc(items.slice(0, 12).join(", "))}${items.length > 12 ? ` and ${items.length - 12} more` : ""}</div>` : "";
+        const titled = (ids) => (ids || []).map((id) => (ra.titles || {})[id] || id);
+        const raBody = ra.snapshot_id ? statCards([["Proposed changes", (ra.proposed_changes || []).length], ["New work", (ra.new_work || []).length], ["Superseding", (ra.superseding || []).length], ["Changed in Fabric", (ra.drifted || []).length], ["Source removed", (ra.source_removed || []).length], ["Capability changes", (ra.capability_changes || []).length]]) +
+            `<p class="slls-p2f-hint">${esc(ra.message)}</p>` + list("New in Purview", (ra.source || {}).new) + list("Changed in Purview", (ra.source || {}).changed) + list("No longer in Purview (kept in Fabric)", (ra.source || {}).removed) +
+            list("Proposed for review", titled(ra.proposed_changes)) + list("Changed in Fabric after the migration (kept)", titled(ra.drifted)) + list("Applied, but no longer planned from the source (kept)", titled(ra.source_removed)) +
+            (ra.capability_changes || []).map((c) => `<div class="slls-p2f-note warn">${esc(c.capability)}: ${esc(fmt(c.previous))} \u2192 ${esc(fmt(c.current))}. ${esc(c.note)}</div>`).join("") : "";
+        const reassessCard = card(I.sync, "Reassess", `<p class="slls-p2f-hint">Re-reads Purview and Fabric and compares them with what was migrated. New or changed source metadata becomes new work to review; deletions and later edits in Fabric are reported, never deleted or overwritten.</p>` + raBody,
+            `<button class="slls-p2f-btn" data-reassess ${busyAttr()}>${I.sync}<span>Reassess</span></button>`);
+        const selected = Object.keys(s.undoSelect).filter((k) => s.undoSelect[k]);
+        const rows = (h.operations || []).map((o) => {
+            const [provText, provClass] = PROVENANCE[o.provenance] || [o.provenance, ""];
+            const links = [o.link ? `${o.provenance === "undo" ? "Reverses" : "Replaces"} \u201c${o.link_title || o.link}\u201d` : "", o.superseded_by ? "Replaced by a later operation" : "", o.reversed_by ? "Reversed by undo" : ""].filter(Boolean).map((x) => `<div class="slls-p2f-muted">${esc(x)}</div>`).join("");
+            return `<tr><td>${o.undoable ? `<input type="checkbox" data-undo-select="${esc(o.task_id)}" ${s.undoSelect[o.task_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)} for undo">` : ""}</td>
+                <td><strong>${esc(KIND_LABEL[o.kind] || label(o.kind))}</strong><div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${pill(provText, provClass)}${links}</td>
+                <td>${pill(label(o.status), OUTCOME_CLASS[o.status])}<div class="slls-p2f-muted">${esc(o.detail)}</div></td><td>${esc(fmt(o.prior))}</td><td class="slls-p2f-mono">${esc(o.result_id)}</td><td>${esc(o.actor)}</td><td>${esc(o.at)}</td></tr>`;
+        });
+        const opsCard = card(I.history, "Operation history", `<p class="slls-p2f-hint">Every operation with its actor, prior value and resulting identity. Superseding operations and undos keep their own records; the originals stay as they were.</p>` +
+            table(["", "Operation", "Provenance", "Outcome", "Prior value", "Result", "Actor", "When"], rows, "Nothing has been executed yet."),
+            `<button class="slls-p2f-btn" data-undo-plan ${selected.length && !running ? "" : "disabled"}>${I.refresh}<span>Plan undo of ${esc(selected.length)} selected</span></button>`);
+        const uops = u.operations || [];
+        const reversible = uops.filter((o) => o.status === "ready" && o.outcome !== "applied");
+        const approvedUndo = uops.filter((o) => o.approval === "approved" && o.outcome !== "applied");
+        const undoCard = u.plan_id ? card(I.alert, "Undo plan",
+            `<p class="slls-p2f-hint">Only changes the migration made, and that nobody changed since, are reversible. Reused resources are never deleted, labels are never weakened, and anything that cannot be verified as safe is left unchanged for manual review.</p>` +
+            statCards([["Reversible", uops.filter((o) => o.status === "ready").length], ["Blocked", uops.filter((o) => o.status === "blocked").length], ["Manual cleanup", uops.filter((o) => o.status === "manual").length], ["Nothing to reverse", uops.filter((o) => o.status === "noop").length]]) +
+            table(["Reversal", "Destination", "Now \u2192 restored", "Requires", "Status"], uops.map(undoRow), "No changes selected.") +
+            `<h4>Not reversed by undo</h4>` + (u.not_reversed || []).map((n) => `<div class="slls-p2f-note">${esc(n)}</div>`).join("") +
+            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-undo-approve ${reversible.length && !running ? "" : "disabled"}>${I.check}<span>Approve ${esc(reversible.length)} reversal(s)</span></button>` +
+            `<button class="slls-p2f-btn primary" data-undo-execute ${approvedUndo.length && !running ? "" : "disabled"}>${I.play}<span>Execute approved undo</span></button></div>`,
+            `<span class="slls-p2f-muted">Undo plan revision ${esc(u.revision)}</span>`) : "";
+        const timeline = (h.timeline || []).map((x) => `<tr><td>${esc(x.at)}</td><td>${esc(label(x.what))}</td><td>${esc(x.actor)}</td><td>${esc(x.detail)}</td></tr>`);
+        const snaps = (model.get("snapshots") || []).map((x) => `<tr><td class="slls-p2f-mono">${esc(x.snapshot_id)}</td><td>${esc(x.started_at)}</td><td>${pill(label(x.status), x.status === "complete" ? "good" : "warn")}</td><td>${esc(x.actor)}</td><td class="num">${esc(x.objects)}</td></tr>`);
+        box.innerHTML = reassessCard + opsCard + undoCard +
+            card(I.history, "Timeline", table(["When", "What", "Actor", "Detail"], timeline, "No activity yet.")) +
+            card(I.history, "Snapshots", table(["Snapshot", "Started", "Status", "Actor", "Objects"], snaps, "No snapshots yet."));
+    }
+    function drawStatus() {
+        const st = model.get("status") || {};
+        $("[data-status]").innerHTML = st.message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : "", st.kind === "error" ? I.alert : I.info, esc(st.message)) : "";
+    }
+    function drawTabs() {
+        const ok = connected();
+        $(".slls-p2f-tabs").innerHTML = TABS.map(([key, text, icon], index) => `<button class="slls-p2f-tab ${s.tab === key ? "active" : ""}" data-tab="${key}" role="tab" ${key !== "connect" && !ok ? "disabled" : ""}>${icon}<span>${text}</span><span class="slls-p2f-step">${index + 1}</span></button>`).join("");
+        root.querySelectorAll("[data-pane]").forEach((p) => p.classList.toggle("active", p.dataset.pane === s.tab));
+        const c = model.get("connection") || {};
+        $("[data-subtitle]").textContent = c.purview_account ? `${c.purview_account} \u2192 ${c.workspace_name || "Fabric"}${c.migration_id ? ` \u00b7 migration ${c.migration_id.slice(0, 8)}` : ""}` : "Inventory, plan and migrate Microsoft Purview metadata into Fabric OneLake Catalog";
+        const reload = $("[data-reload]");
+        reload.classList.toggle("sl-spinning", !!model.get("picker_loading"));
+        reload.disabled = !!model.get("picker_loading");
+        $("[data-connect]").disabled = !!model.get("busy");
+    }
+    function draw() {
+        if (!connected() && s.tab !== "connect") s.tab = "connect";
+        applyTheme(); drawThemeButton(); drawTabs(); drawStatus(); drawPickers(); drawAuth();
+        drawConnection(); drawPreflight(); drawInventory(); drawLater(); drawReadiness();
+    }
+
+    root.addEventListener("click", (event) => {
+        const tab = event.target.closest("[data-tab]");
+        if (tab && !tab.disabled) {
+            s.tab = tab.dataset.tab; model.set("tab", s.tab); model.save_changes(); draw();
+            if (s.tab === "readiness" && !(model.get("readiness") || {}).generated_at && !model.get("busy")) dispatch("readiness");
+            if (["definitions", "data", "associations", "tasks", "execute"].includes(s.tab) && !plan().plan_id && (model.get("snapshot") || {}).snapshot_id && !model.get("busy")) dispatch("plan");
+            return;
+        }
+        if (event.target.closest("[data-inventory]")) { dispatch("inventory"); return; }
+        if (event.target.closest("[data-preflight-run]")) { dispatch("preflight"); return; }
+        if (event.target.closest("[data-plan]")) { dispatch("plan"); return; }
+        if (event.target.closest("[data-approve]")) {
+            // Approve exactly what is on screen; anything changed since is left unapproved (FR-11).
+            const fingerprints = {};
+            planOps().filter((o) => o.status === "ready" && o.included && o.outcome !== "applied").forEach((o) => { fingerprints[o.op_id] = o.fingerprint; });
+            dispatch("approve", { fingerprints });
+            return;
+        }
+        if (event.target.closest("[data-execute]")) { s.paused = false; dispatch("execute"); return; }
+        if (event.target.closest("[data-reassess]")) { dispatch("reassess"); return; }
+        if (event.target.closest("[data-readiness-refresh]")) { dispatch("readiness"); return; }
+        if (event.target.closest("[data-device-sign-in]")) { dispatch("device_sign_in", { form: Object.assign({}, s.form) }); return; }
+        const orgBtn = event.target.closest("[data-org-assign],[data-org-wave],[data-org-priority]");
+        if (orgBtn) {
+            const op_ids = Object.keys(s.taskSelect || {}).filter((k) => s.taskSelect[k] && planOps().some((o) => o.op_id === k));
+            const field = orgBtn.hasAttribute("data-org-assign") ? "assign" : orgBtn.hasAttribute("data-org-wave") ? "wave" : "priority";
+            dispatch("organize", Object.assign({ op_ids, field }, s.org || {}));
+            return;
+        }
+        const waveApprove = event.target.closest("[data-wave-approve]");
+        if (waveApprove) {
+            // Approve exactly the wave's ready operations as shown (FR-11, AC-53.2).
+            const wave = waveApprove.dataset.waveApprove, fingerprints = {};
+            planOps().filter((o) => o.wave === wave && o.status === "ready" && o.included && o.outcome !== "applied").forEach((o) => { fingerprints[o.op_id] = o.fingerprint; });
+            dispatch("approve_wave", { wave, fingerprints });
+            return;
+        }
+        const waveExecute = event.target.closest("[data-wave-execute]");
+        if (waveExecute) { s.paused = false; dispatch("execute_wave", { wave: waveExecute.dataset.waveExecute }); return; }
+        const contSave = event.target.closest("[data-cont-save]");
+        if (contSave) {
+            const key = contSave.dataset.contSave;
+            const val = (attr) => { const x = root.querySelector(`[${attr}="${CSS.escape(key)}"]`); return x ? x.value : ""; };
+            dispatch("continuity", { check: key, status: val("data-cont-status"), evidence: val("data-cont-evidence"), source: val("data-cont-source") });
+            return;
+        }
+        if (event.target.closest("[data-readiness-download]")) {
+            const blob = new Blob([model.get("readiness_md") || ""], { type: "text/markdown" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = "purview-retirement-readiness.md";
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+            return;
+        }
+        if (event.target.closest("[data-readiness]")) { dispatch("landing_readiness"); return; }        const inputSave = event.target.closest("[data-input-save]");
+        if (inputSave) {
+            const subject = inputSave.dataset.inputSave, aspect = inputSave.dataset.aspect;
+            const input = root.querySelector(`[data-input="${CSS.escape(subject)}"][data-aspect="${CSS.escape(aspect)}"]`);
+            dispatch("decide", { subject, aspect, value: input ? input.value.trim() : "" });
+            return;
+        }
+        if (event.target.closest("[data-undo-plan]")) {
+            dispatch("undo_plan", { task_ids: Object.keys(s.undoSelect || {}).filter((k) => s.undoSelect[k]) });
+            return;
+        }
+        if (event.target.closest("[data-undo-approve]")) {
+            // Approve exactly the reversals on screen (FR-11 applies to undo too, AC-32.3).
+            const fingerprints = {};
+            ((model.get("undo") || {}).operations || []).filter((o) => o.status === "ready" && o.outcome !== "applied").forEach((o) => { fingerprints[o.op_id] = o.fingerprint; });
+            dispatch("undo_approve", { fingerprints });
+            return;
+        }
+        if (event.target.closest("[data-undo-execute]")) { dispatch("undo_execute"); return; }
+        if (event.target.closest("[data-pause]")) { s.paused = true; dispatch("pause"); return; }
+        if (event.target.closest("[data-cancel]")) { s.paused = true; dispatch("cancel"); return; }
+        const edit = event.target.closest("[data-edit]");
+        if (edit) { s.editing = edit.dataset.edit; drawLater(); return; }
+        const save = event.target.closest("[data-edit-save]");
+        if (save) {
+            const input = root.querySelector(`[data-edit-input="${CSS.escape(save.dataset.editSave)}"]`);
+            s.editing = null;
+            dispatch("decide", { subject: save.dataset.editSave, aspect: "value", value: input ? input.value : "" });
+            return;
+        }
+        const attest = event.target.closest("[data-attest]");
+        if (attest) {
+            // Two clicks: an attestation is an explicit, recorded review (AC-25.8).
+            if (s.confirmAttest !== attest.dataset.attest) { s.confirmAttest = attest.dataset.attest; drawLater(); return; }
+            s.confirmAttest = null;
+            dispatch("decide", { subject: attest.dataset.attest, aspect: "attest", value: true });
+            return;
+        }
+        const download = event.target.closest("[data-report],[data-diagnostics]");
+        if (download) {
+            const isReport = download.hasAttribute("data-report");
+            const text = isReport ? model.get("report_md") : model.get("diagnostics");
+            const blob = new Blob([text || ""], { type: isReport ? "text/markdown" : "application/json" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = isReport ? "purview-to-fabric-report.md" : "purview-to-fabric-diagnostics.json";
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        }
+    });
+    root.addEventListener("input", (event) => {
+        if (event.target.matches("[data-asset-search]")) { s.assetQuery = event.target.value; s.focusAssetSearch = true; drawInventory(); }
+        if (event.target.matches("input[data-org]")) { s.org = s.org || {}; s.org[event.target.dataset.org] = event.target.value; }
+    });
+    root.addEventListener("change", (event) => {
+        if (event.target.matches("[data-task-select-all]")) {
+            s.taskSelect = s.taskSelect || {};
+            [...root.querySelectorAll("[data-task-select]")].forEach((b) => { s.taskSelect[b.dataset.taskSelect] = event.target.checked; });
+            drawTasks();
+            return;
+        }
+        if (event.target.matches("[data-task-select]")) {
+            s.taskSelect = s.taskSelect || {};
+            s.taskSelect[event.target.dataset.taskSelect] = event.target.checked;
+            drawTasks();
+            return;
+        }
+        if (event.target.matches("[data-task-filter]")) { s.taskFilter[event.target.dataset.taskFilter] = event.target.value; drawTasks(); return; }
+        if (event.target.matches("select[data-org]")) { s.org = s.org || {}; s.org[event.target.dataset.org] = event.target.value; return; }        if (event.target.matches("[data-undo-select]")) {
+            s.undoSelect = s.undoSelect || {};
+            s.undoSelect[event.target.dataset.undoSelect] = event.target.checked;
+            drawHistory();
+            return;
+        }
+        if (event.target.matches("[data-prereq]")) {
+            // A person records guided setup done outside the tool (AC-21.2); it is attributed to them.
+            dispatch("decide", { subject: event.target.dataset.prereq, aspect: `prereq:${event.target.dataset.key}`, value: event.target.checked });
+            return;
+        }
+        if (event.target.matches("[data-multi]")) {
+            const subject = event.target.dataset.multi, aspect = event.target.dataset.aspect;
+            const value = [...root.querySelectorAll(`[data-multi="${CSS.escape(subject)}"][data-aspect="${CSS.escape(aspect)}"]`)].filter((b) => b.checked).map((b) => b.value);
+            dispatch("decide", { subject, aspect, value });
+            return;
+        }
+        if (event.target.matches("[data-asset-filter]")) { s.assetFilter = event.target.value; drawInventory(); }
+        if (event.target.matches("[data-include]")) {
+            dispatch("decide", { subject: event.target.dataset.include, aspect: "include", value: event.target.checked });
+        }
+        if (event.target.matches("[data-choice]") && event.target.value) {
+            const aspect = event.target.dataset.aspect;
+            const raw = event.target.value;
+            const value = aspect === "overwrite" ? raw === "overwrite" : raw;
+            dispatch("decide", { subject: event.target.dataset.choice, aspect, value });
+        }
+        if (event.target.matches("[data-match]") && event.target.value) {
+            const value = event.target.value === "none" ? null : JSON.parse(event.target.value);
+            dispatch("decide", { subject: event.target.dataset.match, aspect: "match", value });
+        }
+    });
+    model.on("change:execution", () => {
+        const ex = model.get("execution") || {};
+        // Execution runs in small batches so Pause and Cancel take effect between them (FR-18).
+        if (ex.running && !s.paused) setTimeout(() => { if (!s.paused) dispatch("execute_continue"); }, 50);
+    });
+    model.on("change:form", () => {
+        s.form = Object.assign({}, s.form, model.get("form") || {});
+        connectPane.querySelectorAll("[data-form]").forEach((input) => { input.value = s.form[input.dataset.form] || ""; });
+        draw();
+    });
+    model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
+    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code"].forEach((name) => model.on(`change:${name}`, draw));
+    draw();
+    if (model.get("auto_connect") && !connected()) {
+        model.set("auto_connect", false);
+        dispatch("connect", { form: Object.assign({}, s.form) });
+    }
+}
+export default { render };
+"""
+
+_WIDGET_JS = (
+    _WIDGET_JS.replace("__SLLS_ATTRIBUTION__", _ui_render_attribution_html())
+    .replace("__I_SUN__", _UI_ICONS["sun"])
+    .replace("__I_MOON__", _UI_ICONS["moon"])
+    .replace("__I_FULLSCREEN__", _UI_ICONS["fullscreen"])
+    .replace("__I_FULLSCREEN_EXIT__", _UI_ICONS["fullscreen_exit"])
+    .replace("__I_SWAP__", _UI_ICONS["swap"])
+    .replace("__I_REFRESH__", _UI_ICONS["refresh"])
+    .replace("__I_SEARCH__", _UI_ICONS["search"])
+    .replace("__I_LINK__", _UI_ICONS["link"])
+    .replace("__I_SHIELD__", _UI_ICONS["shield_check"])
+    .replace("__I_SCAN__", _UI_ICONS["scan_search"])
+    .replace("__I_BOOK__", _UI_ICONS["book"])
+    .replace("__I_DATABASE__", _UI_ICONS["database"])
+    .replace("__I_WORKFLOW__", _UI_ICONS["workflow"])
+    .replace("__I_PLAY__", _UI_ICONS["play"])
+    .replace("__I_HISTORY__", _UI_ICONS["history"])
+    .replace("__I_ALERT__", _UI_ICONS["alert"])
+    .replace("__I_CHECK__", _UI_ICONS["check_circle"])
+    .replace("__I_INFO__", _UI_ICONS["info"])
+    .replace("__I_DOWNLOAD__", _UI_ICONS["download"])
+    .replace("__I_SYNC__", _UI_ICONS["sync"])
+    .replace("__I_USERS__", _UI_ICONS["users"])
+)
+_WIDGET_JS = _ui_fullscreen_setup_js() + "\n" + _UI_SEARCH_SELECT_JS + "\n" + _WIDGET_JS
+
+
+# ---------------------------------------------------------------------------
+# Python side
+# ---------------------------------------------------------------------------
+def _snapshot_summaries(state: contract.MigrationState) -> List[Dict[str, Any]]:
+    object_counts: Dict[str, int] = {}
+    for obj in state.records("source_objects"):
+        object_counts[obj["snapshot_id"]] = object_counts.get(obj["snapshot_id"], 0) + 1
+    return [
+        {
+            "snapshot_id": s["snapshot_id"],
+            "started_at": s.get("started_at"),
+            "completed_at": s.get("completed_at"),
+            "status": s.get("status"),
+            "actor": s.get("actor"),
+            "objects": object_counts.get(s["snapshot_id"], 0),
+        }
+        for s in reversed(state.snapshots())
+    ]
+
+
+def _event_rows(state: contract.MigrationState) -> List[Dict[str, Any]]:
+    events = sorted(
+        state.records("events"), key=lambda e: e.get("at") or "", reverse=True
+    )
+    return [
+        {"at": e.get("at"), "kind": e.get("kind"), "actor": e.get("actor")}
+        for e in events[:200]
+    ]
+
+
+_OP_FIELDS = (
+    "op_id",
+    "kind",
+    "phase",
+    "title",
+    "source_label",
+    "destination_label",
+    "before",
+    "after",
+    "requires",
+    "disposition",
+    "status",
+    "blockers",
+    "warnings",
+    "irreversible",
+    "choices",
+    "choice",
+    "choice_aspect",
+    "editable",
+    "included",
+    "attestation",
+    "depends_on",
+    "fingerprint",
+    "supersedes",
+    "reverses",
+    "note",
+    "actor_permission",
+    "checklist",
+    "inputs",
+    "disclosures",
+    "landing",
+    "edit_value",
+    "wave",
+)
+
+
+def _approval_state(
+    op: Dict[str, Any], approved: Dict[str, str], approved_now: Dict[str, str]
+) -> Optional[str]:
+    """``approved`` (in this session), ``earlier`` (an earlier session's approval of
+    this exact operation, which must be renewed; AC-46.5) or ``stale``."""
+
+    if op["op_id"] in approved_now:
+        return "approved" if approved_now[op["op_id"]] == op["fingerprint"] else "stale"
+    if op["op_id"] in approved:
+        return "earlier" if approved[op["op_id"]] == op["fingerprint"] else "stale"
+    return None
+
+
+def _operation_rows(
+    operations: List[Dict[str, Any]],
+    tasks: Dict[str, Dict[str, Any]],
+    approved: Dict[str, str],
+    approved_now: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    rows = []
+    for op in operations:
+        task = tasks.get(op["op_id"]) or {}
+        last = (task.get("outcomes") or [{}])[-1]
+        approval = None
+        if task.get("status") != contract.APPLIED:
+            approval = _approval_state(
+                op, approved, approved if approved_now is None else approved_now
+            )
+        assignment = assignment_of(op)
+        rows.append(
+            {k: op.get(k) for k in _OP_FIELDS}
+            | {
+                "approval": approval,
+                "scope": op_scope(op),
+                "assigned_actor": assignment["actor"],
+                "assigned_scope": assignment["scope"],
+                "priority": (op.get("priority") or {}).get("level"),
+                "priority_note": "; ".join(
+                    str(x)
+                    for x in (
+                        (op.get("priority") or {}).get("rationale"),
+                        (op.get("priority") or {}).get("evidence"),
+                        (op.get("priority") or {}).get("evidence_source"),
+                    )
+                    if x
+                )
+                or None,
+                "outcome": task.get("status"),
+                "outcome_detail": last.get("detail"),
+                "outcome_at": last.get("at"),
+                "outcome_actor": last.get("actor"),
+            }
+        )
+    return rows
+
+
+def _history(state: contract.MigrationState, undoable: List[str]) -> Dict[str, Any]:
+    """Timeline and per-operation provenance (AC-13.1, AC-13.2)."""
+
+    tasks = state.records("tasks")
+    titles = {t["task_id"]: t.get("title") or t["task_id"] for t in tasks}
+    superseded_by = {
+        t["supersedes"]: t["task_id"] for t in tasks if t.get("supersedes")
+    }
+    operations = []
+    timeline = [
+        {
+            "at": e.get("at"),
+            "what": e.get("kind"),
+            "actor": e.get("actor"),
+            "detail": None,
+        }
+        for e in state.records("events")
+    ]
+    for task in tasks:
+        outcomes = task.get("outcomes") or []
+        applied = next(
+            (o for o in outcomes if o.get("status") == contract.APPLIED), None
+        )
+        if task.get("reverses"):
+            provenance = "undo"
+            link = task["reverses"]
+        elif task.get("supersedes"):
+            provenance = "superseding"
+            link = task["supersedes"]
+        else:
+            provenance = "original"
+            link = None
+        operations.append(
+            {
+                "task_id": task["task_id"],
+                "title": task.get("title") or task.get("operation"),
+                "kind": task.get("operation"),
+                "status": task.get("status"),
+                "provenance": provenance,
+                "link": link,
+                "link_title": titles.get(link) if link else None,
+                "superseded_by": superseded_by.get(task["task_id"]),
+                "reversed_by": task.get("reversed_by"),
+                "actor": (applied or (outcomes[-1] if outcomes else {})).get("actor"),
+                "at": (applied or (outcomes[-1] if outcomes else {})).get("at"),
+                "prior": task.get("prior"),
+                "result_id": (task.get("result") or {}).get("id"),
+                "detail": (outcomes[-1] if outcomes else {}).get("detail"),
+                "undoable": task["task_id"] in undoable
+                and task.get("status") == contract.APPLIED,
+            }
+        )
+        for outcome in outcomes:
+            if outcome.get("detail") == "Dispatching.":
+                continue
+            timeline.append(
+                {
+                    "at": outcome.get("at"),
+                    "what": f"{task.get('title') or task['task_id']}: {outcome.get('status')}",
+                    "actor": outcome.get("actor"),
+                    "detail": outcome.get("detail"),
+                }
+            )
+    timeline.sort(key=lambda r: r.get("at") or "", reverse=True)
+    operations.sort(key=lambda r: r.get("at") or "", reverse=True)
+    return {
+        "operations": operations[:MAX_UI_OBJECTS],
+        "timeline": timeline[:300],
+    }
+
+
+class MigrationController:
+    """Python side of the widget: turns UI actions into engine calls.
+
+    Kept independent of anywidget so it can be driven by tests and by the
+    offline preview. ``widget`` is any object with the widget's attributes.
+
+    Parameters
+    ----------
+    widget : typing.Any
+        The widget (or a stand-in) whose attributes are updated.
+    session_factory : typing.Callable
+        ``session_factory(form) -> MigrationSession``.
+    list_workspaces : typing.Callable
+        ``list_workspaces() -> [{"id", "name"}]``.
+    list_lakehouses : typing.Callable
+        ``list_lakehouses(workspace_id) -> [{"id", "name"}]``.
+    """
+
+    def __init__(
+        self,
+        widget: Any,
+        session_factory: Callable[[Dict[str, Any]], Any],
+        list_workspaces: Callable[[], List[Dict[str, str]]],
+        list_lakehouses: Callable[[str], List[Dict[str, str]]],
+        device_code_provider: Optional[Callable[..., Any]] = None,
+    ):
+        self.widget = widget
+        self.session_factory = session_factory
+        self.list_workspaces = list_workspaces
+        self.list_lakehouses = list_lakehouses
+        self.session = None
+        self.device_code_provider = device_code_provider or device_code_token_provider
+        # A Purview token source the person signed in with; memory only.
+        self.purview_provider = None
+        self.execution_wave: Optional[str] = None
+        self._scope_names: Dict[str, Optional[str]] = {}
+
+    # -- helpers ------------------------------------------------------------
+    def _status(self, message: str, kind: str = "info") -> None:
+        self.widget.status = {"message": message, "kind": kind}
+
+    def _publish(self) -> None:
+        """Push the session's current state to the widget."""
+
+        session = self.session
+        state = session.state if session else None
+        if state is None:
+            return
+        snapshot = state.latest_snapshot()
+        self.widget.snapshot = dict(snapshot) if snapshot else {}
+        self.widget.extractions = (
+            sorted(
+                state.records("extractions", snapshot_id=snapshot["snapshot_id"]),
+                key=lambda e: (e.get("experience") or "", e.get("entity") or ""),
+            )
+            if snapshot
+            else []
+        )
+        coverage = session.coverage() if snapshot else None
+        if coverage:
+            coverage = dict(coverage)
+            coverage["assets"] = coverage["assets"][:MAX_UI_OBJECTS]
+        self.widget.coverage = coverage or {}
+        self.widget.snapshots = _snapshot_summaries(state)
+        self.widget.events = _event_rows(state)
+        from sempy_labs.migration._purview_to_fabric._report import operation_summary
+
+        self.widget.operations = operation_summary(state)
+        report = session.report()
+        self.widget.report_md = render_markdown(report)
+        self.widget.diagnostics = json.dumps(
+            export_diagnostics(state), indent=1, default=str
+        )
+        self._publish_history()
+
+    # -- actions --------------------------------------------------------------
+    def handle(self, data: Dict[str, Any]) -> None:
+        action = (data or {}).get("action")
+        handlers = {
+            "connect": self.connect,
+            "preflight": self.preflight,
+            "inventory": self.inventory,
+            "load_lakehouses": self.load_lakehouses,
+            "reload_workspaces": self.reload_workspaces,
+            "plan": self.plan,
+            "decide": self.decide,
+            "approve": self.approve,
+            "execute": self.execute,
+            "execute_continue": self.execute,
+            "pause": self.pause,
+            "cancel": self.cancel,
+            "reassess": self.reassess,
+            "landing_readiness": self.landing_readiness,
+            "undo_plan": self.undo_plan,
+            "undo_approve": self.undo_approve,
+            "undo_execute": self.undo_execute,
+            "organize": self.organize,
+            "approve_wave": self.approve_wave,
+            "execute_wave": self.execute_wave,
+            "readiness": self.readiness,
+            "continuity": self.continuity,
+            "device_sign_in": self.device_sign_in,
+        }
+        handler = handlers.get(action)
+        if handler is None:
+            return
+        self.widget.busy = True
+        try:
+            handler(data)
+        except Exception as exc:
+            self._status(f"{type(exc).__name__}: {safe_detail(str(exc), 500)}", "error")
+        finally:
+            self.widget.busy = False
+
+    def reload_workspaces(self, data: Dict[str, Any]) -> None:
+        self.widget.picker_loading = True
+        try:
+            self.widget.workspaces = self.list_workspaces()
+        finally:
+            self.widget.picker_loading = False
+
+    def load_lakehouses(self, data: Dict[str, Any]) -> None:
+        workspace_id = str(data.get("workspace_id") or "")
+        if not workspace_id:
+            return
+        self.widget.picker_loading = True
+        try:
+            lakehouses = dict(self.widget.lakehouses)
+            lakehouses[workspace_id] = self.list_lakehouses(workspace_id)
+            self.widget.lakehouses = lakehouses
+        finally:
+            self.widget.picker_loading = False
+
+    def connect(self, data: Dict[str, Any]) -> None:
+        form = dict(self.widget.form)
+        form.update(data.get("form") or {})
+        self.widget.form = form
+        if not (form.get("purview_account") or "").strip():
+            self._status("Enter the Purview account to migrate.", "error")
+            return
+        if not form.get("lakehouse_id") and not form.get("lakehouse_name"):
+            self._status(
+                "Select the lakehouse that stores the migration state.", "error"
+            )
+            return
+        self._status("Connecting...")
+        self.widget.preflight = {}
+        self.session = self.session_factory(form)
+        if form.get("auth_mode") in (None, "", "default", "device_code"):
+            if self.purview_provider is not None:
+                self.session.use_purview_token_provider(self.purview_provider)
+            elif form.get("auth_mode") == "device_code":
+                self.device_sign_in({"form": form})
+                return
+        connection = self.session.connect()
+        self.widget.connection = connection
+        if connection.get("blocked"):
+            self._status(
+                "The migration is blocked; see the connection details.", "error"
+            )
+            return
+        self.preflight({})
+        self._publish()
+        self._status(
+            f"Connected to '{connection['purview_account']}'. Review the preflight, then run "
+            "the inventory.",
+            "success",
+        )
+
+    def device_sign_in(self, data: Dict[str, Any]) -> None:
+        """Interactive Purview sign-in (device code); waits for the person to finish."""
+
+        if self.session is None:
+            self.connect(data)
+            return
+
+        def prompt(info: Dict[str, Any]) -> None:
+            self.widget.device_code = dict(info, state="waiting")
+            self._status(
+                "Open the sign-in page and enter the code to sign in to Purview. "
+                "Waiting for you to finish..."
+            )
+
+        provider = self.device_code_provider(self.session.fabric.tenant_id(), prompt)
+        try:
+            provider()
+        except Exception as exc:
+            self.widget.device_code = {
+                "state": "failed",
+                "message": safe_detail(str(exc), 400),
+            }
+            self._status("Purview sign-in did not complete.", "error")
+            return
+        self.purview_provider = provider
+        # The code is no longer needed once used; only the state remains on screen.
+        self.widget.device_code = {"state": "signed_in"}
+        form = dict(self.widget.form)
+        form.update(data.get("form") or {})
+        self.connect({"form": form})
+
+    def preflight(self, data: Dict[str, Any]) -> None:
+        if self.session is None:
+            return
+        self.widget.preflight = self.session.preflight()
+
+    def inventory(self, data: Dict[str, Any]) -> None:
+        if self.session is None:
+            self._status("Connect first.", "error")
+            return
+
+        def progress(current: int, total: int, entity: str) -> None:
+            self.widget.progress = {"current": current, "total": total, "label": entity}
+
+        self.widget.tab = "inventory"
+        self._status("Inventory running. Nothing is written to Purview or Fabric.")
+        try:
+            snapshot = self.session.inventory(progress=progress)
+        finally:
+            self.widget.progress = {}
+            self._publish()
+        if snapshot["status"] == contract.SNAPSHOT_COMPLETE:
+            self._status("Inventory complete.", "success")
+        else:
+            self._status(
+                "Inventory finished with incomplete scopes; see the scopes and recovery "
+                "actions below.",
+                "error",
+            )
+
+    # -- planning and execution (Phase 2) -------------------------------------------
+    def _require_session(self):
+        if self.session is None:
+            raise RuntimeError("Connect first.")
+        return self.session
+
+    def _publish_plan(self, plan: Optional[Dict[str, Any]] = None) -> None:
+        session = self._require_session()
+        plan = plan or session.plan()
+        operations = _operation_rows(
+            plan["operations"],
+            plan.get("tasks") or {},
+            plan.get("approved") or {},
+            plan.get("approved_now") or {},
+        )
+        matches = [
+            m for m in plan.get("matches") or [] if m["status"] != "not_applicable"
+        ]
+        self.widget.plan = {
+            "plan_id": plan["plan_id"],
+            "revision": plan["revision"],
+            "operations": operations,
+            "deferred": plan.get("deferred") or [],
+            "matches": [
+                {
+                    k: m.get(k)
+                    for k in (
+                        "source_key",
+                        "name",
+                        "qualified_name",
+                        "source",
+                        "status",
+                        "candidates",
+                        "basis",
+                        "detail",
+                        "item_level",
+                    )
+                }
+                | {
+                    "item": (
+                        {
+                            k: (m.get("item") or {}).get(k)
+                            for k in ("id", "displayName", "type", "workspaceId")
+                        }
+                        if m.get("item")
+                        else None
+                    )
+                }
+                for m in matches[:MAX_UI_OBJECTS]
+            ],
+            "not_applicable": sum(
+                1 for m in plan.get("matches") or [] if m["status"] == "not_applicable"
+            ),
+            "source_freshness": plan.get("source_freshness"),
+        }
+        self._publish_tasks(plan, operations)
+        from sempy_labs.migration._purview_to_fabric._report import operation_summary
+
+        self.widget.operations = operation_summary(session.state)
+        self.widget.events = _event_rows(session.state)
+        self._publish_history()
+
+    def _publish_history(self) -> None:
+        session = self.session
+        if session is None or session.state is None:
+            return
+        undoable = [t["task_id"] for t in session.undo_candidates()]
+        self.widget.history = _history(session.state, undoable)
+
+    def _scope_name(self, scope: Optional[str]) -> Optional[str]:
+        if not scope or scope == TENANT_SCOPE:
+            return "Tenant" if scope else None
+        if scope not in self._scope_names:
+            try:
+                self._scope_names[scope] = self.session.fabric.workspace_name(scope)
+            except Exception:
+                self._scope_names[scope] = None
+        return self._scope_names[scope] or scope
+
+    def _publish_tasks(
+        self, plan: Dict[str, Any], operations: List[Dict[str, Any]]
+    ) -> None:
+        """Assignment, waves and priorities (FR-44, FR-52, FR-53)."""
+
+        session = self._require_session()
+        for row in operations:
+            row["scope_name"] = self._scope_name(row["scope"])
+            row["assigned_scope_name"] = self._scope_name(row["assigned_scope"])
+        actors = sorted(
+            {r["assigned_actor"] for r in operations if r.get("assigned_actor")}
+        )
+        self.widget.tasks = {
+            "me": session._actor_name(),
+            "actors": actors,
+            "scopes": sorted(
+                {(r["scope"], r["scope_name"]) for r in operations},
+                key=lambda x: (x[0] != TENANT_SCOPE, str(x[1]).lower()),
+            ),
+            "waves": wave_summaries(plan, plan.get("approved_now") or {}),
+            "notice": VISIBILITY_NOTICE,
+            "source_freshness": plan.get("source_freshness"),
+            "read_only": session.persistence_error,
+        }
+
+    def _publish_readiness(self) -> None:
+        session = self._require_session()
+        readiness = session.retirement_readiness()
+        for row in readiness["outstanding"]:
+            row["scope_name"] = self._scope_name(row["scope"])
+        self.widget.readiness = readiness
+        self.widget.readiness_md = render_readiness(readiness, session.purview_account)
+
+    def _publish_undo(self, plan: Optional[Dict[str, Any]] = None) -> None:
+        session = self._require_session()
+        plan = plan or session.plan_undo()
+        self.widget.undo = {
+            "plan_id": plan["plan_id"],
+            "revision": plan["revision"],
+            "selection": plan.get("selection") or [],
+            "operations": _operation_rows(
+                plan["operations"],
+                plan.get("tasks") or {},
+                session.approved_operations(),
+                session.approved_operations(current_session=True),
+            ),
+            "not_reversed": plan.get("not_reversed") or [],
+        }
+        self._publish_history()
+
+    # -- reassessment, history and undo (Phase 3) --------------------------------------
+    def landing_readiness(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        rows = session.landing_readiness()
+        self.widget.landing = {"rows": rows}
+        self._publish_plan()
+        waiting = [r for r in rows if r["state"] != "ready"]
+        self._status(
+            (
+                "Every landing is ready."
+                if rows and not waiting
+                else (
+                    f"{len(waiting)} landing(s) are not ready yet; see Landing readiness."
+                    if rows
+                    else "Nothing has landed yet."
+                )
+            ),
+            "error" if any(r["state"] == "failed" for r in rows) else "info",
+        )
+
+    def reassess(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+
+        def progress(current: int, total: int, entity: str) -> None:
+            self.widget.progress = {"current": current, "total": total, "label": entity}
+
+        self.widget.tab = "history"
+        self._status("Reassessing Purview and Fabric. Nothing is changed.")
+        try:
+            report = session.reassess(progress=progress)
+        finally:
+            self.widget.progress = {}
+            self._publish()
+        self.widget.reassessment = report
+        self._publish_plan()
+        self._status(report["message"], "success")
+
+    def undo_plan(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        plan = session.plan_undo([str(t) for t in data.get("task_ids") or []])
+        self._publish_undo(plan)
+        counts: Dict[str, int] = {}
+        for op in plan["operations"]:
+            counts[op["status"]] = counts.get(op["status"], 0) + 1
+        self._status(
+            "Undo planned: "
+            + ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in sorted(counts.items()))
+            + ". Nothing is reversed until you approve it."
+        )
+
+    def undo_approve(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        fingerprints = data.get("fingerprints")
+        approval = session.approve_undo(
+            fingerprints=(
+                {str(k): str(v) for k, v in fingerprints.items()}
+                if isinstance(fingerprints, dict)
+                else None
+            )
+        )
+        self._publish_undo()
+        changed = approval.get("not_approved") or []
+        self._status(
+            f"Approved {len(approval['operations'])} reversal(s) as {approval['actor']}"
+            + (
+                f"; {len(changed)} changed since you reviewed them and were not approved."
+                if changed
+                else ". Nothing has been reversed yet."
+            ),
+            "error" if changed else "success",
+        )
+
+    def undo_execute(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        summary = session.execute_undo()
+        self._publish_undo()
+        self._publish_plan()
+        if summary.get("stopped") == "persistence_failure":
+            self._status(
+                summary.get("message") or "The migration state could not be saved.",
+                "error",
+            )
+            return
+        problems = sum(
+            len(summary.get(k) or [])
+            for k in ("pending", "blocked", "uncertain", "failed")
+        )
+        self._status(
+            f"Undo finished: {len(summary.get('applied') or [])} reversed"
+            + (f", {problems} need attention." if problems else "."),
+            "error" if problems else "success",
+        )
+
+    def plan(self, data: Dict[str, Any]) -> None:
+        self._publish_plan()
+
+    def decide(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        plan = session.decide(
+            str(data["subject"]), str(data["aspect"]), data.get("value")
+        )
+        self._publish_plan(plan)
+        if str(data["subject"]).startswith("undo|"):
+            self._publish_undo()
+            self._status("Review recorded. Approve the undo plan to reverse anything.")
+            return
+        self._status("Plan revised. Approvals of changed operations no longer apply.")
+
+    def approve(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        fingerprints = data.get("fingerprints")
+        approval = session.approve(
+            data.get("op_ids"),
+            fingerprints=(
+                {str(k): str(v) for k, v in fingerprints.items()}
+                if isinstance(fingerprints, dict)
+                else None
+            ),
+        )
+        self._publish_plan()
+        changed = approval.get("not_approved") or []
+        if changed:
+            self._status(
+                f"Approved {len(approval['operations'])} operation(s) as {approval['actor']}; "
+                f"{len(changed)} changed since you reviewed them and were not approved. Review them and approve again.",
+                "error",
+            )
+            return
+        self._status(
+            f"Approved {len(approval['operations'])} operation(s) as {approval['actor']}. "
+            "Nothing has been changed yet.",
+            "success",
+        )
+
+    def execute(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        if data.get("action") == "execute":
+            self.execution_wave = None
+        self.widget.tab = "tasks" if self.execution_wave else "execute"
+        summary = session.execute(max_ops=EXECUTION_BATCH, wave=self.execution_wave)
+        counts = {k: len(v) if isinstance(v, list) else v for k, v in summary.items()}
+        running = bool(summary.get("remaining")) and summary.get("stopped") is None
+        self.widget.execution = dict(counts, running=running)
+        self._publish_plan()
+        if summary.get("stopped") == "persistence_failure":
+            self._status(
+                summary.get("message") or "The migration state could not be saved.",
+                "error",
+            )
+        elif running:
+            self._status("Executing approved operations...")
+        elif summary.get("stopped") == "throttled":
+            self._status(
+                f"Fabric is throttling; resume after {summary.get('retry_after') or 0:.0f} s. "
+                "Completed work is kept.",
+                "error",
+            )
+        else:
+            problems = sum(
+                counts.get(k, 0) for k in ("pending", "blocked", "uncertain", "failed")
+            )
+            self._status(
+                (
+                    "Execution finished."
+                    if not problems
+                    else f"Execution finished with {problems} operation(s) needing attention."
+                ),
+                "success" if not problems else "error",
+            )
+
+    def pause(self, data: Dict[str, Any]) -> None:
+        self._require_session().pause()
+        self.widget.execution = dict(
+            self.widget.execution or {}, running=False, stopped="paused"
+        )
+        self._status("Paused. Nothing further is scheduled; run Execute to continue.")
+
+    # -- tasks, waves, priorities and readiness (Phase 5) --------------------------------
+    def organize(self, data: Dict[str, Any]) -> None:
+        """Assign, place in a wave or prioritize the selected operations."""
+
+        session = self._require_session()
+        op_ids = [str(x) for x in data.get("op_ids") or []]
+        if not op_ids:
+            self._status("Select the operations to organize first.", "error")
+            return
+        field = data.get("field")
+        if field == "assign":
+            plan = session.assign(
+                op_ids,
+                actor=(data.get("actor") or "").strip() or None,
+                scope=(data.get("scope") or "").strip() or None,
+            )
+            done = "Assignment recorded"
+        elif field == "wave":
+            plan = session.set_wave(op_ids, (data.get("wave") or "").strip() or None)
+            done = "Wave recorded"
+        elif field == "priority":
+            plan = session.set_priority(
+                op_ids,
+                data.get("level") or None,
+                rationale=(data.get("rationale") or "").strip() or None,
+                evidence=(data.get("evidence") or "").strip() or None,
+                evidence_source=(data.get("evidence_source") or "").strip() or None,
+            )
+            done = "Priority recorded"
+        else:
+            return
+        self._publish_plan(plan)
+        self._status(
+            f"{done} for {len(op_ids)} operation(s). It grants no access or approval; "
+            "affected approvals must be renewed.",
+            "success",
+        )
+
+    def approve_wave(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        wave = data.get("wave") or None
+        fingerprints = data.get("fingerprints")
+        approval = session.approve(
+            fingerprints=(
+                {str(k): str(v) for k, v in fingerprints.items()}
+                if isinstance(fingerprints, dict)
+                else None
+            ),
+            wave=wave,
+        )
+        self._publish_plan()
+        changed = approval.get("not_approved") or []
+        self._status(
+            f"Approved {len(approval['operations'])} operation(s) of '{wave}' as {approval['actor']}"
+            + (
+                f"; {len(changed)} changed since you reviewed them and were not approved."
+                if changed
+                else ". Nothing has been changed yet."
+            ),
+            "error" if changed else "success",
+        )
+
+    def execute_wave(self, data: Dict[str, Any]) -> None:
+        self.execution_wave = data.get("wave") or None
+        self.execute(data)
+
+    def readiness(self, data: Dict[str, Any]) -> None:
+        self._publish_readiness()
+        self._status(
+            "Checklist refreshed. It reports known outcomes only and changed nothing in Purview."
+        )
+
+    def continuity(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        status = data.get("status")
+        if status not in CONTINUITY_STATUSES:
+            self._status("Choose a status for the check.", "error")
+            return
+        session.record_continuity(
+            str(data.get("check")),
+            status,
+            evidence=(data.get("evidence") or "").strip() or None,
+            source=(data.get("source") or "").strip() or None,
+        )
+        self._publish_readiness()
+        self._status("Evidence recorded with your name and the time.", "success")
+
+    def cancel(self, data: Dict[str, Any]) -> None:
+        result = self._require_session().cancel()
+        self.widget.execution = dict(
+            self.widget.execution or {}, running=False, stopped="cancelled"
+        )
+        self._publish_plan()
+        self._status(result["message"])
+
+
+_WIDGET_CLASS = None
+
+
+def _widget_class():
+    """The anywidget class, created on first use (anywidget is imported lazily)."""
+
+    global _WIDGET_CLASS
+    if _WIDGET_CLASS is None:
+        import anywidget
+        import traitlets
+
+        class _PurviewToFabricWidget(anywidget.AnyWidget):
+            _esm = _WIDGET_JS
+            _css = _WIDGET_CSS
+
+            dark_mode = traitlets.Bool(False).tag(sync=True)
+            auto_connect = traitlets.Bool(False).tag(sync=True)
+            tab = traitlets.Unicode("connect").tag(sync=True)
+            form = traitlets.Dict(default_value={}).tag(sync=True)
+            workspaces = traitlets.List(default_value=[]).tag(sync=True)
+            lakehouses = traitlets.Dict(default_value={}).tag(sync=True)
+            picker_loading = traitlets.Bool(False).tag(sync=True)
+            connection = traitlets.Dict(default_value={}).tag(sync=True)
+            preflight = traitlets.Dict(default_value={}).tag(sync=True)
+            snapshot = traitlets.Dict(default_value={}).tag(sync=True)
+            extractions = traitlets.List(default_value=[]).tag(sync=True)
+            coverage = traitlets.Dict(default_value={}).tag(sync=True)
+            snapshots = traitlets.List(default_value=[]).tag(sync=True)
+            events = traitlets.List(default_value=[]).tag(sync=True)
+            operations = traitlets.Dict(default_value={}).tag(sync=True)
+            report_md = traitlets.Unicode("").tag(sync=True)
+            diagnostics = traitlets.Unicode("").tag(sync=True)
+            progress = traitlets.Dict(default_value={}).tag(sync=True)
+            busy = traitlets.Bool(False).tag(sync=True)
+            status = traitlets.Dict(default_value={}).tag(sync=True)
+            plan = traitlets.Dict(default_value={}).tag(sync=True)
+            execution = traitlets.Dict(default_value={}).tag(sync=True)
+            history = traitlets.Dict(default_value={}).tag(sync=True)
+            undo = traitlets.Dict(default_value={}).tag(sync=True)
+            reassessment = traitlets.Dict(default_value={}).tag(sync=True)
+            landing = traitlets.Dict(default_value={}).tag(sync=True)
+            tasks = traitlets.Dict(default_value={}).tag(sync=True)
+            readiness = traitlets.Dict(default_value={}).tag(sync=True)
+            readiness_md = traitlets.Unicode("").tag(sync=True)
+            device_code = traitlets.Dict(default_value={}).tag(sync=True)
+            pending_action = traitlets.Dict(default_value={}).tag(sync=True)
+            run = traitlets.Int(0).tag(sync=True)
+
+        _WIDGET_CLASS = _PurviewToFabricWidget
+    return _WIDGET_CLASS
+
+
+def create_widget(
+    controller_factory: Callable[[Any], MigrationController], **traits: Any
+) -> Any:
+    """Create the widget and wire its controller. Used by the public function and the preview."""
+
+    widget = _widget_class()(**traits)
+    controller = controller_factory(widget)
+
+    def on_run(_change):
+        data = dict(widget.pending_action or {})
+        if data.get("action"):
+            _run_widget_task(controller.handle, (data,))
+
+    widget.observe(on_run, names=["run"])
+    widget._controller = controller
+    return widget
+
+
+def _production_session_factory(
+    purview_credential: Any, source_options: Optional[Dict[str, Any]]
+) -> Callable[[Dict[str, Any]], Any]:
+    def factory(form: Dict[str, Any]):
+        from sempy_labs.migration._purview_to_fabric._auth import (
+            default_token_provider,
+            key_vault_token_provider,
+        )
+        from sempy_labs.migration._purview_to_fabric._engine import MigrationSession
+        from sempy_labs.migration._purview_to_fabric._fabric import (
+            SemanticLinkFabricAdapter,
+        )
+        from sempy_labs.migration._purview_to_fabric._state import LakehouseStateStore
+
+        if form.get("auth_mode") == "key_vault":
+            missing = [
+                k
+                for k in (
+                    "key_vault_uri",
+                    "key_vault_tenant_id",
+                    "key_vault_client_id",
+                    "key_vault_client_secret",
+                )
+                if not form.get(k)
+            ]
+            if missing:
+                raise ValueError(
+                    f"Key Vault settings are missing: {', '.join(missing)}."
+                )
+            token = key_vault_token_provider(
+                form["key_vault_uri"],
+                form["key_vault_tenant_id"],
+                form["key_vault_client_id"],
+                form["key_vault_client_secret"],
+            )
+        else:
+            token = default_token_provider(purview_credential)
+        workspace = form.get("workspace_id") or None
+        store = LakehouseStateStore(
+            lakehouse=form.get("lakehouse_id") or form.get("lakehouse_name"),
+            workspace=workspace,
+        )
+        return MigrationSession(
+            purview_account=form["purview_account"],
+            store=store,
+            fabric=SemanticLinkFabricAdapter(),
+            purview_token_provider=token,
+            workspace=workspace,
+            migration_id=form.get("migration_id") or None,
+            source_options=source_options,
+        )
+
+    return factory
+
+
+def _with_service_principal(handler: Callable, service_principal: Any) -> Callable:
+    """Run ``handler`` with Semantic Link Labs' service-principal context set."""
+
+    def run(data):
+        reset = _service_principal_context.set(service_principal)
+        try:
+            return handler(data)
+        finally:
+            _service_principal_context.reset(reset)
+
+    return run
+
+
+@log
+def purview_to_fabric(
+    purview_account: Optional[str] = None,
+    workspace: Optional[str | UUID] = None,
+    lakehouse: Optional[str | UUID] = None,
+    migration_id: Optional[str] = None,
+    purview_credential: Optional[Any] = None,
+    dark_mode: bool = False,
+    purview_auth: Optional[str] = None,
+):
+    """
+    Displays the interactive Purview to Fabric migration tool.
+
+    The tool inventories a Microsoft Purview account (Data Map and Unified
+    Catalog), reports what can move to Fabric OneLake Catalog and what is
+    preserved, guided or a gap, and plans the supported changes: Fabric domains,
+    workspace-to-domain placement, item descriptions, native asset tags and
+    existing sensitivity labels. Each change is reviewable and runs only after
+    you approve it; Purview itself is only ever read. Every step is recorded in a
+    versioned migration state stored in a lakehouse so the migration can be
+    resumed, handed to a colleague, reassessed against later source and
+    destination changes, and audited. Changes the tool made can be reversed
+    through an approved undo plan when doing so is verifiably safe.
+
+    Work can be assigned to people or workspace scopes, grouped into
+    separately approved waves and prioritized with the customer's rationale
+    and usage evidence. A colleague without Purview access can open the saved
+    migration, see their work and complete it; each person approves their own
+    work in their own session, because a recorded approval or assignment never
+    authorizes a change by itself. A retirement-readiness checklist lists
+    known outcomes and the continuity checks the customer still owns; it never
+    declares Purview safe to retire.
+
+    Access to the migration is controlled by the lakehouse that stores its
+    state: anyone who can read that lakehouse can read the whole migration
+    state. Filtering the task view by person, scope or wave is a convenience
+    and not access control.
+
+    Purview authentication, in order of precedence: ``purview_credential``; an
+    active :func:`sempy_labs.service_principal_authentication` context; a
+    service principal whose details are read from Azure Key Vault (chosen in
+    the tool); otherwise the notebook identity. Fabric notebooks currently do not
+    issue Purview tokens for the notebook identity, so inside Fabric use a service
+    principal (Key Vault or :func:`sempy_labs.service_principal_authentication`) or
+    `purview_credential`; the tool explains this when it cannot connect.
+
+    Parameters
+    ----------
+    purview_account : str, default=None
+        The Purview account name (the ``<account>`` in
+        ``https://<account>.purview.azure.com``). Defaults to None which asks for
+        it in the tool.
+    workspace : str | uuid.UUID, default=None
+        The Fabric workspace that holds the migration-state lakehouse.
+        Defaults to None which resolves to the workspace of the attached lakehouse
+        or if no lakehouse attached, resolves to the workspace of the notebook.
+    lakehouse : str | uuid.UUID, default=None
+        The lakehouse that stores the migration state. Defaults to None which
+        uses the lakehouse attached to the notebook, if any, or asks for it.
+    migration_id : str, default=None
+        Reopen a specific migration. Defaults to None which reopens the latest
+        migration of the Purview account, or starts a new one.
+    purview_credential : azure.core.credentials.TokenCredential, default=None
+        A credential used to obtain Purview tokens (for example an
+        ``azure.identity`` credential).
+    dark_mode : bool, default=False
+        If True, renders the tool with the dark theme.
+    purview_auth : str, default=None
+        ``"device_code"`` signs in to Purview interactively right away: the tool
+        shows a sign-in URL and code, and you sign in with the account you use in
+        Fabric. Defaults to None, which tries the sources above and offers the same
+        sign-in when the notebook identity cannot obtain a Purview token. Some
+        organizations block device code sign-in with Conditional Access; use a
+        service principal from Azure Key Vault then. The token is kept in memory
+        only.
+    """
+
+    if purview_auth not in (None, "device_code"):
+        raise ValueError("purview_auth must be None or 'device_code'.")
+
+    from IPython.display import display
+    from sempy_labs._helper_functions import (
+        resolve_lakehouse_name_and_id,
+        resolve_workspace_name_and_id,
+    )
+    from sempy_labs._ui_components import list_picker_lakehouses, list_picker_workspaces
+
+    workspace_name, workspace_id = resolve_workspace_name_and_id(workspace)
+    workspace_id = str(workspace_id)
+    lakehouse_name, lakehouse_id = "", ""
+    try:
+        lakehouse_name, lakehouse_id = resolve_lakehouse_name_and_id(
+            lakehouse=lakehouse, workspace=workspace_id
+        )
+        lakehouse_id = str(lakehouse_id)
+    except Exception:
+        if lakehouse is not None:
+            raise
+
+    form = {
+        "purview_account": purview_account or "",
+        "workspace_id": workspace_id,
+        "workspace_name": workspace_name,
+        "lakehouse_id": lakehouse_id,
+        "lakehouse_name": lakehouse_name,
+        "migration_id": migration_id or "",
+        "auth_mode": purview_auth or "default",
+    }
+    # Seeded before display(): a trait assigned right after display() can race the
+    # comm handshake and never reach the browser.
+    workspaces = list_picker_workspaces(workspace_id, workspace_name)
+    lakehouses = {workspace_id: list_picker_lakehouses(workspace_id)}
+    # Widget actions run after this cell's `with service_principal_authentication(...)`
+    # block has exited, so an active service principal is captured now and
+    # re-applied around every action.
+    service_principal = _service_principal_context.get()
+
+    def controller_factory(w):
+        controller = MigrationController(
+            w,
+            _production_session_factory(purview_credential, None),
+            lambda: list_picker_workspaces(workspace_id, workspace_name),
+            list_picker_lakehouses,
+        )
+        if service_principal is not None:
+            controller.handle = _with_service_principal(
+                controller.handle, service_principal
+            )
+        return controller
+
+    widget = create_widget(
+        controller_factory,
+        dark_mode=bool(dark_mode),
+        form=form,
+        workspaces=workspaces,
+        lakehouses=lakehouses,
+        # With both supplied the tool connects as soon as it renders (2-line use).
+        auto_connect=bool(purview_account and lakehouse_id),
+    )
+    display(widget)

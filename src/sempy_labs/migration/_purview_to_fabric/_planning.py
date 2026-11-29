@@ -1,0 +1,1648 @@
+"""Migration planning (spec FR-09..FR-12, FR-19/20, FR-25..FR-29, FR-49).
+
+The planner turns the latest inventory snapshot, the asset matches, the
+destination's current state and the actors' recorded decisions into
+individually reviewable operations. Each operation states its source,
+destination, before/after values, the permission it needs, its disposition,
+its dependencies and anything that blocks it. Nothing here writes to Fabric.
+
+An operation's *fingerprint* covers everything an approval depends on (kind,
+source values, destination, before/after, dependencies and attestations), so a
+change to any of them invalidates the approval of that operation only (FR-12).
+"""
+
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+from sempy_labs.migration._purview_to_fabric import _contract as contract
+from sempy_labs.migration._purview_to_fabric._effects import (
+    dispatch_record,
+    effect_present,
+)
+from sempy_labs.migration._purview_to_fabric._fabric import (
+    DESCRIPTION_LIMIT,
+    DOMAIN_NAME_LIMIT,
+    TAG_NAME_LIMIT,
+    TAGS_PER_ITEM,
+    TENANT_TAG_LIMIT,
+    FabricAdapter,
+    FabricOperationError,
+    Unverifiable,
+)
+from sempy_labs.migration._purview_to_fabric._matching import MATCHED
+
+# Plan-time statuses of an operation.
+READY = "ready"
+NEEDS_DECISION = "needs_decision"
+BLOCKED = "blocked"
+DEFERRED = "deferred"
+EXCLUDED = "excluded"
+NOOP = "noop"
+# The operation already ran; its recorded outcome identifies the destination.
+DONE = "applied"
+# Completed by a person outside the tool; never executed (FR-21, AC-22.4).
+GUIDED = "guided"
+PLAN_STATUSES = (READY, NEEDS_DECISION, BLOCKED, DEFERRED, EXCLUDED, NOOP, DONE, GUIDED)
+
+PHASE_DEFINITIONS = "definitions"
+PHASE_ASSOCIATIONS = "associations"
+
+# Item types whose label propagates to automatically generated related items.
+_PROPAGATING_TYPES = {
+    "lakehouse",
+    "warehouse",
+    "semanticmodel",
+    "mirroreddatabase",
+    "sqldatabase",
+}
+_TAG_NAME = re.compile(r"^(?! )(?=.*[A-Za-z0-9]).+$")
+_GUID = re.compile(r"^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
+
+
+class Decisions:
+    """The latest recorded decision per (subject, aspect).
+
+    ``aliases`` maps a base operation ID to the superseding generation the actor
+    sees. Decisions recorded on that generation apply to it; reviews and
+    consents (attestation, overwrite, include) are never inherited from an
+    earlier generation, because the new one is different work (AC-31.4).
+    """
+
+    PER_GENERATION = ("attest", "overwrite", "include")
+
+    def __init__(
+        self,
+        state: contract.MigrationState,
+        aliases: Optional[Dict[str, str]] = None,
+    ):
+        self._latest: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._history: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        self.aliases = dict(aliases or {})
+        records = sorted(
+            state.records("decisions"),
+            key=lambda d: (d.get("provenance") or {}).get("decided_at") or "",
+        )
+        for record in records:
+            key = (record["source_key"], record["choice"])
+            self._latest[key] = record
+            self._history.setdefault(key, []).append(record)
+        self.conflicts = self._find_conflicts()
+
+    def _find_conflicts(self) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
+        """Different changes made from the same earlier state (AC-48.2).
+
+        Each decision records the decision it was based on. Two decisions on
+        the same subject and aspect that share that basis, differ in value and
+        have not been superseded by a later decision built on either of them are
+        a conflict: neither is silently preferred.
+        """
+
+        conflicts = {}
+        for key, records in self._history.items():
+            built_upon = {r.get("based_on") for r in records if r.get("based_on")}
+            siblings: Dict[str, List[Dict[str, Any]]] = {}
+            for record in records:
+                if "based_on" in record:
+                    siblings.setdefault(record["based_on"] or "", []).append(record)
+            for group in siblings.values():
+                values = {
+                    contract.canonical_json((r.get("destination") or {}).get("value"))
+                    for r in group
+                }
+                if (
+                    len(group) > 1
+                    and len(values) > 1
+                    and not any(r["decision_id"] in built_upon for r in group)
+                ):
+                    conflicts[key] = group
+        return conflicts
+
+    def history(self, subject: str, aspect: str) -> List[Dict[str, Any]]:
+        return list(self._history.get((subject, aspect), []))
+
+    def conflict(self, subject: str, aspect: str) -> Optional[List[Dict[str, Any]]]:
+        key = self._key(subject, aspect)
+        return self.conflicts.get(key) if key else None
+
+    def _key(self, subject: str, aspect: str) -> Optional[Tuple[str, str]]:
+        alias = self.aliases.get(subject)
+        if alias is not None:
+            if (alias, aspect) in self._latest:
+                return (alias, aspect)
+            if aspect in self.PER_GENERATION:
+                return None
+        return (subject, aspect)
+
+    def get(self, subject: str, aspect: str, default: Any = None) -> Any:
+        record = self.record(subject, aspect)
+        if record is None:
+            return default
+        return (record.get("destination") or {}).get("value")
+
+    def has(self, subject: str, aspect: str) -> bool:
+        return self.record(subject, aspect) is not None
+
+    def record(self, subject: str, aspect: str) -> Optional[Dict[str, Any]]:
+        key = self._key(subject, aspect)
+        return self._latest.get(key) if key else None
+
+    def subjects(self, aspect: str) -> Dict[str, Any]:
+        return {s: self.get(s, aspect) for (s, a) in self._latest if a == aspect}
+
+
+def _op(op_id: str, kind: str, phase: str, title: str, **fields: Any) -> Dict[str, Any]:
+    op = {
+        "op_id": op_id,
+        "kind": kind,
+        "phase": phase,
+        "title": title,
+        "source_keys": [],
+        "source_label": None,
+        "destination": {},
+        "destination_label": None,
+        "before": None,
+        "after": None,
+        "requires": None,
+        "disposition": contract.EXECUTE,
+        "depends_on": [],
+        "status": READY,
+        "blockers": [],
+        "warnings": [],
+        "irreversible": [],
+        "choices": [],
+        "choice": None,
+        "choice_aspect": None,
+        "editable": False,
+        "included": True,
+        "attestation": None,
+    }
+    op.update(fields)
+    return op
+
+
+def _block(op: Dict[str, Any], status: str, reason: str) -> None:
+    order = {READY: 0, NOOP: 0, DEFERRED: 1, NEEDS_DECISION: 2, BLOCKED: 3}
+    if order.get(status, 0) >= order.get(op["status"], 0):
+        op["status"] = status
+    op["blockers"].append(reason)
+
+
+def _tag_key(name: str) -> str:
+    return re.sub(r"[\s_\-]+", "", str(name).casefold())
+
+
+def fingerprint(op: Dict[str, Any]) -> str:
+    return contract.payload_hash(
+        {
+            k: op.get(k)
+            for k in (
+                "op_id",
+                "kind",
+                "source_hashes",
+                "destination",
+                "before",
+                "after",
+                "depends_on",
+                "attestation",
+                "items",
+            )
+        }
+    )
+
+
+_GENERATION = re.compile(r"^gen(\d+)\|(.+)$")
+PRIORITY_LEVELS = ("critical", "high", "medium", "low")
+
+
+def organization_of(op: Dict[str, Any]) -> Dict[str, Any]:
+    """The organizational facts an approval also covers (empty when none are set)."""
+
+    organization = {
+        "assignment": op.get("assignment"),
+        "wave": op.get("wave"),
+        "priority": (op.get("priority") or {}).get("level"),
+    }
+    return {k: v for k, v in organization.items() if v}
+
+
+def generation_id(base: str, generation: int) -> str:
+    """Task ID of a superseding generation (base operation IDs never start with 'gen')."""
+
+    return base if generation <= 1 else f"gen{generation}|{base}"
+
+
+def split_generation(task_id: str) -> Tuple[str, int]:
+    match = _GENERATION.match(task_id)
+    return (match.group(2), int(match.group(1))) if match else (task_id, 1)
+
+
+def latest_applied(chain: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The newest applied task of a generation chain (oldest first), or None.
+
+    Unfinished later generations are skipped; a later reversal ends the search.
+    """
+
+    for task in reversed(chain):
+        status = task.get("status")
+        if status == contract.APPLIED:
+            return task
+        if status == contract.REVERSED:
+            return None
+    return None
+
+
+def _rewrite_refs(value: Any, mapping: Dict[str, str]) -> Any:
+    if isinstance(value, dict) and set(value) == {"op"}:
+        return {"op": mapping.get(value["op"], value["op"])}
+    if isinstance(value, dict):
+        return {k: _rewrite_refs(v, mapping) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_rewrite_refs(v, mapping) for v in value]
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Source views
+# ---------------------------------------------------------------------------
+def canonical_assets(
+    objects: List[Dict[str, Any]], relationships
+) -> List[Dict[str, Any]]:
+    """One record per physical asset; Unified Catalog twins attached as ``_twins``."""
+
+    by_key = {o["object_key"]: o for o in objects}
+    twins: Dict[str, List[Dict[str, Any]]] = {}
+    merged = set()
+    for rel in relationships:
+        if (
+            rel["relation"] == "same_as"
+            and rel["to_key"] in by_key
+            and rel["from_key"] in by_key
+        ):
+            twins.setdefault(rel["to_key"], []).append(by_key[rel["from_key"]])
+            merged.add(rel["from_key"])
+    result = []
+    for obj in objects:
+        if (
+            obj["object_type"] in ("asset", "data_asset")
+            and obj["object_key"] not in merged
+        ):
+            record = dict(obj)
+            record["_twins"] = twins.get(obj["object_key"], [])
+            result.append(record)
+    return result
+
+
+def _description_of(obj: Dict[str, Any]) -> Optional[str]:
+    payload = obj.get("payload") or {}
+    attributes = payload.get("attributes") or {}
+    for value in (
+        attributes.get("userDescription"),
+        attributes.get("description"),
+        payload.get("description"),
+    ):
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def source_label_of(obj: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """``(global label ID, local label value)`` recorded on a source asset.
+
+    A label is global only when it carries a GUID; anything else (for example
+    an SQL-local classification label) is local and never interpreted as an
+    Information Protection label (AC-28.1).
+    """
+
+    payload = obj.get("payload") or {}
+    for container in (payload, payload.get("attributes") or {}):
+        for key in ("sensitivityLabelId", "sensitivityLabel", "labelId"):
+            value = container.get(key)
+            if isinstance(value, dict):
+                value = value.get("id") or value.get("labelId") or value.get("name")
+            if isinstance(value, str) and value.strip():
+                return (value, None) if _GUID.match(value) else (None, value)
+    return None, None
+
+
+class Planner:
+    """Builds the plan from state, matches and destination reads."""
+
+    def __init__(
+        self,
+        state: contract.MigrationState,
+        snapshot_id: str,
+        fabric: FabricAdapter,
+        matches: List[Dict[str, Any]],
+        aliases: Optional[Dict[str, str]] = None,
+    ):
+        self.state = state
+        self.snapshot_id = snapshot_id
+        self.fabric = fabric
+        self.matches = matches
+        self.decisions = Decisions(state, aliases)
+        self.objects = state.records("source_objects", snapshot_id=snapshot_id)
+        self.by_key = {o["object_key"]: o for o in self.objects}
+        self.relationships = state.records("relationships", snapshot_id=snapshot_id)
+        self.assets = {
+            a["object_key"]: a
+            for a in canonical_assets(self.objects, self.relationships)
+        }
+        self.ops: List[Dict[str, Any]] = []
+        self.deferred: Dict[str, Dict[str, Any]] = {}
+        self._reads: Dict[str, Any] = {}
+        self.tasks = {t["task_id"]: t for t in state.records("tasks")}
+        # Generations of each operation: the original, then superseding ones.
+        self.chains: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+        for task in self.tasks.values():
+            base, generation = split_generation(task["task_id"])
+            self.chains.setdefault(base, []).append((generation, task))
+        for chain in self.chains.values():
+            chain.sort(key=lambda entry: entry[0])
+
+    def _latest_task(self, base: str) -> Optional[Dict[str, Any]]:
+        chain = self.chains.get(base)
+        return chain[-1][1] if chain else None
+
+    def _latest_applied_task(self, base: str) -> Optional[Dict[str, Any]]:
+        """The generation whose effect is in place: later unfinished generations
+        (pending, blocked, failed) do not hide it; a later reversal does."""
+
+        return latest_applied([task for _, task in self.chains.get(base, [])])
+
+    def _applied_id(self, op_id: str) -> Optional[str]:
+        """The destination identity an already applied operation produced."""
+
+        task = self._latest_applied_task(op_id) or {}
+        return (task.get("result") or {}).get("id")
+
+    def _applied_after(self, op_id: str) -> Optional[Any]:
+        """The value the latest applied generation of an operation wrote, if any."""
+
+        task = self._latest_applied_task(op_id)
+        if task is None:
+            return None
+        return (dispatch_record(task) or {}).get("after")
+
+    def _workspace_label(self, workspace_id: str) -> str:
+        name, _ = self._read(
+            f"ws_name|{workspace_id}", lambda: self.fabric.workspace_name(workspace_id)
+        )
+        return f"'{name}'" if name else str(workspace_id)
+
+    # -- helpers ------------------------------------------------------------
+    def _read(self, key: str, fn):
+        if key not in self._reads:
+            try:
+                self._reads[key] = (fn(), None)
+            except (FabricOperationError, Unverifiable) as exc:
+                self._reads[key] = (None, exc)
+        return self._reads[key]
+
+    def _defer(self, capability: str, reason: str, count: int = 1) -> None:
+        entry = self.deferred.setdefault(
+            capability, {"capability": capability, "count": 0, "reason": reason}
+        )
+        entry["count"] += count
+
+    def _apply_edits(self, op: Dict[str, Any]) -> None:
+        include = self.decisions.get(op["op_id"], "include")
+        if include is False:
+            op["included"] = False
+        elif include is True:
+            op["included"] = True
+        attest = self.decisions.record(op["op_id"], "attest")
+        if attest is not None and self.decisions.get(op["op_id"], "attest"):
+            op["attestation"] = {
+                "actor": (attest.get("provenance") or {}).get("actor"),
+                "at": (attest.get("provenance") or {}).get("decided_at"),
+            }
+
+    def _asset_views(self, asset_key: str) -> List[Dict[str, Any]]:
+        asset = self.assets.get(asset_key) or self.by_key.get(asset_key)
+        return [asset] + list(asset.get("_twins", [])) if asset else []
+
+    def _related(self, keys: List[str], relation: str) -> List[str]:
+        keys = set(keys)
+        return [
+            r["to_key"]
+            for r in self.relationships
+            if r["from_key"] in keys and r["relation"] == relation
+        ]
+
+    # -- build ------------------------------------------------------------------
+    def build(self) -> Dict[str, Any]:
+        domain_ops = self._plan_domains()
+        item_matches = [m for m in self.matches if m["status"] == MATCHED]
+        workspace_ops = self._plan_workspace_domains(item_matches, domain_ops)
+        self._plan_descriptions(item_matches)
+        self._plan_tags(item_matches, workspace_ops)
+        self._plan_labels(item_matches)
+        from sempy_labs.migration._purview_to_fabric._landing import LandingPlanner
+
+        LandingPlanner(
+            self,
+            self.matches,
+            ((self.state.migration or {}).get("destination") or {}).get("workspace_id"),
+        ).build()
+        self._plan_deferred()
+        self._supersede()
+        self._apply_organization()
+        self._propagate_dependencies()
+        for op in self.ops:
+            op["core_fingerprint"] = fingerprint(op)
+            organization = organization_of(op)
+            # Assignment, wave and priority changes need a fresh approval (AC-44.3,
+            # AC-52.5, AC-53.5) but never make applied work look superseded.
+            op["fingerprint"] = (
+                contract.payload_hash(
+                    {"core": op["core_fingerprint"], "organization": organization}
+                )
+                if organization
+                else op["core_fingerprint"]
+            )
+        included = [op["fingerprint"] for op in self.ops if op["included"]]
+        return {
+            "operations": self.ops,
+            "deferred": sorted(self.deferred.values(), key=lambda d: d["capability"]),
+            "fingerprint": contract.payload_hash(included),
+        }
+
+    # -- domains (FR-19, FR-20) ----------------------------------------------------
+    def _plan_domains(self) -> Dict[str, Dict[str, Any]]:
+        sources = [o for o in self.objects if o["object_type"] == "governance_domain"]
+        by_id = {o["source_id"]: o for o in sources}
+
+        def depth(obj, seen=()):
+            parent = (obj.get("payload") or {}).get("parentId")
+            if not parent or parent not in by_id or parent in seen:
+                return 1
+            return 1 + depth(by_id[parent], seen + (obj["source_id"],))
+
+        fabric_domains, error = self._read("domains", self.fabric.list_domains)
+        existing: Dict[str, List[Dict[str, Any]]] = {}
+        for domain in fabric_domains or []:
+            existing.setdefault(
+                str(domain.get("displayName") or "").casefold(), []
+            ).append(domain)
+        ops: Dict[str, Dict[str, Any]] = {}
+        seen_names: Dict[Tuple[str, str], str] = {}
+        for obj in sorted(sources, key=lambda o: (depth(o), o.get("name") or "")):
+            payload = obj.get("payload") or {}
+            op_id = f"domain|{obj['object_key']}"
+            name = self.decisions.get(op_id, "value") or obj.get("name") or ""
+            description = payload.get("description") or None
+            if self.decisions.get(op_id, "description") is not None:
+                description = self.decisions.get(op_id, "description") or None
+            level = depth(obj)
+            parent_obj = by_id.get(payload.get("parentId"))
+            op = _op(
+                op_id,
+                "create_domain",
+                PHASE_DEFINITIONS,
+                f"Domain '{name}'",
+                source_keys=[obj["object_key"]],
+                source_hashes=[obj["payload_hash"]],
+                source_label=obj.get("name"),
+                destination={"name": name, "parent": None},
+                destination_label=name,
+                after={"name": name, "description": description},
+                requires="Fabric administrator",
+                editable=True,
+                warnings=[
+                    "Owners and contacts stay preserved in the migration state; no domain "
+                    "administrator or contributor role is granted."
+                ],
+            )
+            self._apply_edits(op)
+            ops[obj["source_id"]] = op
+            self.ops.append(op)
+            if error is not None:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"Fabric domains could not be read ({getattr(error, 'kind', 'unverifiable')}).",
+                )
+                continue
+            applied = self._applied_id(op_id)
+            if applied:
+                op["status"] = DONE
+                op["destination"] = {"domain_id": applied, "name": name}
+                continue
+            matches = existing.get(name.casefold(), [])
+            choice = self.decisions.get(op_id, "reuse")
+            chosen = next((m for m in matches if m["id"] == choice), None)
+            if matches:
+                op["choices"] = [
+                    {
+                        "value": m["id"],
+                        "label": f"Reuse existing domain '{m.get('displayName')}' ({m['id']})",
+                    }
+                    for m in matches
+                ] + [{"value": "defer", "label": "Keep preserved (defer)"}]
+                op["choice"] = choice
+                op["choice_aspect"] = "reuse"
+            if chosen is not None:
+                op.update(
+                    kind="reuse_domain",
+                    requires=None,
+                    destination={
+                        "domain_id": chosen["id"],
+                        "name": chosen.get("displayName"),
+                    },
+                    before={
+                        "name": chosen.get("displayName"),
+                        "description": chosen.get("description"),
+                    },
+                )
+                op["after"] = dict(op["before"])
+                warning = self._reuse_hierarchy_warning(
+                    chosen, parent_obj, ops, fabric_domains or []
+                )
+                if warning:
+                    op["warnings"].append(warning)
+                self._plan_domain_description(op, obj, chosen, description)
+                continue
+            if matches and choice == "defer":
+                _block(op, DEFERRED, "Deferred by decision.")
+                continue
+            if matches:
+                _block(
+                    op,
+                    NEEDS_DECISION,
+                    f"A Fabric domain named '{name}' already exists; choose to reuse it, "
+                    "rename this domain or defer.",
+                )
+            hierarchy = self.decisions.get(op_id, "hierarchy")
+            if level > 2:
+                op["choices"] = [
+                    {
+                        "value": "flatten",
+                        "label": "Create under the top-level ancestor",
+                    },
+                    {"value": "defer", "label": "Keep preserved (defer)"},
+                ]
+                op["choice"] = hierarchy
+                op["choice_aspect"] = "hierarchy"
+                if hierarchy == "defer":
+                    _block(op, DEFERRED, "Deferred by decision.")
+                elif hierarchy != "flatten":
+                    _block(
+                        op,
+                        NEEDS_DECISION,
+                        f"Purview hierarchy depth {level} exceeds Fabric's domain + subdomain; "
+                        "choose to flatten or defer.",
+                    )
+                ancestor = obj
+                while (ancestor.get("payload") or {}).get("parentId") in by_id:
+                    ancestor = by_id[(ancestor.get("payload") or {}).get("parentId")]
+                parent_obj = ancestor
+            if parent_obj is not None and parent_obj is not obj:
+                parent_op = ops.get(parent_obj["source_id"])
+                if parent_op is not None:
+                    op["depends_on"] = [parent_op["op_id"]]
+                    op["destination"]["parent"] = {"op": parent_op["op_id"]}
+            if len(name) > DOMAIN_NAME_LIMIT:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"The name has {len(name)} characters; Fabric allows {DOMAIN_NAME_LIMIT}. "
+                    "Edit the name or defer; it is never truncated.",
+                )
+            if not name.strip():
+                _block(op, BLOCKED, "The domain name is empty.")
+            if description and len(description) > DESCRIPTION_LIMIT:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"The description has {len(description)} characters; Fabric allows "
+                    f"{DESCRIPTION_LIMIT}. Supply a shorter value or defer the description.",
+                )
+            scope_key = (str(op["destination"]["parent"]), name.casefold())
+            if scope_key in seen_names:
+                _block(
+                    op,
+                    NEEDS_DECISION,
+                    f"Another source domain is also named '{name}'; rename one.",
+                )
+            seen_names[scope_key] = op_id
+        return ops
+
+    @staticmethod
+    def _reuse_hierarchy_warning(chosen, parent_obj, ops, fabric_domains):
+        """Explain when a reused domain's Fabric parent differs from the Purview shape (AC-20.3)."""
+
+        names = {d.get("id"): d.get("displayName") for d in fabric_domains}
+        actual = chosen.get("parentDomainId") or None
+        parent_op = ops.get(parent_obj["source_id"]) if parent_obj else None
+        if parent_obj is None:
+            expected, expected_label = None, "no parent"
+        elif parent_op is not None and parent_op["kind"] == "reuse_domain":
+            expected = parent_op["destination"].get("domain_id")
+            expected_label = f"'{names.get(expected, expected)}'"
+        else:
+            expected, expected_label = (
+                "new",
+                f"the new domain '{parent_obj.get('name')}'",
+            )
+        if actual == expected:
+            return None
+        where = f"under '{names.get(actual, actual)}'" if actual else "at the top level"
+        return (
+            f"The reused Fabric domain sits {where}, while Purview places it under "
+            f"{expected_label}. Reuse keeps the Fabric hierarchy unchanged."
+        )
+
+    def _plan_domain_description(self, domain_op, obj, existing, description) -> None:
+        """Reusing a domain changes nothing unless a description update is approved (AC-19.2)."""
+
+        if not description or (existing.get("description") or "") == description:
+            return
+        op_id = f"domain_description|{obj['object_key']}"
+        op = _op(
+            op_id,
+            "set_domain_description",
+            PHASE_DEFINITIONS,
+            f"Description of domain '{existing.get('displayName')}'",
+            source_keys=[obj["object_key"]],
+            source_hashes=[obj["payload_hash"]],
+            source_label=obj.get("name"),
+            destination={"domain": {"op": domain_op["op_id"]}},
+            destination_label=existing.get("displayName"),
+            before=existing.get("description"),
+            after=description,
+            requires="Fabric administrator or domain administrator",
+            depends_on=[domain_op["op_id"]],
+            included=False,
+        )
+        self._apply_edits(op)
+        if len(description) > DESCRIPTION_LIMIT:
+            _block(
+                op, BLOCKED, f"The description exceeds {DESCRIPTION_LIMIT} characters."
+            )
+        self.ops.append(op)
+
+    # -- workspace -> domain (FR-25) ------------------------------------------------------
+    def _asset_domains(self, asset_key: str) -> List[str]:
+        # Unified Catalog data assets carry no domain of their own: an asset belongs
+        # to the governance domains of the data products that include it.
+        keys = [v["object_key"] for v in self._asset_views(asset_key)]
+        products = self._related(keys, "related_data_product")
+        return sorted(set(self._related(keys + products, "in_domain")))
+
+    def _plan_workspace_domains(self, matches, domain_ops) -> Dict[str, Dict[str, Any]]:
+        domain_op_by_key = {op["source_keys"][0]: op for op in domain_ops.values()}
+        by_workspace: Dict[str, List[Dict[str, Any]]] = {}
+        for match in matches:
+            by_workspace.setdefault(match["item"]["workspaceId"], []).append(match)
+        ops: Dict[str, Dict[str, Any]] = {}
+        for workspace_id, members in sorted(by_workspace.items()):
+            domains = sorted(
+                {d for m in members for d in self._asset_domains(m["source_key"])}
+            )
+            if not domains:
+                continue
+            op_id = f"workspace_domain|{workspace_id}"
+            choice = self.decisions.get(op_id, "domain")
+            target = (
+                domains[0]
+                if len(domains) == 1
+                else (choice if choice in domains else None)
+            )
+            workspace_label = self._workspace_label(workspace_id)
+            op = _op(
+                op_id,
+                "assign_workspace_domain",
+                PHASE_ASSOCIATIONS,
+                f"Assign workspace {workspace_label} to a domain",
+                source_keys=sorted(m["source_key"] for m in members),
+                source_label=", ".join(sorted({str(m["name"]) for m in members})),
+                source_hashes=sorted(
+                    self.by_key[m["source_key"]]["payload_hash"]
+                    for m in members
+                    if m["source_key"] in self.by_key
+                ),
+                destination={"workspace_id": workspace_id, "domain": None},
+                destination_label=f"Workspace {workspace_label}",
+                requires="Fabric administrator or administrator of the target domain",
+            )
+            self._apply_edits(op)
+            ops[workspace_id] = op
+            self.ops.append(op)
+            if len(domains) > 1:
+                op["choices"] = [
+                    {"value": d, "label": (self.by_key.get(d) or {}).get("name") or d}
+                    for d in domains
+                ]
+                op["choice"] = choice
+                op["choice_aspect"] = "domain"
+                if target is None:
+                    _block(
+                        op,
+                        NEEDS_DECISION,
+                        f"Items in this workspace belong to {len(domains)} different source domains; "
+                        "no domain is chosen automatically.",
+                    )
+                    continue
+            domain_op = domain_op_by_key.get(target)
+            if domain_op is None:
+                _block(op, BLOCKED, "The source domain is not part of the inventory.")
+                continue
+            op["depends_on"] = [domain_op["op_id"]]
+            op["destination"]["domain"] = {"op": domain_op["op_id"]}
+            op["destination_label"] = (
+                f"Workspace {workspace_label} → domain '{domain_op['destination_label']}'"
+            )
+            op["after"] = {"domain": domain_op["destination_label"]}
+            before, error = self._read(
+                f"ws_domain|{workspace_id}",
+                lambda: self.fabric.get_workspace_domain(workspace_id),
+            )
+            op["before"] = {"domain_id": before} if error is None else None
+            uncertain = []
+            if error is not None:
+                uncertain.append("the workspace's current domain")
+            elif before and before == domain_op["destination"].get("domain_id"):
+                op["status"] = NOOP
+                continue
+            op["irreversible"].append(
+                "The prior assignment is recorded for undo; moving a workspace can change "
+                "which domain tags and default label apply."
+            )
+            items, items_error = self._read(
+                f"ws_items|{workspace_id}",
+                lambda: self.fabric.list_workspace_items(workspace_id),
+            )
+            migrated = {m["item"]["id"] for m in members}
+            if items_error is not None:
+                uncertain.append("the workspace's other items")
+            else:
+                # A lakehouse's (or mirrored database's) SQL analytics endpoint is a
+                # separate item with the same name; it is part of its parent, not an
+                # unrelated item (seen live).
+                parents = {
+                    str(i.get("displayName")) for i in items if i.get("id") in migrated
+                }
+                others = [
+                    i
+                    for i in items
+                    if i.get("id") not in migrated
+                    and not (
+                        i.get("type") == "SQLEndpoint"
+                        and str(i.get("displayName")) in parents
+                    )
+                ]
+                if others:
+                    names = ", ".join(
+                        f"{i.get('displayName')} ({i.get('type')})" for i in others[:10]
+                    )
+                    more = f" and {len(others) - 10} more" if len(others) > 10 else ""
+                    op["warnings"].append(
+                        f"The whole workspace moves: {len(others)} item(s) outside the migrated "
+                        f"subset move too ({names}{more})."
+                    )
+                scoped = self._domain_scoped_tags(items or [])
+                if scoped is None:
+                    uncertain.append("domain-scoped tags on its items")
+                elif scoped:
+                    op["warnings"].append(
+                        f"{len(scoped)} domain-scoped tag assignment(s) stay applied but may not "
+                        "be available for reapplication in the new domain."
+                    )
+            if domain_op["kind"] == "reuse_domain":
+                label, label_error = self._read(
+                    f"default_label|{domain_op['destination']['domain_id']}",
+                    lambda: self.fabric.get_domain_default_label(
+                        domain_op["destination"]["domain_id"]
+                    ),
+                )
+                if label_error is not None:
+                    uncertain.append("the target domain's default sensitivity label")
+                elif label:
+                    op["warnings"].append(
+                        f"The target domain's default label {label} applies to new items and to "
+                        "existing items when they are next updated and saved; the move itself "
+                        "does not relabel every item."
+                    )
+            if uncertain:
+                op["warnings"].append(
+                    "Unverified effects: " + ", ".join(uncertain) + "."
+                )
+                if op["attestation"] is None:
+                    _block(
+                        op,
+                        BLOCKED,
+                        "Effects of this move cannot be verified; an authorized reviewer must "
+                        "verify them and record the review before it can be approved.",
+                    )
+        return ops
+
+    def _domain_scoped_tags(self, items: List[Dict[str, Any]]) -> Optional[List[str]]:
+        catalog, error = self._read("tags", self.fabric.list_tags)
+        if error is not None:
+            return None
+        scope = {t["id"]: (t.get("scope") or {}) for t in catalog or []}
+        result = []
+        for item in items:
+            if "tags" not in item:
+                return None
+            for tag in item.get("tags") or []:
+                if (scope.get(tag.get("id")) or {}).get("type") == "Domain":
+                    result.append(tag.get("id"))
+        return result
+
+    # -- item descriptions (FR-26) ----------------------------------------------------------
+    def _plan_descriptions(self, matches) -> None:
+        by_item: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for match in matches:
+            if not match["item_level"]:
+                if any(
+                    _description_of(v) for v in self._asset_views(match["source_key"])
+                ):
+                    self._defer(
+                        "Table and column descriptions",
+                        "No supported item-level destination; preserved, never appended to item text.",
+                    )
+                continue
+            by_item.setdefault(
+                (match["item"]["workspaceId"], match["item"]["id"]), []
+            ).append(match)
+        for (workspace_id, item_id), members in sorted(by_item.items()):
+            values = sorted(
+                {
+                    d
+                    for m in members
+                    for d in [self._first_description(m["source_key"])]
+                    if d
+                }
+            )
+            if not values:
+                continue
+            item = members[0]["item"]
+            op_id = f"item_description|{workspace_id}/{item_id}"
+            override = self.decisions.get(op_id, "value")
+            current = item.get("description") or ""
+            after = override if override is not None else values[0]
+            op = _op(
+                op_id,
+                "set_item_description",
+                PHASE_ASSOCIATIONS,
+                f"Description of '{item.get('displayName')}'",
+                source_keys=sorted(m["source_key"] for m in members),
+                source_hashes=sorted(
+                    self.by_key[m["source_key"]]["payload_hash"] for m in members
+                ),
+                source_label=", ".join(sorted({str(m["name"]) for m in members})),
+                destination={"workspace_id": workspace_id, "item_id": item_id},
+                destination_label=f"{item.get('type')} '{item.get('displayName')}'",
+                before=current,
+                after=after,
+                requires="Contributor (write) permission on the item",
+                editable=True,
+            )
+            self._apply_edits(op)
+            self.ops.append(op)
+            if len(values) > 1 and override is None:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"{len(members)} source assets map to this item with different descriptions; "
+                    "none is applied to the item automatically. Enter the value to use.",
+                )
+                continue
+            if current == after:
+                op["status"] = NOOP
+                continue
+            tool_value = self._applied_after(op_id)
+            if tool_value is not None and current != tool_value:
+                op["warnings"].append(
+                    "The description was changed in Fabric after the migration wrote it; "
+                    "that later change is kept unless you choose to replace it."
+                )
+            # A value the migration itself wrote is tool-owned and can be updated.
+            if current and current != tool_value:
+                overwrite = self.decisions.get(op_id, "overwrite")
+                op["choices"] = [
+                    {"value": "keep", "label": "Keep the existing Fabric description"},
+                    {
+                        "value": "overwrite",
+                        "label": "Replace it with the Purview description",
+                    },
+                ]
+                op["choice"] = "overwrite" if overwrite else "keep"
+                op["choice_aspect"] = "overwrite"
+                if not overwrite:
+                    op["status"] = EXCLUDED
+                    op["included"] = False
+                    op["blockers"].append(
+                        "The existing Fabric description is kept unless you choose to replace it."
+                    )
+            if len(after) > DESCRIPTION_LIMIT:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"The description has {len(after)} characters; Fabric allows {DESCRIPTION_LIMIT}. "
+                    "Edit it or exclude it; it is never truncated.",
+                )
+
+    def _first_description(self, asset_key: str) -> Optional[str]:
+        for view in self._asset_views(asset_key):
+            value = _description_of(view)
+            if value:
+                return value
+        return None
+
+    # -- tags (FR-29, FR-49) -----------------------------------------------------------------
+    def _plan_tags(self, matches, workspace_ops) -> None:
+        wanted: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        names: Dict[str, str] = {}
+        for match in matches:
+            keys = [v["object_key"] for v in self._asset_views(match["source_key"])]
+            tags = [k.split(":", 2)[2] for k in self._related(keys, "tagged")]
+            if not tags:
+                continue
+            if not match["item_level"]:
+                self._defer(
+                    "Table and column tag assignments",
+                    "Fabric tags apply to items, not tables or columns; preserved.",
+                    len(tags),
+                )
+                continue
+            entry = wanted.setdefault(
+                (match["item"]["workspaceId"], match["item"]["id"]),
+                {"item": match["item"], "tags": set(), "sources": set()},
+            )
+            entry["tags"].update(tags)
+            entry["sources"].add(match["source_key"])
+            for tag in tags:
+                names.setdefault(tag.casefold(), tag)
+        if not wanted:
+            return
+        catalog, error = self._read("tags", self.fabric.list_tags)
+        existing: Dict[str, List[Dict[str, Any]]] = {}
+        for tag in catalog or []:
+            existing.setdefault(
+                str(tag.get("displayName") or "").casefold(), []
+            ).append(tag)
+        creates = 0
+        tag_ops: Dict[str, Dict[str, Any]] = {}
+        for folded, name in sorted(names.items()):
+            op_id = f"tag|{folded}"
+            op = _op(
+                op_id,
+                "create_tag",
+                PHASE_DEFINITIONS,
+                f"Tag '{name}'",
+                source_keys=[f"data_map:asset_tag:{name}"],
+                source_label=name,
+                destination={"name": name, "scope": {"type": "Tenant"}},
+                destination_label=f"Tenant tag '{name}'",
+                after={"name": name, "scope": "Tenant"},
+                requires="Fabric administrator (tenant tags) or domain administrator (domain tags)",
+            )
+            self._apply_edits(op)
+            tag_ops[folded] = op
+            self.ops.append(op)
+            if error is not None:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"Fabric tags could not be read ({getattr(error, 'kind', 'unverifiable')}).",
+                )
+                continue
+            applied = self._applied_id(op_id)
+            if applied:
+                op["status"] = DONE
+                # A reused tag keeps its own scope; read it back by identity.
+                known = next((t for t in catalog or [] if t.get("id") == applied), None)
+                op["destination"] = {
+                    "tag_id": applied,
+                    "name": name,
+                    "scope": (known or {}).get("scope") or {"type": "Tenant"},
+                }
+                continue
+            if len(name) > TAG_NAME_LIMIT or not _TAG_NAME.match(name):
+                _block(
+                    op,
+                    BLOCKED,
+                    f"'{name}' is not a valid Fabric tag name (up to {TAG_NAME_LIMIT} characters, "
+                    "letters or digits required, no leading space); it is never truncated.",
+                )
+                continue
+            matches_ = existing.get(folded, [])
+            choice = self.decisions.get(op_id, "reuse")
+            # Purview tag names cannot contain spaces ("Supply_Chain"), so a Fabric tag
+            # that differs only in separators ("Supply Chain") is offered for explicit
+            # reuse instead of silently creating a near-duplicate (AC-49.1).
+            similar = (
+                []
+                if matches_
+                else [
+                    t
+                    for key, tags in existing.items()
+                    if _tag_key(key) == _tag_key(folded)
+                    for t in tags
+                ]
+            )
+            if similar:
+                op["choices"] = [
+                    {
+                        "value": t["id"],
+                        "label": f"Reuse {self._scope_label(t)} tag '{t.get('displayName')}' ({t['id']})",
+                    }
+                    for t in similar
+                ] + [{"value": "create", "label": f"Create a new tag '{name}'"}]
+                op["choice"], op["choice_aspect"] = choice, "reuse"
+                if choice is None:
+                    names_ = ", ".join(f"'{t.get('displayName')}'" for t in similar)
+                    _block(
+                        op,
+                        NEEDS_DECISION,
+                        f"Fabric already has {names_}, which differs from '{name}' only in "
+                        "spaces, hyphens or underscores; choose to reuse it or create a new tag.",
+                    )
+                    continue
+                matches_ = [t for t in similar if t["id"] == choice]
+            if len(matches_) == 1 and choice is None:
+                choice = matches_[0]["id"]
+            chosen = next((t for t in matches_ if t["id"] == choice), None)
+            if matches_ and not similar:
+                op["choices"] = [
+                    {
+                        "value": t["id"],
+                        "label": f"Reuse {self._scope_label(t)} tag '{t.get('displayName')}' ({t['id']})",
+                    }
+                    for t in matches_
+                ]
+                op["choice"] = choice
+                op["choice_aspect"] = "reuse"
+            if chosen is not None:
+                op.update(
+                    kind="reuse_tag",
+                    requires=None,
+                    destination={"tag_id": chosen["id"], "scope": chosen.get("scope")},
+                    destination_label=f"{self._scope_label(chosen).capitalize()} tag '{chosen.get('displayName')}' ({chosen['id']})",
+                    before={"tag_id": chosen["id"]},
+                    after={"tag_id": chosen["id"]},
+                )
+            elif matches_:
+                _block(
+                    op,
+                    NEEDS_DECISION,
+                    f"{len(matches_)} Fabric tags named '{name}' exist in different scopes; choose one.",
+                )
+            else:
+                creates += 1
+                if len(catalog or []) + creates > TENANT_TAG_LIMIT:
+                    _block(
+                        op,
+                        BLOCKED,
+                        f"Creating it would exceed the tenant limit of {TENANT_TAG_LIMIT} tags.",
+                    )
+        for (workspace_id, item_id), entry in sorted(wanted.items()):
+            item = entry["item"]
+            op_id = f"item_tags|{workspace_id}/{item_id}"
+            current = [t.get("id") for t in item.get("tags") or []]
+            tags = sorted(entry["tags"], key=str.casefold)
+            deps = [tag_ops[t.casefold()]["op_id"] for t in tags]
+            op = _op(
+                op_id,
+                "apply_item_tags",
+                PHASE_ASSOCIATIONS,
+                f"Tags on '{item.get('displayName')}'",
+                source_keys=sorted(entry["sources"]),
+                source_hashes=sorted(
+                    self.by_key[k]["payload_hash"] for k in entry["sources"]
+                ),
+                source_label=", ".join(tags),
+                destination={
+                    "workspace_id": workspace_id,
+                    "item_id": item_id,
+                    "item_type": item.get("type"),
+                    "tags": [{"op": d} for d in deps],
+                },
+                destination_label=f"{item.get('type')} '{item.get('displayName')}'",
+                before={"tag_ids": current, "known": "tags" in item},
+                after={"tags": tags},
+                requires="Contributor (write) permission on the item",
+                depends_on=deps,
+            )
+            self._apply_edits(op)
+            self.ops.append(op)
+            if "tags" not in item:
+                _block(
+                    op,
+                    BLOCKED,
+                    "The item's current tags cannot be read, so the 10-tag limit cannot be checked.",
+                )
+                continue
+            resolved = [
+                tag_ops[t.casefold()]["destination"].get("tag_id") for t in tags
+            ]
+            additions = [t for t in resolved if t is None or t not in current]
+            if not additions:
+                op["status"] = NOOP
+                continue
+            if len(current) + len(additions) > TAGS_PER_ITEM:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"The item has {len(current)} tag(s); adding {len(additions)} would exceed "
+                    f"{TAGS_PER_ITEM}. Existing tags are never removed.",
+                )
+            domain_tags = [
+                t
+                for t in tags
+                if (tag_ops[t.casefold()]["destination"].get("scope") or {}).get("type")
+                == "Domain"
+            ]
+            if not domain_tags:
+                continue
+            # Domain tags must be available in the domain the workspace will be in
+            # when the tags are applied: after a planned move, the target domain.
+            move = workspace_ops.get(workspace_id)
+            if (
+                move is not None
+                and move["included"]
+                and move["status"] not in (NOOP, DEFERRED)
+                and (move["destination"].get("domain") or {}).get("op")
+            ):
+                op["depends_on"] = sorted(set(op["depends_on"]) | {move["op_id"]})
+                target_op = self._op_by_id(move["destination"]["domain"]["op"])
+                available = self._planned_domain_lineage(target_op)
+                where = "the domain this workspace is being moved to"
+            else:
+                workspace_domain, ws_error = self._read(
+                    f"ws_domain|{workspace_id}",
+                    lambda: self.fabric.get_workspace_domain(workspace_id),
+                )
+                available = (
+                    None
+                    if ws_error is not None
+                    else self._domain_lineage(workspace_domain)
+                )
+                where = "this item's workspace domain"
+            for tag in domain_tags:
+                scope = tag_ops[tag.casefold()]["destination"].get("scope") or {}
+                if available is None:
+                    _block(
+                        op,
+                        BLOCKED,
+                        f"The workspace's domain cannot be read, so domain tag '{tag}' cannot be checked.",
+                    )
+                elif scope.get("domainId") not in available:
+                    _block(
+                        op,
+                        BLOCKED,
+                        f"Domain tag '{tag}' is not available in {where} (or its parent domain).",
+                    )
+
+    def _op_by_id(self, op_id: str) -> Optional[Dict[str, Any]]:
+        return next((o for o in self.ops if o["op_id"] == op_id), None)
+
+    def _domain_lineage(self, domain_id: Optional[str]) -> set:
+        """A domain and its ancestors: domain tags of each are available in it."""
+
+        domains, _ = self._read("domains", self.fabric.list_domains)
+        parents = {d.get("id"): d.get("parentDomainId") for d in domains or []}
+        lineage: set = set()
+        while domain_id and domain_id not in lineage:
+            lineage.add(domain_id)
+            domain_id = parents.get(domain_id)
+        return lineage
+
+    def _planned_domain_lineage(self, domain_op: Optional[Dict[str, Any]]) -> set:
+        """Lineage of the domain a domain operation creates or reuses.
+
+        A domain the tool has yet to create has no tags of its own; only its
+        existing ancestors' tags are available in it.
+        """
+
+        if domain_op is None:
+            return set()
+        destination = domain_op["destination"]
+        if destination.get("domain_id"):
+            return self._domain_lineage(destination["domain_id"])
+        parent = destination.get("parent")
+        if isinstance(parent, dict) and parent.get("op"):
+            return self._planned_domain_lineage(self._op_by_id(parent["op"]))
+        return self._domain_lineage(parent) if parent else set()
+
+    @staticmethod
+    def _scope_label(tag: Dict[str, Any]) -> str:
+        scope = tag.get("scope") or {}
+        if scope.get("type") == "Domain":
+            return f"domain ({scope.get('domainId')})"
+        return "tenant"
+
+    # -- sensitivity labels (FR-27, FR-28) ---------------------------------------------------
+    def _plan_labels(self, matches) -> None:
+        by_item: Dict[Tuple[str, str], List[Tuple[Dict[str, Any], str]]] = {}
+        for match in matches:
+            views = self._asset_views(match["source_key"])
+            for view in views:
+                label, local = source_label_of(view)
+                if local:
+                    self._defer(
+                        "Local (non-global) sensitivity classifications",
+                        "Not an Information Protection label; preserved, never assigned.",
+                    )
+                if label and match["item_level"]:
+                    by_item.setdefault(
+                        (match["item"]["workspaceId"], match["item"]["id"]), []
+                    ).append((match, label))
+                elif label:
+                    self._defer(
+                        "Table and column sensitivity labels",
+                        "No exact item-equivalent assignment; never rolled up to the item.",
+                    )
+            columns = [
+                k for k in self._related([v["object_key"] for v in views], "has_column")
+            ]
+            if any(
+                source_label_of(self.by_key[c])[0] for c in columns if c in self.by_key
+            ):
+                self._defer(
+                    "Table and column sensitivity labels",
+                    "No exact item-equivalent assignment; never rolled up to the item.",
+                )
+        if not by_item:
+            return
+        labels, labels_error = self._read("labels", self.fabric.list_labels)
+        priority = {str(lab["id"]).lower(): lab.get("priority") for lab in labels or []}
+        for (workspace_id, item_id), entries in sorted(by_item.items()):
+            match = entries[0][0]
+            item = match["item"]
+            targets = sorted({label.lower() for _, label in entries})
+            op_id = f"item_label|{workspace_id}/{item_id}"
+            op = _op(
+                op_id,
+                "set_item_label",
+                PHASE_ASSOCIATIONS,
+                f"Sensitivity label on '{item.get('displayName')}'",
+                source_keys=sorted({m["source_key"] for m, _ in entries}),
+                source_hashes=sorted(
+                    {self.by_key[m["source_key"]]["payload_hash"] for m, _ in entries}
+                ),
+                source_label=", ".join(targets),
+                destination={
+                    "workspace_id": workspace_id,
+                    "item_id": item_id,
+                    "item_type": item.get("type"),
+                },
+                destination_label=f"{item.get('type')} '{item.get('displayName')}'",
+                after={"label_id": targets[0]},
+                requires="Fabric administrator with usage rights for the label (user identity)",
+            )
+            self._apply_edits(op)
+            self.ops.append(op)
+            if str(item.get("type") or "").lower() in _PROPAGATING_TYPES:
+                op["irreversible"].append(
+                    "The label also applies to automatically generated related items (for example "
+                    "the SQL analytics endpoint or default semantic model); removing it later does "
+                    "not necessarily remove it from them."
+                )
+            if len(targets) > 1:
+                _block(
+                    op,
+                    BLOCKED,
+                    "Source assets mapped to this item carry different labels.",
+                )
+                continue
+            if self.fabric.is_service_principal():
+                _block(
+                    op,
+                    BLOCKED,
+                    "Label assignment requires a user identity; it is not attempted as a service principal.",
+                )
+            current, current_error = self._read(
+                f"label|{workspace_id}/{item_id}",
+                lambda: self.fabric.get_item_label(workspace_id, item_id),
+            )
+            op["before"] = {"label_id": current} if current_error is None else None
+            if labels_error is None and targets[0] not in priority:
+                _block(
+                    op, BLOCKED, "The label is not a sensitivity label of this tenant."
+                )
+                continue
+            if current_error is None and current and current.lower() == targets[0]:
+                op["status"] = NOOP
+                continue
+            unverified = []
+            if labels_error is not None:
+                unverified.append(
+                    "the label exists in this tenant and your label policy"
+                )
+            if current_error is not None:
+                unverified.append("the item's current label")
+            elif current:
+                old, new = priority.get(current.lower()), priority.get(targets[0])
+                if old is None or new is None or new <= old:
+                    _block(
+                        op,
+                        BLOCKED,
+                        "The item already has a different label whose relative protection is "
+                        "unknown or higher; it is never replaced or downgraded automatically.",
+                    )
+            if unverified:
+                op["warnings"].append("Unverified: " + "; ".join(unverified) + ".")
+                if op["attestation"] is None:
+                    _block(
+                        op,
+                        BLOCKED,
+                        "An authorized reviewer must verify "
+                        + " and ".join(unverified)
+                        + " and record the review before this label can be approved.",
+                    )
+
+    # -- deferred metadata (FR-29) ----------------------------------------------------------------
+    def _plan_deferred(self) -> None:
+        counts: Dict[str, int] = {}
+        for obj in self.objects:
+            counts[obj["object_type"]] = counts.get(obj["object_type"], 0) + 1
+        for object_type, label, reason in (
+            (
+                "glossary_term",
+                "Glossary terms (Data Map)",
+                "No native glossary in this release; never turned into tags.",
+            ),
+            (
+                "term",
+                "Glossary terms (Unified Catalog)",
+                "No native glossary in this release; never turned into tags.",
+            ),
+            (
+                "critical_data_element",
+                "Critical data elements",
+                "Preserved; never turned into tags or terms.",
+            ),
+            (
+                "classification",
+                "Classification definitions",
+                "Preserved; never turned into tags or labels.",
+            ),
+            (
+                "collection",
+                "Collections",
+                "Preserved; no grants or domain substitution.",
+            ),
+            (
+                "policy",
+                "Governance policies",
+                "Preserved; no grants or policy translation.",
+            ),
+            ("objective", "OKRs", "Preserved; no Fabric destination."),
+            ("custom_attribute_template", "Custom attribute templates", "Preserved."),
+            (
+                "glossary_category",
+                "Glossary categories (Data Map)",
+                "No native glossary in this release; never turned into tags.",
+            ),
+            (
+                "lineage_process",
+                "Lineage processes",
+                "Preserved with inputs and outputs; lineage is not migrated.",
+            ),
+            (
+                "data_product",
+                "Data products",
+                "Preserved; no lakehouse, share or domain substitute.",
+            ),
+        ):
+            if counts.get(object_type):
+                self._defer(label, reason, counts[object_type])
+        relation_counts: Dict[str, int] = {}
+        for rel in self.relationships:
+            relation_counts[rel["relation"]] = (
+                relation_counts.get(rel["relation"], 0) + 1
+            )
+        for relation, label, reason in (
+            ("has_term", "Term assignments", "Preserved; no tag stand-in."),
+            ("related_term", "Term assignments", "Preserved; no tag stand-in."),
+            (
+                "classified_as",
+                "Classification assignments",
+                "Preserved; no tag or label stand-in.",
+            ),
+            (
+                "contact",
+                "Owners and contacts",
+                "Preserved; never turned into permissions.",
+            ),
+        ):
+            if relation_counts.get(relation):
+                self._defer(label, reason, relation_counts[relation])
+        endorsed = [
+            o
+            for o in self.objects
+            if o["object_type"] == "data_product"
+            and (o.get("payload") or {}).get("endorsed")
+        ]
+        if endorsed:
+            self._defer(
+                "Data-product endorsement",
+                "Review endorsement of the matched items in Fabric yourself; members are never "
+                "promoted or certified automatically.",
+                len(endorsed),
+            )
+
+    # -- superseding generations (AC-13.2, AC-31.4) -----------------------------------------
+    def _rename(self, mapping: Dict[str, str]) -> None:
+        for op in self.ops:
+            op["op_id"] = mapping.get(op["op_id"], op["op_id"])
+            op["depends_on"] = [mapping.get(d, d) for d in op["depends_on"]]
+            op["destination"] = _rewrite_refs(op["destination"], mapping)
+
+    def _supersede(self) -> None:
+        """Keep each operation on its latest generation; propose a new one for changes.
+
+        Once an operation has been applied (or reversed), a different proposal for
+        the same source and destination is a new, unapproved *superseding*
+        operation with its own history; the earlier record stays as it was.
+        """
+
+        current = {}
+        for op in self.ops:
+            op.setdefault("base_op", op["op_id"])
+            latest = self._latest_task(op["op_id"])
+            if latest is not None and latest["task_id"] != op["op_id"]:
+                current[op["op_id"]] = latest["task_id"]
+        self._rename(current)
+        for op in topological(self.ops):
+            latest = self._latest_task(op["base_op"])
+            if latest is None or op["status"] in (NOOP, DONE):
+                continue
+            status = latest.get("status")
+            if status == contract.APPLIED:
+                applied_fp = next(
+                    (
+                        o.get("core_fingerprint") or o.get("fingerprint")
+                        for o in reversed(latest.get("outcomes") or [])
+                        if o.get("status") == contract.APPLIED
+                    ),
+                    None,
+                )
+                if applied_fp == fingerprint(op):
+                    continue
+            elif status != contract.REVERSED:
+                continue
+            generation = self.chains[op["base_op"]][-1][0] + 1
+            new_id = generation_id(op["base_op"], generation)
+            op["supersedes"] = latest["task_id"]
+            if status == contract.REVERSED:
+                op["warnings"].append(
+                    "The earlier change was reversed; applying it again is new work that needs approval."
+                )
+            else:
+                op["warnings"].append(
+                    "Replaces an earlier applied change, whose record is kept; it needs its own approval."
+                )
+                if effect_present(self.fabric, latest) is False:
+                    op["warnings"].append(
+                        "The earlier change was altered in Fabric after the migration; approving "
+                        "this would replace that later change."
+                    )
+            self._rename({op["op_id"]: new_id})
+
+    # -- assignment, waves and priorities (FR-44, FR-52, FR-53) -------------------------------
+    def _org_record(self, subject: str, aspect: str) -> Optional[Dict[str, Any]]:
+        record = self.decisions.record(subject, aspect)
+        if record is None or (record.get("destination") or {}).get("value") in (
+            None,
+            "",
+            {},
+        ):
+            return None
+        return record
+
+    def _apply_organization(self) -> None:
+        """Attach the recorded assignment, wave and customer priority to each operation.
+
+        None of these grants access or approval (AC-44.4): they organize the work.
+        Missing priority or usage information stays unknown, never inferred (AC-52.3).
+        """
+
+        rank = {level: i for i, level in enumerate(PRIORITY_LEVELS)}
+        for op in self.ops:
+            base = op.get("base_op", op["op_id"])
+            assign = self._org_record(base, "assign")
+            op["assignment"] = (
+                assign["destination"]["value"] if assign else None
+            ) or None
+            op["assignment_history"] = [
+                {
+                    "value": (r.get("destination") or {}).get("value"),
+                    "by": (r.get("provenance") or {}).get("actor"),
+                    "at": (r.get("provenance") or {}).get("decided_at"),
+                }
+                for r in self.decisions.history(base, "assign")
+            ]
+            wave = self._org_record(base, "wave")
+            op["wave"] = wave["destination"]["value"] if wave else None
+            candidates = []
+            for subject, basis in [(base, "operation")] + [
+                (key, "asset") for key in op.get("source_keys") or []
+            ]:
+                record = self._org_record(subject, "priority")
+                if record is None:
+                    continue
+                value = record["destination"]["value"]
+                level = value.get("level") if isinstance(value, dict) else value
+                if level not in rank:
+                    continue
+                candidates.append(
+                    dict(
+                        value if isinstance(value, dict) else {"level": level},
+                        level=level,
+                        basis=(
+                            basis
+                            if basis == "operation"
+                            else f"asset '{(self.by_key.get(subject) or {}).get('name') or subject}'"
+                        ),
+                        by=(record.get("provenance") or {}).get("actor"),
+                        at=(record.get("provenance") or {}).get("decided_at"),
+                    )
+                )
+            # An operation's own priority wins; otherwise its most critical source asset.
+            explicit = [c for c in candidates if c["basis"] == "operation"]
+            op["priority"] = (
+                explicit or sorted(candidates, key=lambda c: rank[c["level"]]) or [None]
+            )[0]
+            # Includes asset-keyed decisions (match, asset priority) the op depends on.
+            subjects = {base, op["op_id"], *(op.get("source_keys") or [])}
+            conflicts = [
+                (aspect, group)
+                for (subject, aspect), group in self.decisions.conflicts.items()
+                if subject in subjects
+            ]
+            for aspect, group in conflicts:
+                who = ", ".join(
+                    sorted(
+                        {str((r.get("provenance") or {}).get("actor")) for r in group}
+                    )
+                )
+                message = (
+                    f"Conflicting changes to '{aspect}' were made from the same earlier state "
+                    f"(by {who}); neither is applied silently. Record the intended value again."
+                )
+                if op["status"] in (DONE, NOOP):
+                    # Completed work stays complete; the conflict only needs a new record.
+                    op["warnings"].append(message)
+                else:
+                    _block(op, NEEDS_DECISION, message)
+
+    # -- dependencies (AC-10.1, AC-16.3) ------------------------------------------------------
+    def _propagate_dependencies(self) -> None:
+        by_id = {op["op_id"]: op for op in self.ops}
+        changed = True
+        while changed:
+            changed = False
+            for op in self.ops:
+                if (
+                    op["status"]
+                    in (BLOCKED, DEFERRED, NEEDS_DECISION, EXCLUDED, NOOP, DONE)
+                    or not op["included"]
+                ):
+                    continue
+                for dep_id in op["depends_on"]:
+                    dep = by_id.get(dep_id)
+                    if dep is None or dep["status"] == DONE:
+                        continue
+                    if not dep["included"] or dep["status"] in (EXCLUDED, DEFERRED):
+                        _block(
+                            op,
+                            DEFERRED,
+                            f"Deferred: its prerequisite '{dep['title']}' is excluded or deferred.",
+                        )
+                        changed = True
+                        break
+                    if dep["status"] in (BLOCKED, NEEDS_DECISION):
+                        _block(
+                            op,
+                            BLOCKED,
+                            f"Waiting for its prerequisite '{dep['title']}' ({dep['status']}).",
+                        )
+                        changed = True
+                        break
+        for op in self.ops:
+            if not op["included"] and op["status"] == READY:
+                op["status"] = EXCLUDED
+
+
+def topological(ops: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Operations ordered so every prerequisite comes first (stable otherwise)."""
+
+    by_id = {op["op_id"]: op for op in ops}
+    ordered, seen = [], set()
+
+    def visit(op, stack=()):
+        if op["op_id"] in seen or op["op_id"] in stack:
+            return
+        for dep in op["depends_on"]:
+            if dep in by_id:
+                visit(by_id[dep], stack + (op["op_id"],))
+        seen.add(op["op_id"])
+        ordered.append(op)
+
+    for op in ops:
+        visit(op)
+    return ordered
