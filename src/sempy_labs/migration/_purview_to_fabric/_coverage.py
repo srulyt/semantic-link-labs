@@ -407,16 +407,24 @@ UNRECOGNIZED_SOURCE = (
 _SOURCE_BY_NAME = {rule[0]: rule for rule in SOURCE_RULES + [UNRECOGNIZED_SOURCE]}
 
 # Normalized asset type (lower-case, non-alphanumerics as "_") -> source.
-# Ordered: the first matching pattern wins, so specific forms come first.
+# Ordered: the first matching pattern wins, so specific forms come first. Fabric and
+# Power BI come first because their scan types embed other products' names
+# (fabric_synapse_notebook, fabric_data_factory_pipeline, ...); vendor names that
+# also appear inside other vendors' types are anchored to the start.
 _SOURCE_PATTERNS: List[Tuple[str, str]] = [
+    (r"^fabric|^ms_fabric|^microsoft_fabric|^onelake|^lakehouse", "Fabric"),
+    (r"^powerbi|^power_bi", "Power BI"),
     (r"^azure_sql_mi|sql_managed_instance", "Azure SQL Managed Instance"),
     (
         r"^azure_synapse_dedicated|sql_dw|dedicated_sql",
         "Azure Dedicated SQL pool (formerly SQL DW)",
     ),
-    (r"^azure_synapse|synapse", "Azure Synapse Analytics (Workspace)"),
+    (r"^azure_synapse|^synapse", "Azure Synapse Analytics (Workspace)"),
     (r"^azure_sql|azure_sql_database", "Azure SQL Database"),
-    (r"^azure_cosmosdb|cosmos", "Azure Cosmos DB for SQL API"),
+    # Only the NoSQL (SQL) API is mirrored; the MongoDB and Cassandra APIs are not.
+    (r"cosmos.*mongo", "MongoDB"),
+    (r"cosmos.*cassandra", "Cassandra"),
+    (r"^azure_cosmosdb|^cosmos", "Azure Cosmos DB for SQL API"),
     (r"^azure_data_explorer|^kusto|data_explorer", "Azure Data Explorer"),
     (r"^azure_data_factory|^adf_|data_factory", "Azure Data Factory"),
     (
@@ -452,7 +460,7 @@ _SOURCE_PATTERNS: List[Tuple[str, str]] = [
         r"^sap_s4|s_4hana|s4hana",
         "SAP S/4HANA",
     ),  # before "hana": S/4HANA is not SAP HANA
-    (r"^sap_hana|hana", "SAP HANA"),
+    (r"^sap_hana|(^|_)hana(_|$)", "SAP HANA"),
     (r"^sap_ecc", "SAP ECC"),
     (r"snowflake", "Snowflake"),
     (r"arc_sql|azure_arc", "SQL Server on Azure-Arc"),
@@ -462,8 +470,6 @@ _SOURCE_PATTERNS: List[Tuple[str, str]] = [
     (r"airflow", "Airflow"),
     (r"dataverse|^dynamics|common_data_service", "Dataverse"),
     (r"erwin", "Erwin"),
-    (r"^powerbi|power_bi", "Power BI"),
-    (r"^fabric|^ms_fabric|onelake|lakehouse", "Fabric"),
     (r"looker", "Looker"),
     (r"qlik", "Qlik Sense"),
     (r"salesforce", "Salesforce"),
@@ -482,9 +488,38 @@ def normalize_type(value: Optional[str]) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(value or "").lower()).strip("_")
 
 
-def source_for_type(asset_type: Optional[str]) -> str:
-    """The spec's Purview source row for an Atlas or Unified Catalog asset type."""
+# Hosts that identify Fabric and Power BI items whatever their asset type is called.
+_HOST_SOURCES = (
+    (re.compile(r"^https?://(app|msit)\.fabric\.microsoft\.com/", re.I), "Fabric"),
+    (
+        re.compile(
+            r"^(https|abfss)://(\w+@)?onelake\.(dfs|blob)\.fabric\.microsoft\.com", re.I
+        ),
+        "Fabric",
+    ),
+    (re.compile(r"^https?://(app|msit)\.powerbi\.com/", re.I), "Power BI"),
+)
 
+
+def source_for_type(
+    asset_type: Optional[str], qualified_name: Optional[str] = None
+) -> str:
+    """The spec's Purview source row for an Atlas or Unified Catalog asset type.
+
+    A Fabric or Power BI qualified name breaks ties: such items are classed as
+    Fabric or Power BI even when their scan type embeds another product's name.
+    """
+
+    by_type = _source_for_type_name(asset_type)
+    if by_type in ("Fabric", "Power BI") or not qualified_name:
+        return by_type
+    for pattern, source in _HOST_SOURCES:
+        if pattern.search(str(qualified_name)):
+            return source
+    return by_type
+
+
+def _source_for_type_name(asset_type: Optional[str]) -> str:
     normalized = normalize_type(asset_type)
     if normalized:
         for pattern, source in _COMPILED_PATTERNS:
@@ -506,7 +541,7 @@ def outcome_for(obj: Dict[str, Any]) -> Dict[str, Any]:
 
     object_type = obj.get("object_type")
     if object_type in ("asset", "data_asset"):
-        source = source_for_type(obj.get("source_type"))
+        source = source_for_type(obj.get("source_type"), obj.get("qualified_name"))
         name, disposition, destination, behavior, stretch = source_rule(source)
         note = behavior
         if is_file_type(obj.get("source_type")) and disposition == EXECUTE:

@@ -109,7 +109,7 @@ def match_assets(
     results = []
     for asset in assets:
         key = asset["object_key"]
-        source = source_for_type(asset.get("source_type"))
+        source = source_for_type(asset.get("source_type"), asset.get("qualified_name"))
         identity = fabric_identity(asset.get("qualified_name"))
         if identity is None:
             for twin in asset.get("_twins", []):

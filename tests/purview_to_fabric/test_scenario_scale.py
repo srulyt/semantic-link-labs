@@ -14,6 +14,7 @@ Timings are printed (run with ``-s``) and recorded with ``record_property``. A
 import math
 import os
 import time
+import gc
 import tracemalloc
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -36,10 +37,12 @@ SIZES = {"1k": 1_000, "10k": 10_001, "50k": 46_999}
 # (skip/top, 100) exactly on one, critical data elements one under. The glossary's
 # limit/offset boundary is covered by the small-page matrix below.
 DEFINITIONS = dict(collections=201, glossary_terms=50, uc_terms=100, cdes=99)
-# Generous bounds: per-object time may at most double from one size to the next,
-# while quadratic work grows it in proportion to the size; per-object peak memory
-# stays under 64 KiB.
-LINEAR_SLACK = 2.0
+# Complexity, not speed: per-object CPU time may grow at most 3x from one size to the
+# next (about 10x more objects), while quadratic work grows it about 7x or more.
+# CPU time after a full collection, best of the repeats, so a loaded machine or a
+# garbage-collection pause cannot fail the bound. Per-object peak memory stays under 64 KiB.
+LINEAR_SLACK = 3.0
+PLAN_REPEATS = 2
 MAX_PEAK_BYTES_PER_OBJECT = 64 * 1024
 MIN_SECONDS = 0.05  # floor for the smallest run, so timer noise cannot fail a bound
 
@@ -66,20 +69,32 @@ class Run:
 
     def plan_once(self) -> Dict[str, Any]:
         if self.plan is None:
-            start = time.perf_counter()
-            self.plan = self.session.plan()
-            self.plan_seconds = time.perf_counter() - start
+            self.plan, self.plan_seconds = _cpu(self.session.plan)
         return self.plan
+
+    def plan_cpu(self) -> float:
+        """Best CPU time of repeated plans (planning changes nothing, so repeats are equal)."""
+
+        self.plan_once()
+        best = min(_cpu(self.session.plan)[1] for _ in range(PLAN_REPEATS))
+        return min(best, self.plan_seconds)
+
+
+def _cpu(fn):
+    gc.collect()
+    start = time.process_time()
+    result = fn()
+    return result, time.process_time() - start
 
 
 def _inventory(estate, **source_options):
     session, http = make_estate_session(estate, **source_options)
     session.connect()
     session.preflight()
-    start = time.perf_counter()
-    snapshot = session.inventory()
-    coverage = session.coverage()
-    return Run(estate, session, http, snapshot, coverage, time.perf_counter() - start)
+    (snapshot, coverage), seconds = _cpu(
+        lambda: (session.inventory(), session.coverage())
+    )
+    return Run(estate, session, http, snapshot, coverage, seconds)
 
 
 @pytest.fixture(scope="module")
@@ -259,10 +274,8 @@ def test_plan_covers_every_landable_asset_once_and_nothing_else(
 
 def test_plan_time_grows_roughly_linearly(runs):
     measured = {label: runs(label) for label in ("1k", "10k")}
-    for run in measured.values():
-        run.plan_once()
     _assert_roughly_linear(
-        {k: r.plan_seconds for k, r in measured.items()},
+        {k: r.plan_cpu() for k, r in measured.items()},
         {k: r.objects for k, r in measured.items()},
     )
 
@@ -336,7 +349,7 @@ def test_250k_inventory_and_coverage_are_exact_and_linear(runs, record_property)
     _assert_read_exactly_once(large, SEARCH_PAGE, trailing=False)
     base = runs("50k")
     ratio = (large.seconds / large.objects) / (base.seconds / base.objects)
-    assert ratio <= 2.0, f"250k costs {ratio:.1f}x more per object than 50k"
+    assert ratio <= LINEAR_SLACK, f"250k costs {ratio:.1f}x more per object than 50k"
 
 
 @pytest.mark.scale

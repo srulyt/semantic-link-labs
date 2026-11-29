@@ -614,3 +614,63 @@ def test_a_missing_lease_table_is_created_once_without_ddl(monkeypatch):
     store._spark()
     store._spark()
     assert spark.saved == [(path, "ignore")] and spark.sql_statements == []
+
+
+@pytest.mark.parametrize(
+    "asset_type,qualified_name,source",
+    [
+        # Fabric scan types embed other products' names (seen live: fabric_synapse_notebook).
+        ("fabric_synapse_notebook", None, "Fabric"),
+        ("fabric_synapse_warehouse", None, "Fabric"),
+        ("fabric_data_factory_pipeline", None, "Fabric"),
+        ("fabric_lakehouse_table", None, "Fabric"),
+        ("powerbi_dataset", None, "Power BI"),
+        (
+            "powerbi_dataset",
+            "https://app.fabric.microsoft.com/groups/w/datasets/d",
+            "Power BI",
+        ),
+        # The qualified name's host decides, whatever the type is called.
+        (
+            "synapse_notebook",
+            "https://app.fabric.microsoft.com/groups/w/synapsenotebooks/n",
+            "Fabric",
+        ),
+        (
+            "lakehouse_table",
+            "abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/t",
+            "Fabric",
+        ),
+        ("dataset", "https://app.powerbi.com/groups/w/datasets/d", "Power BI"),
+        # Substrings of other vendors' type names no longer shadow them.
+        ("databricks_lakehouse_monitor", None, "Azure Databricks Hive Metastore"),
+        ("azure_cosmosdb_mongodb_collection", None, "MongoDB"),
+        ("azure_cosmosdb_cassandra_table", None, "Cassandra"),
+        ("azure_cosmosdb_sqlapi_collection", None, "Azure Cosmos DB for SQL API"),
+        ("johannah_custom_type", None, "Custom Atlas entities or unrecognized source"),
+        # Unchanged.
+        (
+            "azure_synapse_dedicated_sql_table",
+            None,
+            "Azure Dedicated SQL pool (formerly SQL DW)",
+        ),
+        (
+            "azure_synapse_serverless_sql_table",
+            None,
+            "Azure Synapse Analytics (Workspace)",
+        ),
+        ("sap_hana_table", None, "SAP HANA"),
+        ("sap_s4hana_table", None, "SAP S/4HANA"),
+        (
+            "azure_sql_table",
+            "mssql://srv.database.windows.net/db/dbo/t",
+            "Azure SQL Database",
+        ),
+    ],
+)
+def test_asset_types_are_not_shadowed_by_other_products_names(
+    asset_type, qualified_name, source
+):
+    from sempy_labs.migration._purview_to_fabric._coverage import source_for_type
+
+    assert source_for_type(asset_type, qualified_name) == source

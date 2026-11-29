@@ -486,7 +486,9 @@ class LandingPlanner:
             )
             if asset is None:
                 continue
-            source = source_for_type(asset.get("source_type"))
+            source = source_for_type(
+                asset.get("source_type"), asset.get("qualified_name")
+            )
             if source in MIRROR_FAMILIES:
                 self._collect(units, source, asset)
             elif source in SHORTCUT_FAMILIES:
