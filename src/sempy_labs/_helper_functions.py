@@ -2321,8 +2321,14 @@ def _base_api(
     lro_return_df: bool = False,
     headers: Optional[dict] = None,
 ):
-    import notebookutils
     from sempy_labs._authentication import _get_headers
+
+    def _notebook_token(audience: str) -> str:
+        # notebookutils is only available inside Fabric, so it is imported only on the code paths
+        # which need a notebook token (not when a token provider such as a service principal is active).
+        import notebookutils
+
+        return notebookutils.credentials.getToken(audience)
 
     if (lro_return_json or lro_return_status_code) and status_codes is None:
         status_codes = [200, 202]
@@ -2332,7 +2338,7 @@ def _base_api(
         def get_token(self, *scopes, **kwargs) -> AccessToken:
             from sempy.fabric._credentials import build_access_token
 
-            return build_access_token(notebookutils.credentials.getToken("pbi"))
+            return build_access_token(_notebook_token("pbi"))
 
     if isinstance(status_codes, int):
         status_codes = [status_codes]
@@ -2391,7 +2397,7 @@ def _base_api(
         else:
             raise NotImplementedError
     elif client == "onelake":
-        token = notebookutils.credentials.getToken("storage")
+        token = _notebook_token("storage")
         headers = {"Authorization": f"Bearer {token}"}
         url = f"https://onelake.table.fabric.microsoft.com/delta/{request}"
     elif client in ["azure", "graph"]:
@@ -2414,7 +2420,7 @@ def _base_api(
         raise NotImplementedError
 
     if client == "blob":
-        token = notebookutils.credentials.getToken("storage")
+        token = _notebook_token("storage")
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/xml",
@@ -2428,7 +2434,7 @@ def _base_api(
             data=payload if method.lower() != "get" else None,
         )
     elif client == "keyvault":
-        token = notebookutils.credentials.getToken(client)
+        token = _notebook_token(client)
         headers = {
             "Authorization": f"Bearer {token}",
         }
