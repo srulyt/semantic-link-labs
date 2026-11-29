@@ -1,15 +1,40 @@
 """One live test per test-kit case (``expected[area][case]``); see ``runner`` for the contract."""
 
+import json
+import os
+import traceback
+
 import pytest
 
 pytestmark = pytest.mark.live
 
 
+def _progress(result):
+    # One line per finished case, so a long run can be followed and triaged while it runs.
+    folder = os.environ.get("P2F_LIVE_REPORT") or os.path.join(
+        os.getcwd(), "p2f-live-report"
+    )
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "progress.jsonl"), "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(result, default=str) + "\n")
+
+
 def test_live_case(live_case, live_run, live_results):
     from tests.purview_to_fabric.live import runner
 
-    result = runner.run_case(
-        live_run, live_case["area"], live_case["case"], live_case["spec"]
-    )
+    try:
+        result = runner.run_case(
+            live_run, live_case["area"], live_case["case"], live_case["spec"]
+        )
+    except Exception:
+        _progress(
+            {
+                "area": live_case["area"],
+                "case": live_case["case"],
+                "error": traceback.format_exc()[-3000:],
+            }
+        )
+        raise
     live_results.append(result)
+    _progress(result)
     assert not result["failures"], "\n".join(result["failures"])

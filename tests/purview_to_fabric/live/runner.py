@@ -460,6 +460,9 @@ def execute_and_undo(
     scope = run.scope
     selector = spec["execute"] if isinstance(spec["execute"], dict) else {}
     candidates = select_ops(plan, objects, selector.get("op") or {})
+    if _landing_defaults(run, session, candidates, spec):
+        plan = session.plan()
+        candidates = select_ops(plan, objects, selector.get("op") or {})
     kinds = set(selector.get("kinds") or [])
     wanted = [
         op["op_id"]
@@ -506,6 +509,37 @@ def execute_and_undo(
     if spec.get("undo", True) is False:
         return
     undo_state(run, session, state, spec.get("attest_reviews", True), failures, measure)
+
+
+def _landing_defaults(run: LiveRun, session, ops, spec) -> bool:
+    """Decisions a landing needs that the kit's write scope already answers.
+
+    New mirrors and shortcuts go to the single landing workspace, and the guided
+    prerequisites the kit prepared are recorded as done (``attest_prereqs``, default
+    true). Connections are never guessed: they come from the case's ``decisions``.
+    """
+
+    landing = sorted(run.scope.landing)
+    decided = []
+    for op in ops:
+        if op["kind"] not in ("create_mirror", "create_shortcut"):
+            continue
+        for item in op.get("inputs") or []:
+            if (
+                item["aspect"] == "workspace"
+                and len(landing) == 1
+                and item["value"] != landing[0]
+            ):
+                decided.append((op["op_id"], "workspace", landing[0]))
+        if spec.get("attest_prereqs", True):
+            decided += [
+                (op["op_id"], f"prereq:{c['key']}", True)
+                for c in op.get("checklist") or []
+                if not c["done"]
+            ]
+    if decided:
+        session.decide_many(decided, reason="live run: prepared by the test kit")
+    return bool(decided)
 
 
 def undo_state(
