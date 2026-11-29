@@ -103,6 +103,7 @@ def list_domains(non_empty_only: bool = False) -> pd.DataFrame:
     -------
     pandas.DataFrame
         A pandas dataframe showing a list of the domains.
+        The 'Default Label Id' column shows the domain's default sensitivity label (None if no default label is set).
     """
 
     columns = {
@@ -111,6 +112,7 @@ def list_domains(non_empty_only: bool = False) -> pd.DataFrame:
         "Description": "string",
         "Parent Domain ID": "string",
         "Contributors Scope": "string",
+        "Default Label Id": "string",
     }
     df = _create_dataframe(columns=columns)
 
@@ -129,6 +131,7 @@ def list_domains(non_empty_only: bool = False) -> pd.DataFrame:
                 "Description": v.get("description"),
                 "Parent Domain ID": v.get("parentDomainId"),
                 "Contributors Scope": v.get("contributorsScope"),
+                "Default Label Id": v.get("defaultLabelId"),
             }
         )
 
@@ -290,7 +293,7 @@ def update_domain(
     description: Optional[str] = None,
     contributors_scope: Optional[str] = None,
     **kwargs,
-):
+) -> dict:
     """
     Updates a domain's properties.
 
@@ -298,14 +301,24 @@ def update_domain(
 
     Service Principal Authentication is supported (see `here <https://github.com/microsoft/semantic-link-labs/blob/main/notebooks/Service%20Principal.ipynb>`_ for examples).
 
+    Only the properties which are provided are updated.
+
     Parameters
     ----------
     domain : str | uuid.UUID
         The domain name or ID.
     description : str, default=None
-        The domain description.
+        The domain description. If None, the description is not changed.
     contributors_scope : str, default=None
-        The domain `contributor scope <https://learn.microsoft.com/rest/api/fabric/admin/domains/update-domain?tabs=HTTP#contributorsscopetype>`_.
+        Deprecated: the Update Domain API no longer accepts a contributors scope (requests containing it are rejected),
+        so this parameter is ignored and a warning is shown. To manage who can contribute to a domain, use the
+        `Domains - Role Assignments Bulk Assign <https://learn.microsoft.com/rest/api/fabric/admin/domains/role-assignments-bulk-assign>`_
+        and `Domains - Role Assignments Bulk Unassign <https://learn.microsoft.com/rest/api/fabric/admin/domains/role-assignments-bulk-unassign>`_ APIs.
+
+    Returns
+    -------
+    dict
+        The updated domain, as returned by the API.
     """
 
     if "domain_name" in kwargs:
@@ -316,32 +329,34 @@ def update_domain(
 
     if domain is None:
         raise ValueError(f"{icons.red_dot} Please provide a domain.")
-    contributors_scopes = ["AdminsOnly", "AllTenant", "SpecificUsersAndGroups"]
 
-    if contributors_scope not in contributors_scopes:
+    if contributors_scope is not None:
+        _print_status(
+            f"{icons.warning} The 'contributors_scope' parameter is deprecated and ignored: the Update Domain API no longer accepts a contributors scope."
+            " Use the Domains - Role Assignments Bulk Assign/Unassign APIs (https://learn.microsoft.com/rest/api/fabric/admin/domains/role-assignments-bulk-assign) to manage domain contributors."
+        )
+
+    if description is None:
         raise ValueError(
-            f"{icons.red_dot} Invalid contributors scope. Valid options: {contributors_scopes}."
+            f"{icons.red_dot} Please provide a 'description'. There is nothing to update."
         )
 
     domain_id = resolve_domain_id(domain)
-    domain_name = resolve_domain_name(domain)
 
-    payload = {}
-    payload["displayName"] = domain_name
+    payload = {"description": description}
 
-    if description is not None:
-        payload["description"] = description
-    if contributors_scope is not None:
-        payload["contributorsScope"] = contributors_scope
-
-    _base_api(
+    response = _base_api(
         request=f"/v1/admin/domains/{domain_id}",
         method="patch",
         payload=payload,
         client="fabric_sp",
     )
 
+    result = response.json()
+    domain_name = result.get("displayName", domain)
     _print_status(f"{icons.green_dot} The '{domain_name}' domain has been updated.")
+
+    return result
 
 
 @log

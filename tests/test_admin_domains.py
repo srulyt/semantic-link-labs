@@ -83,3 +83,69 @@ def test_unassign_domain_workspaces_rejects_unknown_name(monkeypatch):
         domains.unassign_domain_workspaces("Finance", "Missing")
 
     assert calls == []
+
+
+LABEL_ID = "95c04e91-79d3-4287-b282-dbd62e11f566"
+
+
+def test_list_domains_includes_default_label_id(monkeypatch):
+    _mock_base_api(
+        monkeypatch,
+        response=SimpleNamespace(
+            json=lambda: {
+                "domains": [
+                    {
+                        "id": DOMAIN_ID,
+                        "displayName": "Finance",
+                        "defaultLabelId": LABEL_ID,
+                    },
+                    {"id": WORKSPACE_ID_1, "displayName": "HR"},
+                ]
+            }
+        ),
+    )
+
+    df = domains.list_domains()
+
+    assert df["Default Label Id"].tolist() == [LABEL_ID, None]
+
+
+def test_update_domain_description_only(monkeypatch):
+    calls = _mock_base_api(
+        monkeypatch,
+        response=SimpleNamespace(
+            json=lambda: {"id": DOMAIN_ID, "displayName": "Finance"}
+        ),
+    )
+    monkeypatch.setattr(domains, "resolve_domain_id", lambda domain: DOMAIN_ID)
+
+    result = domains.update_domain("Finance", description="New description")
+
+    assert calls[0]["request"] == f"/v1/admin/domains/{DOMAIN_ID}"
+    assert calls[0]["method"] == "patch"
+    assert calls[0]["payload"] == {"description": "New description"}
+    assert result["displayName"] == "Finance"
+
+
+def test_update_domain_ignores_contributors_scope(monkeypatch, capsys):
+    calls = _mock_base_api(
+        monkeypatch, response=SimpleNamespace(json=lambda: {"id": DOMAIN_ID})
+    )
+    monkeypatch.setattr(domains, "resolve_domain_id", lambda domain: DOMAIN_ID)
+
+    domains.update_domain(DOMAIN_ID, description="d", contributors_scope="AdminsOnly")
+
+    # The live API rejects any body containing contributorsScope with 400 "Invalid Request Body".
+    assert calls[0]["payload"] == {"description": "d"}
+    assert "deprecated and ignored" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"contributors_scope": "AdminsOnly"}])
+def test_update_domain_requires_description(monkeypatch, kwargs):
+    calls = _mock_base_api(monkeypatch)
+    monkeypatch.setattr(domains, "resolve_domain_id", lambda domain: DOMAIN_ID)
+
+    with pytest.raises(ValueError):
+        domains.update_domain("Finance", **kwargs)
+
+    assert calls == []
