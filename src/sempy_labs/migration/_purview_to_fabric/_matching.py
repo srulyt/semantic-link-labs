@@ -160,7 +160,12 @@ def match_assets(
             if error is not None:
                 result.update(
                     status=UNVERIFIED,
-                    detail=f"The destination could not be verified ({error.kind}).",
+                    detail=f"The destination could not be verified ({error.kind})"
+                    + (
+                        f": {error.detail}"
+                        if error.kind == "denied" and error.detail
+                        else "."
+                    ),
                 )
             elif item is None:
                 result.update(

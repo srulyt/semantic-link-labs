@@ -431,6 +431,37 @@ def test_workspace_level_tags_count_as_uses(monkeypatch):
 LH_TAGS = f"item_tags|{fakes.WS_SALES}/{fakes.ITEM_LH}"
 
 
+def _protected_label_error():
+    # Live: Get Item / Get Definition of an item under a protected default label.
+    exc = RuntimeError(
+        '403 {"errorCode":"ItemHasProtectedLabel","message":"Requested item has a protected label"}'
+    )
+    exc.status_code = 403
+    return classify_fabric_error(exc, False)
+
+
+def test_a_protected_item_is_reported_as_protected_not_empty_or_a_crash():
+    error = _protected_label_error()
+    assert error.kind == "denied"
+    assert "protected sensitivity label" in error.detail
+    fabric = fakes.FakeFabric()
+    fabric.fail["get_item"] = [_protected_label_error for _ in range(50)]
+    session, _ = fakes.make_session(
+        fabric=fabric, store=MemoryStateStore(), fabric_assets=True
+    )
+    session.connect()
+    session.inventory()
+    plan = session.plan()
+    match = next(m for m in plan["matches"] if m["name"] == "lh_sales")
+    assert match["status"] == "unverified"
+    assert "protected sensitivity label" in match["detail"]
+    assert not [
+        o
+        for o in plan["operations"]
+        if fakes.ITEM_LH in o["op_id"] and o["status"] == "ready"
+    ]
+
+
 def _uncertain_tag_write():
     fabric = fakes.FakeFabric()
     fabric.tags.append(

@@ -63,6 +63,12 @@ def classify_fabric_error(exc: BaseException, write: bool) -> FabricOperationErr
     status = http_status_of(exc)
     detail = safe_detail(str(exc), 300)
     if status in (401, 403):
+        if "ItemHasProtectedLabel" in str(exc):
+            # Seen live: items under a protected default label refuse API reads.
+            detail = (
+                "The item has a protected sensitivity label, so its details cannot be read "
+                f"or changed through the API with your access (ItemHasProtectedLabel). {detail}"
+            )
         return FabricOperationError("denied", detail, status)
     if status == 429:
         response = getattr(exc, "response", None)

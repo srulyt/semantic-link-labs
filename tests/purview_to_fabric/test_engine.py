@@ -57,6 +57,15 @@ def test_connect_blocks_a_migration_of_another_source_account():
     assert "contoso-purview" in connection["message"]
 
 
+def test_an_unknown_migration_id_is_reported_and_nothing_is_created():
+    store = MemoryStateStore()
+    session, _ = fakes.make_session(store=store, migration_id="no-such-migration")
+    connection = session.connect()
+    assert connection["blocked"]
+    assert "'no-such-migration' was not found" in connection["message"]
+    assert store.list_migrations() == []
+
+
 def test_connect_blocks_a_saved_migration_from_another_tenant():
     store = MemoryStateStore()
     first, _ = fakes.make_session(store=store)
