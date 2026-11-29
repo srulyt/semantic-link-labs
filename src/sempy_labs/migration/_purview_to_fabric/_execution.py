@@ -786,10 +786,15 @@ class Executor:
     def _record_failure(self, op, exc: FabricOperationError, summary) -> None:
         op_id = op["op_id"]
         if exc.kind == "denied":
+            cause = (
+                " " + exc.detail.split(" (ItemHasProtectedLabel)")[0] + "."
+                if "protected sensitivity label" in (exc.detail or "")
+                else ""
+            )
             self.record(
                 op,
                 contract.PENDING,
-                f"Permission denied ({exc.status}); it stays pending for someone with '{op.get('requires')}'. No other identity is used.",
+                f"Permission denied ({exc.status}); it stays pending for someone with '{op.get('requires')}'. No other identity is used.{cause}",
             )
             summary["pending"].append(op_id)
         elif exc.kind == "throttled":

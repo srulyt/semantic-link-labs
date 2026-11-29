@@ -448,9 +448,12 @@ _SOURCE_PATTERNS: List[Tuple[str, str]] = [
     (r"^oracle", "Oracle"),
     (r"^postgresql|^postgres", "PostgreSQL"),
     (r"^sap_bw|sap_business_warehouse", "SAP Business Warehouse"),
+    (
+        r"^sap_s4|s_4hana|s4hana",
+        "SAP S/4HANA",
+    ),  # before "hana": S/4HANA is not SAP HANA
     (r"^sap_hana|hana", "SAP HANA"),
     (r"^sap_ecc", "SAP ECC"),
-    (r"^sap_s4|s_4hana|s4hana", "SAP S/4HANA"),
     (r"snowflake", "Snowflake"),
     (r"arc_sql|azure_arc", "SQL Server on Azure-Arc"),
     (r"^mssql|sql_server", "SQL Server"),

@@ -1,0 +1,228 @@
+"""Offline checks of the live harness's safety and case discovery (the live suite itself is opt-in)."""
+
+import json
+
+import pytest
+
+from tests.purview_to_fabric.live.harness import LiveConfig, WriteScope
+
+WS, LANDING, OTHER = "w-in-scope", "w-landing", "w-elsewhere"
+FABRIC = "https://api.fabric.microsoft.com"
+
+
+def _scope():
+    return WriteScope(
+        {
+            "workspace_ids": [WS],
+            "landing_workspace_ids": [LANDING],
+            "create_domain_names": ["Lab Domain"],
+            "create_tag_names": ["Lab Tag"],
+            "label_ids": ["label-1"],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "method,path,body,allowed",
+    [
+        ("GET", "/v1/admin/domains", None, True),
+        ("PATCH", f"/v1/workspaces/{WS}/items/i1", {"description": "x"}, True),
+        ("PATCH", f"/v1/workspaces/{WS}/items/i1", {"displayName": "x"}, False),
+        ("PATCH", f"/v1/workspaces/{OTHER}/items/i1", {"description": "x"}, False),
+        ("POST", f"//v1/workspaces/{WS}/items/i1/applyTags", {"tags": ["t"]}, True),
+        ("POST", f"/v1/workspaces/{OTHER}/items/i1/applyTags", {"tags": ["t"]}, False),
+        (
+            "POST",
+            "/v1/admin/tags/bulkCreateTags",
+            {"createTagsRequest": [{"displayName": "Lab Tag"}]},
+            True,
+        ),
+        (
+            "POST",
+            "/v1/admin/tags/bulkCreateTags",
+            {"createTagsRequest": [{"displayName": "Finance"}]},
+            False,
+        ),
+        ("DELETE", "/v1/admin/tags/pre-existing", None, False),
+        ("POST", "/v1/admin/domains", {"displayName": "Lab Domain"}, True),
+        ("POST", "/v1/admin/domains", {"displayName": "Finance"}, False),
+        ("DELETE", "/v1/admin/domains/pre-existing", None, False),
+        (
+            "POST",
+            "/v1/admin/domains/d1/assignWorkspaces",
+            {"workspacesIds": [WS]},
+            True,
+        ),
+        (
+            "POST",
+            "/v1/admin/domains/d1/assignWorkspaces",
+            {"workspacesIds": [WS, OTHER]},
+            False,
+        ),
+        (
+            "POST",
+            "/v1/admin/items/bulkSetLabels",
+            {"labelId": "label-1", "items": [{"workspaceId": WS, "id": "i1"}]},
+            True,
+        ),
+        (
+            "POST",
+            "/v1/admin/items/bulkSetLabels",
+            {"labelId": "label-2", "items": [{"workspaceId": WS, "id": "i1"}]},
+            False,
+        ),
+        (
+            "POST",
+            f"/v1/workspaces/{LANDING}/mirroredDatabases",
+            {"displayName": "m"},
+            True,
+        ),
+        ("POST", f"/v1/workspaces/{WS}/mirroredDatabases", {"displayName": "m"}, False),
+        (
+            "DELETE",
+            f"/v1/workspaces/{LANDING}/mirroredDatabases/pre-existing",
+            None,
+            False,
+        ),
+        ("POST", f"/v1/workspaces/{LANDING}/items/lh/shortcuts", {"name": "s"}, True),
+        ("DELETE", f"/v1/workspaces/{OTHER}/items/lh/shortcuts/Files/s", None, False),
+        ("POST", "/v1/connections", {"displayName": "c"}, False),
+        ("DELETE", f"/v1/workspaces/{WS}/items/i1", None, False),
+    ],
+)
+def test_the_live_write_guard_allows_only_the_configured_scope(
+    method, path, body, allowed
+):
+    assert _scope().allowed(method, FABRIC + path, body) is allowed
+
+
+def test_the_live_guard_never_allows_purview_writes():
+    scope = _scope()
+    base = "https://contoso.purview.azure.com/datamap/api"
+    assert scope.allowed("POST", f"{base}/search/query", {})
+    assert not scope.allowed("POST", f"{base}/atlas/v2/entity", {})
+    assert not scope.allowed("DELETE", f"{base}/atlas/v2/entity/guid/g1", None)
+    assert not scope.allowed(
+        "POST",
+        "https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets",
+        {},
+    )
+
+
+def test_resources_the_run_created_may_be_deleted():
+    scope = _scope()
+
+    class Response:
+        status_code = 201
+        content = b"{}"
+
+        def json(self):
+            return {"id": "d-new"}
+
+    scope.record("POST", f"{FABRIC}/v1/admin/domains", Response())
+    assert scope.allowed("DELETE", f"{FABRIC}/v1/admin/domains/d-new", None)
+    assert not scope.allowed("DELETE", f"{FABRIC}/v1/admin/domains/d-other", None)
+
+
+def test_kit_cases_run_in_area_order_then_features(tmp_path):
+    document = {
+        "facts": {
+            "tenant_id": "t",
+            "purview_account": "p",
+            "operator": "admin",
+            "write_scope": {},
+        },
+        "expected": {
+            "feature:mirror_sql": {"a": {}},
+            "revert": {"b": {}},
+            "standard": {"z": {"order": 2}, "y": {"order": 1}},
+        },
+    }
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    cases = LiveConfig.load(str(path)).cases()
+    assert [(c["area"], c["case"]) for c in cases] == [
+        ("standard", "y"),
+        ("standard", "z"),
+        ("revert", "b"),
+        ("feature:mirror_sql", "a"),
+    ]
+
+
+# The case runner, dry-run against the fakes (the tenant replaced by FakeFabric) -----------------
+def _dry_run(monkeypatch, spec):
+    import contextlib
+    import copy
+
+    from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
+    from tests.purview_to_fabric import fakes
+    from tests.purview_to_fabric.live import harness, runner
+
+    fabric, stores = fakes.FakeFabric(), {}
+
+    def make_session(config, persona, state_dir):
+        store = stores.setdefault(state_dir, MemoryStateStore())
+        return fakes.make_session(store=store, fabric=fabric, fabric_assets=True)[0]
+
+    def snapshot(config):
+        return copy.deepcopy(
+            {
+                "items": fabric.items,
+                "domains": fabric.domains,
+                "tags": fabric.tags,
+                "ws": fabric.workspace_domain,
+            }
+        )
+
+    monkeypatch.setattr(harness, "make_session", make_session)
+    monkeypatch.setattr(harness, "snapshot", snapshot)
+    monkeypatch.setattr(
+        harness, "as_persona", lambda config, persona: contextlib.nullcontext()
+    )
+    config = LiveConfig(
+        {
+            "facts": {
+                "tenant_id": fakes.TENANT,
+                "purview_account": fakes.ACCOUNT,
+                "operator": "admin",
+                "write_scope": {
+                    "workspace_ids": [fakes.WS_SALES],
+                    "create_domain_names": ["Sales", "Sales EMEA"],
+                },
+            }
+        }
+    )
+    return runner.run_case(config, "standard", "dry-run", spec, {}), fabric
+
+
+def test_a_case_executes_in_scope_undoes_and_proves_the_restore(monkeypatch):
+    result, fabric = _dry_run(
+        monkeypatch,
+        {
+            "execute": {"kinds": ["create_domain", "set_item_description"]},
+            "attest_reviews": True,
+            "expect": {
+                "coverage_complete": True,
+                "objects": [{"name": "lh_sales", "op_kind": "set_item_description"}],
+            },
+        },
+    )
+    assert result["failures"] == []
+    assert result["measurements"]["approved"] >= 2
+    assert result["measurements"]["restore_differences"] == 0
+    assert {w[0] for w in fabric.writes} >= {"create_domain", "delete_domain"}
+
+
+def test_a_case_reports_every_unmet_expectation(monkeypatch):
+    result, fabric = _dry_run(
+        monkeypatch,
+        {
+            "expect": {
+                "coverage_complete": False,
+                "min_objects": 10**6,
+                "objects": [{"name": "no-such-asset"}],
+            }
+        },
+    )
+    assert len(result["failures"]) == 3
+    assert fabric.writes == []

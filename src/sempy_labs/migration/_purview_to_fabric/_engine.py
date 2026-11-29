@@ -401,7 +401,7 @@ class MigrationSession:
                 ]
             },
         )
-        self.store.save(self.state)
+        self._try_save("The preflight result")
         return self.preflight_result
 
     # ------------------------------------------------------------------
@@ -1397,7 +1397,12 @@ class MigrationSession:
             "execution_cancelled",
             {k: len(v) for k, v in result.items() if isinstance(v, list)},
         )
-        self.store.save(state)
+        if not self._try_save("The cancellation"):
+            # Execution in this session stops anyway; others' sessions still see the approvals.
+            result["warning"] = (
+                f"{self.persistence_error} The approvals were not revoked in the shared "
+                "state, so another session could still run them."
+            )
         return result
 
     # ------------------------------------------------------------------
@@ -1431,6 +1436,25 @@ class MigrationSession:
                     f"Your identity cannot do this (needs {op.get('requires') or 'Fabric administrator'}); "
                     "it stays available for someone who can."
                 )
+        # Work that waits for something this actor cannot do is not ready either (AC-44.2).
+        by_id = {op["op_id"]: op for op in operations}
+        changed = True
+        while changed:
+            changed = False
+            for op in operations:
+                if op["status"] != READY:
+                    continue
+                waiting = [
+                    by_id[d]
+                    for d in op.get("depends_on") or []
+                    if d in by_id and by_id[d]["status"] == BLOCKED
+                ]
+                if waiting:
+                    op["status"] = BLOCKED
+                    op["blockers"].append(
+                        f"Waiting for its prerequisite '{waiting[0]['title']}' (blocked)."
+                    )
+                    changed = True
 
     # ------------------------------------------------------------------
     # FR-31 Incremental reassessment

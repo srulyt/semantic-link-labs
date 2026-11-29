@@ -1048,7 +1048,19 @@ class LandingPlanner:
             f"item|{lakehouse_id}",
             lambda: self.p.fabric.get_item(workspace_id, lakehouse_id),
         )
-        if lakehouse_error is not None or not lakehouse:
+        if lakehouse_error is not None:
+            _block(
+                op,
+                BLOCKED,
+                f"The target lakehouse cannot be read ({lakehouse_error.kind})"
+                + (
+                    f": {lakehouse_error.detail}"
+                    if getattr(lakehouse_error, "detail", None)
+                    else "."
+                ),
+            )
+            return
+        if not lakehouse:
             _block(
                 op, BLOCKED, "The target lakehouse cannot be found in that workspace."
             )
@@ -1161,9 +1173,15 @@ class LandingPlanner:
 # Readiness (FR-24)
 # ---------------------------------------------------------------------------
 def _unknown(what: str, exc: Exception) -> Dict[str, Any]:
+    detail = getattr(exc, "detail", None) or ""
+    cause = (
+        ": " + detail.split(" (ItemHasProtectedLabel)")[0]
+        if "protected sensitivity label" in detail
+        else ""
+    )
     return {
         "state": "unknown",
-        "detail": f"{what} cannot be read ({getattr(exc, 'kind', 'unverifiable')}).",
+        "detail": f"{what} cannot be read ({getattr(exc, 'kind', 'unverifiable')}){cause}.",
     }
 
 
