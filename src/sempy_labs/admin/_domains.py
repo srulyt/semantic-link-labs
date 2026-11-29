@@ -4,6 +4,7 @@ import pandas as pd
 from uuid import UUID
 from sempy_labs.admin._basic_functions import list_workspaces
 from sempy_labs._helper_functions import (
+    _print_status,
     _base_api,
     _create_dataframe,
     _is_valid_uuid,
@@ -29,7 +30,7 @@ def resolve_domain_id(domain: Optional[str | UUID] = None, **kwargs) -> UUID:
 
     if "domain_name" in kwargs:
         domain = kwargs["domain_name"]
-        print(
+        _print_status(
             f"{icons.warning} The 'domain_name' parameter is deprecated. Please use 'domain' instead."
         )
 
@@ -65,7 +66,7 @@ def resolve_domain_name(domain: Optional[str | UUID], **kwargs) -> UUID:
 
     if "domain_name" in kwargs:
         domain = kwargs["domain_name"]
-        print(
+        _print_status(
             f"{icons.warning} The 'domain_name' parameter is deprecated. Please use 'domain' instead."
         )
 
@@ -159,7 +160,7 @@ def list_domain_workspaces(domain: Optional[str] = None, **kwargs) -> pd.DataFra
 
     if "domain_name" in kwargs:
         domain = kwargs["domain_name"]
-        print(
+        _print_status(
             f"{icons.warning} The 'domain_name' parameter is deprecated. Please use 'domain' instead."
         )
 
@@ -224,7 +225,7 @@ def create_domain(
 
     if "parent_domain_name" in kwargs:
         parent_domain = kwargs["parent_domain_name"]
-        print(
+        _print_status(
             f"{icons.warning} The 'parent_domain_name' parameter is deprecated. Please use 'parent_domain' instead."
         )
 
@@ -246,7 +247,7 @@ def create_domain(
         client="fabric_sp",
     )
 
-    print(f"{icons.green_dot} The '{domain_name}' domain has been created.")
+    _print_status(f"{icons.green_dot} The '{domain_name}' domain has been created.")
 
     return response.json().get("id")
 
@@ -268,7 +269,7 @@ def delete_domain(domain: Optional[str | UUID], **kwargs):
 
     if "domain_name" in kwargs:
         domain = kwargs["domain_name"]
-        print(
+        _print_status(
             f"{icons.warning} The 'domain_name' parameter is deprecated. Please use 'domain' instead."
         )
 
@@ -280,7 +281,7 @@ def delete_domain(domain: Optional[str | UUID], **kwargs):
         request=f"/v1/admin/domains/{domain_id}", method="delete", client="fabric_sp"
     )
 
-    print(f"{icons.green_dot} The '{domain}' domain has been deleted.")
+    _print_status(f"{icons.green_dot} The '{domain}' domain has been deleted.")
 
 
 @log
@@ -309,7 +310,7 @@ def update_domain(
 
     if "domain_name" in kwargs:
         domain = kwargs["domain_name"]
-        print(
+        _print_status(
             f"{icons.warning} The 'domain_name' parameter is deprecated. Please use 'domain' instead."
         )
 
@@ -340,7 +341,7 @@ def update_domain(
         client="fabric_sp",
     )
 
-    print(f"{icons.green_dot} The '{domain_name}' domain has been updated.")
+    _print_status(f"{icons.green_dot} The '{domain_name}' domain has been updated.")
 
 
 @log
@@ -368,7 +369,7 @@ def assign_domain_workspaces_by_capacities(
 
     if "domain_name" in kwargs:
         domain = kwargs["domain_name"]
-        print(
+        _print_status(
             f"{icons.warning} The 'domain_name' parameter is deprecated. Please use 'domain' instead."
         )
 
@@ -410,7 +411,7 @@ def assign_domain_workspaces_by_capacities(
         client="fabric_sp",
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} The workspaces in the {capacity_names} capacities have been assigned to the '{domain}' domain."
     )
 
@@ -438,7 +439,7 @@ def assign_domain_workspaces(
 
     if "workspace_names" in kwargs:
         workspace = kwargs["workspace_names"]
-        print(
+        _print_status(
             f"{icons.warning} The 'workspace_names' parameter is deprecated. Please use 'workspace' instead."
         )
 
@@ -480,7 +481,7 @@ def assign_domain_workspaces(
         client="fabric_sp",
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} The {workspace} workspaces have been assigned to the '{domain}' domain."
     )
 
@@ -508,7 +509,7 @@ def unassign_all_domain_workspaces(domain: str | UUID):
         client="fabric_sp",
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} All workspaces assigned to the '{domain}' domain have been unassigned."
     )
 
@@ -536,7 +537,7 @@ def unassign_domain_workspaces(
 
     if "workspace_names" in kwargs:
         workspace = kwargs["workspace_names"]
-        print(
+        _print_status(
             f"{icons.warning} The 'workspace_names' parameter is deprecated. Please use 'workspace' instead."
         )
 
@@ -581,7 +582,7 @@ def unassign_domain_workspaces(
         client="fabric_sp",
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} The {workspace} workspaces assigned to the '{domain}' domain have been unassigned."
     )
 
@@ -619,6 +620,6 @@ def sync_role_assignments_to_subdomains(
         payload=payload,
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} The '{role}' role assignments for the '{domain}' domain have been synced to its subdomains."
     )

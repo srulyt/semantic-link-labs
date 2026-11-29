@@ -1,4 +1,5 @@
 from sempy_labs._helper_functions import (
+    _print_status,
     _base_api,
     _create_dataframe,
     _update_dataframe_datatypes,
@@ -157,7 +158,7 @@ def apply_tags(
         payload=payload,
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} Tags {tags} applied to the '{item_name}' {type.lower()} within the '{workspace_name}' workspace"
     )
 
@@ -209,6 +210,6 @@ def unapply_tags(
         payload=payload,
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} Tags {tags} applied to the '{item_name}' {type.lower()} within the '{workspace_name}' workspace"
     )

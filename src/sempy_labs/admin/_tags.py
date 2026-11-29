@@ -1,4 +1,5 @@
 from .._helper_functions import (
+    _print_status,
     _base_api,
     _create_dataframe,
     _is_valid_uuid,
@@ -112,9 +113,11 @@ def create_tags(
     ]
 
     if unavailable_tags:
-        print(f"{icons.warning} The following tags already exist: {unavailable_tags}")
+        _print_status(
+            f"{icons.warning} The following tags already exist: {unavailable_tags}"
+        )
     if not available_tags:
-        print(f"{icons.info} No new tags to create.")
+        _print_status(f"{icons.info} No new tags to create.")
         return df_created
 
     payload = {
@@ -146,7 +149,7 @@ def create_tags(
     if rows:
         df_created = pd.DataFrame(rows, columns=list(columns.keys()))
 
-    print(f"{icons.green_dot} The '{available_tags}' tag(s) have been created.")
+    _print_status(f"{icons.green_dot} The '{available_tags}' tag(s) have been created.")
 
     return df_created
 
@@ -170,7 +173,7 @@ def delete_tag(tag: str | UUID):
 
     _base_api(request=f"/v1/admin/tags/{tag_id}", client="fabric_sp", method="delete")
 
-    print(f"{icons.green_dot} The '{tag}' tag has been deleted.")
+    _print_status(f"{icons.green_dot} The '{tag}' tag has been deleted.")
 
 
 @log
@@ -199,4 +202,4 @@ def update_tag(name: str, tag: str | UUID):
         payload={"displayName": name},
     )
 
-    print(f"{icons.green_dot} The '{tag}' tag has been renamed to '{name}'.")
+    _print_status(f"{icons.green_dot} The '{tag}' tag has been renamed to '{name}'.")

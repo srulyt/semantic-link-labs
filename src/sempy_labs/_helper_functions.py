@@ -2544,6 +2544,25 @@ def _update_dataframe_datatypes(dataframe: pd.DataFrame, column_map: dict):
                 raise NotImplementedError
 
 
+def _print_status(message: str) -> None:
+    """
+    Prints a status message.
+
+    Status messages contain emoji icons. Consoles which cannot encode them (e.g. a cp1252 Windows console)
+    would otherwise raise a UnicodeEncodeError after the underlying operation already succeeded, so the
+    message is re-printed with unencodable characters replaced. Output in UTF-8 environments such as Fabric
+    notebooks is unchanged.
+    """
+
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        import sys
+
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(message.encode(encoding, errors="replace").decode(encoding))
+
+
 def _print_success(item_name, item_type, workspace_name, action="created"):
     if action == "created":
         print(

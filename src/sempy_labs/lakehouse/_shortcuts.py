@@ -1,6 +1,7 @@
 import sempy.fabric as fabric
 import pandas as pd
 from sempy_labs._helper_functions import (
+    _print_status,
     resolve_item_name_and_id,
     resolve_lakehouse_name_and_id,
     resolve_workspace_id,
@@ -167,7 +168,7 @@ def create_shortcut_onelake(
         response_json = response.json()
         del response_json["target"]["type"]
         if response_json.get("target") == payload.get("target"):
-            print(
+            _print_status(
                 f"{icons.info} The '{actual_shortcut_name}' shortcut already exists in the '{destination_lakehouse_name}' lakehouse within the '{destination_workspace_name}' workspace."
             )
             return
@@ -195,7 +196,7 @@ def create_shortcut_onelake(
         client="fabric_sp",
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} The shortcut '{shortcut_name}' was created in the '{destination_lakehouse_name}' lakehouse within the '{destination_workspace_name}' workspace. It is based on the '{table_name}' table in the '{source_item_name}' {source_item_type} within the '{source_workspace_name}' workspace."
     )
 
@@ -347,7 +348,7 @@ def create_shortcut(
         if subpath is not None
         else source_title
     )
-    print(
+    _print_status(
         f"{icons.green_dot} The shortcut '{result.get('name', actual_shortcut_name)}' was created in the '{lakehouse_name}' lakehouse within"
         f" the '{workspace_name}' workspace. It is based on {target_description}."
     )
@@ -395,7 +396,7 @@ def delete_shortcut(
         client="fabric_sp",
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} The '{shortcut_name}' shortcut in the '{lakehouse}' within the '{workspace_name}' workspace has been deleted."
     )
 
@@ -427,7 +428,7 @@ def reset_shortcut_cache(workspace: Optional[str | UUID] = None):
         status_codes=None,
     )
 
-    print(
+    _print_status(
         f"{icons.green_dot} The shortcut cache has been reset for the '{workspace_name}' workspace."
     )
 
