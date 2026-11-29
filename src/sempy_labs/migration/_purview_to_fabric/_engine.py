@@ -583,13 +583,34 @@ class MigrationSession:
         if snapshot is None:
             return None
         sid = snapshot["snapshot_id"]
+        objects = state.records("source_objects", snapshot_id=sid)
+        relationships = state.records("relationships", snapshot_id=sid)
+        extractions = state.records("extractions", snapshot_id=sid)
         coverage = compute_coverage(
-            state.records("source_objects", snapshot_id=sid),
-            state.records("relationships", snapshot_id=sid),
-            state.records("extractions", snapshot_id=sid),
+            objects,
+            relationships,
+            extractions,
             snapshot["status"],
             critical_sources=critical_sources,
         )
+        if critical_sources is None:
+            # Customer-defined critical priorities mark their sources critical (AC-06.4).
+            critical = {
+                subject
+                for subject, value in Decisions(state).subjects("priority").items()
+                if isinstance(value, dict) and value.get("level") == "critical"
+            }
+            sources = {
+                a["source"] for a in coverage["assets"] if a["object_key"] in critical
+            }
+            if sources:
+                coverage = compute_coverage(
+                    objects,
+                    relationships,
+                    extractions,
+                    snapshot["status"],
+                    critical_sources=sources,
+                )
         coverage["snapshot_id"] = sid
         coverage["snapshot_status"] = snapshot["status"]
         return coverage

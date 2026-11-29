@@ -306,15 +306,17 @@ def shortcut_candidates(
         return f"{parsed[1]}/" + "/".join(parsed[2]).lower()
 
     paths = [path_of(asset) for _, asset in storage]
+    # Every proper folder prefix of every path: a path with a deeper path under it
+    # is a parent folder (one set lookup each, not a comparison with every path).
+    prefixes = {
+        p[: i + 1] for p in paths if p for i, char in enumerate(p[:-1]) if char == "/"
+    }
     result = []
     for (source, asset), path in zip(storage, paths):
         parsed = split_qualified_name(asset.get("qualified_name"))
         if SHORTCUT_FAMILIES[source] in _ROOT_TARGETS and parsed and not parsed[2]:
             continue
-        if path and any(
-            other and other != path and other.startswith(path.rstrip("/") + "/")
-            for other in paths
-        ):
+        if path and path.rstrip("/") + "/" in prefixes:
             continue
         result.append((source, asset))
     return result

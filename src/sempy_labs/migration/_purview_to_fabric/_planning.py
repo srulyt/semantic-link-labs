@@ -343,6 +343,9 @@ class Planner:
         self.objects = state.records("source_objects", snapshot_id=snapshot_id)
         self.by_key = {o["object_key"]: o for o in self.objects}
         self.relationships = state.records("relationships", snapshot_id=snapshot_id)
+        self._relation_index: Optional[Dict[Tuple[str, str], List[Tuple[int, str]]]] = (
+            None
+        )
         self.assets = {
             a["object_key"]: a
             for a in canonical_assets(self.objects, self.relationships)
@@ -422,12 +425,20 @@ class Planner:
         return [asset] + list(asset.get("_twins", [])) if asset else []
 
     def _related(self, keys: List[str], relation: str) -> List[str]:
-        keys = set(keys)
-        return [
-            r["to_key"]
-            for r in self.relationships
-            if r["from_key"] in keys and r["relation"] == relation
+        if self._relation_index is None:
+            # Indexed once per plan; scanning every relationship per asset is quadratic.
+            index: Dict[Tuple[str, str], List[Tuple[int, str]]] = {}
+            for position, r in enumerate(self.relationships):
+                index.setdefault((r["from_key"], r["relation"]), []).append(
+                    (position, r["to_key"])
+                )
+            self._relation_index = index
+        found = [
+            entry
+            for key in set(keys)
+            for entry in self._relation_index.get((key, relation), [])
         ]
+        return [to_key for _, to_key in sorted(found)]
 
     # -- build ------------------------------------------------------------------
     def build(self) -> Dict[str, Any]:
