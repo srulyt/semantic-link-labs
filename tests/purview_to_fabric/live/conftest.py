@@ -51,7 +51,9 @@ def pytest_generate_tests(metafunc):
         metafunc.parametrize("live_case", [None], ids=["live-disabled"])
         return
     live = _live_config(metafunc.config)
-    area = metafunc.config.getoption("--p2f-area", None) or os.environ.get("P2F_LIVE_AREA")
+    area = metafunc.config.getoption("--p2f-area", None) or os.environ.get(
+        "P2F_LIVE_AREA"
+    )
     cases = [c for c in live.cases() if area is None or c["area"] == area]
     metafunc.parametrize(
         "live_case", cases, ids=[f"{c['area']}::{c['case']}" for c in cases]
