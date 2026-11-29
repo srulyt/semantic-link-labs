@@ -1,4 +1,4 @@
-"""Run one test-kit case (``expected[area][case]``) against the live tenant.
+"""Run test-kit cases (``expected[area][case]``) against the live tenant.
 
 A case is data; this module interprets it, so new fixtures need no harness code.
 Case contract (every key optional unless stated):
@@ -12,16 +12,22 @@ Case contract (every key optional unless stated):
     Run the kit's mutation command for this round first (``facts.mutate_command``,
     default ``python -m p2f_testkit.mutate {round}``).
 ``inventory``
-    Run an inventory (default: when the persona has Purview access).
+    Force (``true``) or skip (``false``) an inventory. By default a case inventories
+    only when it needs a current read: its persona's first case in a state, a
+    mutation round, or a ``changes`` / ``max_inventory_seconds`` expectation. A new
+    state of the operator starts from the operator's inventory of the current round,
+    so the whole account is read once per round instead of once per case.
 ``decisions``
     ``[{"op": <op selector>, "aspect": str, "value": any}]`` recorded before approval.
 ``execute``
     ``true`` or ``{"kinds": [...], "op": <op selector>}``: approve the matching ready
     operations inside ``facts.write_scope`` and run them; a rerun must write nothing.
 ``undo``
-    After execution, plan, approve and run the undo of everything this case did;
-    ``attest_reviews`` records the reviews the tool asks for. A repeated undo must
-    write nothing and the in-scope Fabric snapshot must equal the one taken before.
+    Default true. After execution, plan, approve and run the undo of everything the
+    tool did in this state (earlier ``undo: false`` cases of the same state included);
+    the reviews the tool asks for are recorded by the harness unless
+    ``attest_reviews`` is false. A repeated undo must write nothing, and the in-scope
+    Fabric snapshot must equal the one taken before the state's first execution.
 ``expect``
     Assertions, see :func:`check`.
 
@@ -29,6 +35,7 @@ An op selector is ``{"kind": str, "source": <qualified name or name>, "op_id_pre
 """
 
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -43,36 +50,109 @@ class CaseFailure(AssertionError):
     pass
 
 
+class _State:
+    def __init__(self, folder: str):
+        self.folder = folder
+        self.before: Optional[Dict[str, Any]] = (
+            None  # snapshot before the first execution
+        )
+        self.pending = False  # executed work not yet undone
+        self.inventoried: set = set()  # personas that have read the source here
+
+
+class LiveRun:
+    """Everything shared by the cases of one live run."""
+
+    def __init__(self, config: "harness.LiveConfig"):
+        self.config = config
+        self.scope = harness.WriteScope(config.facts["write_scope"])
+        self.states: Dict[str, _State] = {}
+        self.round = 0  # increments with every mutation round
+        self.baselines: Dict[int, str] = (
+            {}
+        )  # round -> folder with the operator's inventory
+        self.initial: Optional[Dict[str, Any]] = None
+
+    def start(self) -> None:
+        with harness.as_persona(self.config, self.config.facts["operator"]):
+            self.initial = harness.snapshot(self.config)
+        self.scope.protect(
+            [d["displayName"] for d in self.initial["domains"]],
+            [t.get("name") or t.get("displayName") for t in self.initial["tags"]],
+        )
+
+    def state(self, name: Optional[str]) -> _State:
+        if not name:
+            return _State(harness.new_state_dir())
+        if name not in self.states:
+            self.states[name] = _State(harness.new_state_dir())
+        return self.states[name]
+
+    def finish(self) -> List[Dict[str, Any]]:
+        """Undo every state whose last case left executed work in place."""
+
+        results = []
+        for name, state in self.states.items():
+            if not state.pending:
+                continue
+            failures: List[str] = []
+            persona = self.config.facts["operator"]
+            with (
+                harness.write_guard(self.config, self.scope),
+                harness.as_persona(self.config, persona),
+            ):
+                session = harness.make_session(self.config, persona, state.folder)
+                if session.connect()["blocked"]:
+                    failures.append("cleanup could not connect")
+                else:
+                    undo_state(self, session, state, True, failures, {})
+            results.append(
+                {
+                    "area": "cleanup",
+                    "case": name,
+                    "persona": persona,
+                    "failures": failures,
+                    "measurements": {},
+                }
+            )
+        return results
+
+
 def _expect(condition: bool, message: str, failures: List[str]) -> None:
     if not condition:
         failures.append(message)
 
 
-def _source_object(session, ref: str) -> Optional[Dict[str, Any]]:
-    snapshot = session.state.latest_snapshot()
-    objects = (
-        session.state.records("source_objects", snapshot_id=snapshot["snapshot_id"])
-        if snapshot
-        else []
-    )
-    return next(
-        (
-            o
-            for o in objects
-            if ref in (o.get("qualified_name"), o.get("name"), o.get("object_key"))
-        ),
-        None,
-    )
+class _Objects:
+    """Lookup of the latest snapshot's source objects by qualified name, name or key."""
+
+    def __init__(self, session):
+        snapshot = session.state.latest_snapshot()
+        objects = (
+            session.state.records("source_objects", snapshot_id=snapshot["snapshot_id"])
+            if snapshot
+            else []
+        )
+        self.index: Dict[str, Dict[str, Any]] = {}
+        for o in objects:
+            for ref in (o.get("object_key"), o.get("name"), o.get("qualified_name")):
+                if ref is not None:
+                    self.index.setdefault(str(ref), o)
+
+    def get(self, ref: str) -> Optional[Dict[str, Any]]:
+        return self.index.get(str(ref))
 
 
-def select_ops(session, selector: Dict[str, Any]) -> List[Dict[str, Any]]:
+def select_ops(
+    plan, objects: "_Objects", selector: Dict[str, Any]
+) -> List[Dict[str, Any]]:
     key = None
     if selector.get("source"):
-        obj = _source_object(session, selector["source"])
+        obj = objects.get(selector["source"])
         key = obj["object_key"] if obj else "<missing source>"
     return [
         op
-        for op in session.plan()["operations"]
+        for op in plan["operations"]
         if (not selector.get("kind") or op["kind"] == selector["kind"])
         and (
             not selector.get("op_id_prefix")
@@ -88,43 +168,64 @@ def in_scope(op: Dict[str, Any], scope: "harness.WriteScope") -> bool:
     if op["kind"] in ("reuse_domain", "reuse_tag"):
         return True
     if op["kind"] == "create_domain":
-        return after.get("name") in scope.domain_names
+        return scope.may_create_domain(after.get("name"))
     if op["kind"] == "create_tag":
-        return after.get("name") in scope.tag_names
+        return scope.may_create_tag(after.get("name"))
+    if op["kind"] == "set_item_label" and after.get("label_id") not in scope.labels:
+        return False
     workspace = dest.get("workspace_id")
     return bool(workspace) and workspace in scope.workspaces | scope.landing
 
 
-def mutate(config: "harness.LiveConfig", round_number: int) -> None:
+def mutate(config: "harness.LiveConfig", round_name: Any) -> None:
     template = (
         config.facts.get("mutate_command")
         or f"{shlex.quote(sys.executable)} -m p2f_testkit.mutate {{round}}"
     )
-    command = template.format(round=round_number, manifest=config.path or "")
+    command = template.format(round=round_name, manifest=config.path or "")
     completed = subprocess.run(
         command, shell=True, capture_output=True, text=True, timeout=7200
     )
     if completed.returncode:
         raise RuntimeError(
-            f"Mutation round {round_number} failed: {completed.stderr[-1500:]}"
+            f"Mutation round {round_name} failed: {(completed.stderr or completed.stdout)[-1500:]}"
         )
 
 
+def _needs_inventory(run: LiveRun, spec, state: _State, persona: str) -> bool:
+    if "inventory" in spec:
+        return bool(spec["inventory"])
+    if not run.config.persona_has_purview(persona):
+        return False
+    expect = spec.get("expect") or {}
+    return (
+        spec.get("mutate_round") is not None
+        or "changes" in expect
+        or "max_inventory_seconds" in expect
+        or persona not in state.inventoried
+    )
+
+
+def _seed_from_baseline(run: LiveRun, state: _State, persona: str) -> bool:
+    """Start a new operator state from this round's inventory instead of reading again."""
+
+    folder = run.baselines.get(run.round)
+    if persona != run.config.facts["operator"] or state.inventoried or folder is None:
+        return False
+    shutil.rmtree(state.folder, ignore_errors=True)
+    shutil.copytree(folder, state.folder, ignore=shutil.ignore_patterns("*.leases"))
+    state.inventoried.add(persona)
+    return True
+
+
 def run_case(
-    config: "harness.LiveConfig",
-    area: str,
-    case: str,
-    spec: Dict[str, Any],
-    states: Dict[str, str],
+    run: LiveRun, area: str, case: str, spec: Dict[str, Any]
 ) -> Dict[str, Any]:
     """Run one case; return its measurements and failures (an empty list means it passed)."""
 
+    config = run.config
     persona = spec.get("persona") or config.facts["operator"]
-    state_dir = (
-        states.setdefault(spec["state"], harness.new_state_dir())
-        if spec.get("state")
-        else harness.new_state_dir()
-    )
+    state = run.state(spec.get("state"))
     result: Dict[str, Any] = {
         "area": area,
         "case": case,
@@ -133,36 +234,58 @@ def run_case(
         "measurements": {},
     }
     failures, measure = result["failures"], result["measurements"]
+    expect = spec.get("expect") or {}
     if spec.get("mutate_round") is not None:
-        mutate(config, int(spec["mutate_round"]))
-    with harness.write_guard(config) as scope, harness.as_persona(config, persona):
-        before = harness.snapshot(config) if spec.get("execute") else None
-        session = harness.make_session(config, persona, state_dir)
+        mutate(config, spec["mutate_round"])
+        run.round += 1
+        measure["round"] = run.round
+    mark = len(run.scope.log)
+    with harness.write_guard(config, run.scope), harness.as_persona(config, persona):
+        inventory = _needs_inventory(run, spec, state, persona)
+        if inventory and not (
+            spec.get("mutate_round") is not None
+            or "changes" in expect
+            or "max_inventory_seconds" in expect
+        ):
+            inventory = not _seed_from_baseline(run, state, persona)
+        session = harness.make_session(config, persona, state.folder)
         connection = session.connect()
         measure["connect_blocked"] = connection["blocked"]
-        expect = spec.get("expect") or {}
         if connection["blocked"]:
             check_connect(expect, connection, failures)
+            result["writes"] = len(run.scope.writes(mark))
             return result
-        snapshot = None
-        if spec.get("inventory", config.persona_has_purview(persona)):
+        if inventory:
             started = time.perf_counter()
             snapshot = session.inventory()
             measure["inventory_seconds"] = round(time.perf_counter() - started, 1)
-            measure["objects"] = sum((snapshot.get("counts") or {}).values())
             measure["changes"] = snapshot.get("changes_since_previous")
+            state.inventoried.add(persona)
+            if (
+                persona == config.facts["operator"]
+                and not session.state.records("tasks")
+                and not session.state.records("decisions")
+            ):
+                run.baselines[run.round] = state.folder
+        snapshot = session.state.latest_snapshot()
+        if snapshot is not None:
+            measure["objects"] = sum((snapshot.get("counts") or {}).values())
+        objects = _Objects(session)
         for decision in spec.get("decisions") or []:
-            for op in select_ops(session, decision["op"]):
+            for op in select_ops(session.plan(), objects, decision["op"]):
                 session.decide(
                     op["op_id"],
                     decision["aspect"],
                     decision["value"],
                     reason=f"live case {case}",
                 )
-        check(session, snapshot, connection, expect, failures, measure)
+        plan = session.plan() if snapshot is not None else None
+        check(session, snapshot, plan, objects, expect, failures, measure)
         if spec.get("execute"):
-            execute_and_undo(config, session, spec, scope, before, failures, measure)
-    result["writes"] = len(scope.writes())
+            execute_and_undo(
+                run, session, state, spec, plan, objects, failures, measure
+            )
+    result["writes"] = len(run.scope.writes(mark))
     return result
 
 
@@ -185,7 +308,8 @@ def check_connect(
 def check(
     session,
     snapshot,
-    connection,
+    plan,
+    objects,
     expect: Dict[str, Any],
     failures: List[str],
     measure: Dict[str, Any],
@@ -199,6 +323,13 @@ def check(
             failures,
         )
     if snapshot is None:
+        if any(
+            k
+            for k in expect
+            if k
+            not in ("connect_blocked", "connect_message_contains", "approve_refused")
+        ):
+            failures.append("no inventory is available in this state for this persona")
         return
     coverage = session.coverage()
     measure["by_disposition"] = coverage["by_disposition"]
@@ -211,7 +342,8 @@ def check(
     if "coverage_complete" in expect:
         _expect(
             coverage["visibility"]["complete"] == expect["coverage_complete"],
-            "coverage completeness",
+            f"coverage complete is {coverage['visibility']['complete']} (incomplete scopes: "
+            f"{[s.get('entity') for s in coverage['visibility'].get('incomplete_scopes') or []]})",
             failures,
         )
     extractions = {
@@ -240,12 +372,14 @@ def check(
         _expect(count >= minimum, f"{disposition}: {count} < {minimum}", failures)
     if "max_inventory_seconds" in expect:
         _expect(
-            measure["inventory_seconds"] <= expect["max_inventory_seconds"],
-            "inventory too slow",
+            measure.get("inventory_seconds", 0) <= expect["max_inventory_seconds"],
+            f"inventory took {measure.get('inventory_seconds')} s",
             failures,
         )
     for key, value in (expect.get("changes") or {}).items():
-        actual = (measure.get("changes") or {}).get(key.replace("_min", ""))
+        actual = (measure.get("changes") or {}).get(
+            key[: -len("_min")] if key.endswith("_min") else key
+        )
         ok = actual is not None and (
             actual >= value if key.endswith("_min") else actual == value
         )
@@ -260,12 +394,14 @@ def check(
     if "readiness_gaps_min" in expect:
         gaps = len(session.retirement_readiness()["gaps"])
         _expect(
-            gaps >= expect["readiness_gaps_min"], f"readiness gaps {gaps}", failures
+            gaps >= expect["readiness_gaps_min"],
+            f"readiness gaps {gaps} < {expect['readiness_gaps_min']}",
+            failures,
         )
     outcomes = {a["object_key"]: a for a in coverage["assets"]}
     for item in expect.get("objects") or []:
         ref = item.get("qualified_name") or item.get("name")
-        obj = _source_object(session, ref)
+        obj = objects.get(ref)
         if obj is None:
             failures.append(f"source object not inventoried: {ref}")
             continue
@@ -277,7 +413,7 @@ def check(
                 failures,
             )
         if "op_kind" in item:
-            ops = select_ops(session, {"kind": item["op_kind"], "source": ref})
+            ops = select_ops(plan, objects, {"kind": item["op_kind"], "source": ref})
             _expect(bool(ops), f"{ref}: no {item['op_kind']} operation", failures)
             if ops and item.get("op_status_in"):
                 _expect(
@@ -286,10 +422,12 @@ def check(
                     failures,
                 )
         if item.get("no_ops"):
+            # "noop" (already in sync) and "excluded" (Fabric value kept) never write.
             ops = [
                 op
-                for op in session.plan()["operations"]
+                for op in plan["operations"]
                 if obj["object_key"] in (op.get("source_keys") or [])
+                and op["status"] not in ("noop", "excluded")
             ]
             _expect(
                 not ops,
@@ -302,14 +440,26 @@ def check(
             refused = False
         except Exception:
             refused = True
-        _expect(refused == expect["approve_refused"], "approval refusal", failures)
+        _expect(
+            refused == expect["approve_refused"],
+            f"approval refused is {refused}",
+            failures,
+        )
 
 
 def execute_and_undo(
-    config, session, spec, scope, before, failures: List[str], measure: Dict[str, Any]
+    run: LiveRun,
+    session,
+    state: _State,
+    spec,
+    plan,
+    objects,
+    failures: List[str],
+    measure: Dict[str, Any],
 ) -> None:
+    scope = run.scope
     selector = spec["execute"] if isinstance(spec["execute"], dict) else {}
-    candidates = select_ops(session, selector.get("op") or {})
+    candidates = select_ops(plan, objects, selector.get("op") or {})
     kinds = set(selector.get("kinds") or [])
     wanted = [
         op["op_id"]
@@ -320,17 +470,26 @@ def execute_and_undo(
     ]
     measure["approved"] = len(wanted)
     if not wanted:
-        failures.append("nothing in scope was ready to execute")
+        failures.append(
+            "nothing in scope was ready to execute: "
+            + "; ".join(
+                f"{op['op_id']}={op['status']} {(op.get('blockers') or [''])[0][:120]}"
+                for op in candidates[:5]
+            )
+        )
         return
+    if state.before is None:
+        state.before = harness.snapshot(run.config)
     session.approve(wanted)
     mark = len(scope.log)
+    state.pending = True
     _until_done(session.execute)
     measure["writes"] = len(scope.writes(mark))
     statuses = {
         op_id: (session.state.get("tasks", op_id) or {}).get("status")
         for op_id in wanted
     }
-    measure["task_statuses"] = sorted(set(statuses.values()), key=str)
+    measure["task_statuses"] = sorted({str(s) for s in statuses.values()})
     minimum = (spec.get("expect_after_execute") or {}).get("applied_min", 1)
     _expect(
         sum(1 for s in statuses.values() if s == "applied") >= minimum,
@@ -339,37 +498,75 @@ def execute_and_undo(
     )
     mark = len(scope.log)
     session.execute()
-    _expect(not scope.writes(mark), "a rerun wrote again", failures)
-    if not spec.get("undo", True):
+    _expect(
+        not scope.writes(mark),
+        f"a rerun wrote again: {scope.writes(mark)[:3]}",
+        failures,
+    )
+    if spec.get("undo", True) is False:
         return
-    candidates = [
-        t["task_id"] for t in session.undo_candidates() if t["task_id"] in wanted
-    ]
+    undo_state(run, session, state, spec.get("attest_reviews", True), failures, measure)
+
+
+def undo_state(
+    run: LiveRun,
+    session,
+    state: _State,
+    attest: bool,
+    failures: List[str],
+    measure: Dict[str, Any],
+) -> None:
+    """Undo everything the tool did in this state and prove the tenant is as before."""
+
+    scope = run.scope
+    candidates = [t["task_id"] for t in session.undo_candidates()]
     plan = session.plan_undo(candidates)
     reviews = [
         op["op_id"]
         for op in plan["operations"]
         if any("record the review" in b for b in op["blockers"])
     ]
-    if reviews and spec.get("attest_reviews"):
+    if reviews and attest:
         session.decide_many(
-            [(op_id, "attest", True) for op_id in reviews], reason="live case review"
+            [(op_id, "attest", True) for op_id in reviews],
+            reason="live run: reviewed by the operator",
         )
-    session.approve_undo()
-    _until_done(session.execute_undo)
-    after = harness.snapshot(config)
-    diff = harness.differences(before, after)
+        plan = session.plan_undo(candidates)
+    measure["undo_statuses"] = sorted({op["status"] for op in plan["operations"]})
+    kept = [
+        f"{op['op_id']}={op['status']} {(op.get('blockers') or [''])[0][:150]}"
+        for op in plan["operations"]
+        if op["status"] in ("blocked", "manual", "needs_decision")
+    ]
+    if any(op["status"] == READY for op in plan["operations"]):
+        session.approve_undo()
+        _until_done(session.execute_undo)
+    after = harness.snapshot(run.config)
+    diff = harness.differences(state.before, after) if state.before is not None else []
     measure["restore_differences"] = len(diff)
-    _expect(not diff, "not restored: " + "; ".join(diff[:5]), failures)
+    _expect(
+        not diff,
+        "not restored: "
+        + "; ".join(diff[:5])
+        + (f" | kept by undo: {kept[:3]}" if kept else ""),
+        failures,
+    )
     mark = len(scope.log)
     session.plan_undo(candidates)
-    session.approve_undo()
-    session.execute_undo()
-    _expect(not scope.writes(mark), "a repeated undo wrote again", failures)
+    if any(op["status"] == READY for op in session.plan_undo(candidates)["operations"]):
+        session.approve_undo()
+        session.execute_undo()
+    _expect(
+        not scope.writes(mark),
+        f"a repeated undo wrote again: {scope.writes(mark)[:3]}",
+        failures,
+    )
+    if not diff:
+        state.before, state.pending = None, False
 
 
-def _until_done(step, rounds: int = 30) -> None:
+def _until_done(step, rounds: int = 60) -> None:
     for _ in range(rounds):
         if not (step() or {}).get("remaining"):
             return
-        time.sleep(5)
+        time.sleep(10)

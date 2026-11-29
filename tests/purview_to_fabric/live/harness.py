@@ -26,7 +26,9 @@ FABRIC = "https://api.fabric.microsoft.com"
 FABRIC_SCOPE = "https://api.fabric.microsoft.com/.default"
 # Public client ID of the Azure CLI; used for username/password personas.
 AZURE_CLI_CLIENT_ID = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"
-AREAS = ("standard", "scale", "evolution", "delegation", "revert", "gap")
+# Evolution mutates the source and the destination, so it runs after every other area.
+AREAS = ("standard", "scale", "delegation", "revert", "gap")
+LAST_AREAS = ("evolution",)
 
 
 class GuardError(RuntimeError):
@@ -55,7 +57,14 @@ class LiveConfig:
         )
         if factory:
             module, _, name = factory.partition(":")
-            self._credentials.update(getattr(importlib.import_module(module), name)())
+            build = getattr(importlib.import_module(module), name)
+            try:
+                made = build(path) if path else build()
+            except TypeError:
+                made = build()
+            self._credentials.update(
+                {name: CachingCredential(cred) for name, cred in made.items()}
+            )
 
     @classmethod
     def load(cls, path: Optional[str] = None) -> "LiveConfig":
@@ -72,8 +81,13 @@ class LiveConfig:
 
         expected = self.document.get("expected") or {}
         order = {a: i for i, a in enumerate(AREAS)}
+        last = {a: len(AREAS) + 1 + i for i, a in enumerate(LAST_AREAS)}
+
+        def rank(area):
+            return (last.get(area, order.get(area, len(AREAS))), area)
+
         found = []
-        for area in sorted(expected, key=lambda a: (order.get(a, len(AREAS)), a)):
+        for area in sorted(expected, key=rank):
             for case, spec in sorted(
                 expected[area].items(), key=lambda kv: (kv[1].get("order", 0), kv[0])
             ):
@@ -99,7 +113,7 @@ class LiveConfig:
         spec = (self.facts.get("personas") or {}).get(persona)
         if spec is None:
             raise KeyError(f"Persona '{persona}' is not in facts.personas.")
-        self._credentials[persona] = self._build(spec)
+        self._credentials[persona] = CachingCredential(self._build(spec))
         return self._credentials[persona]
 
     def persona_has_purview(self, persona: str) -> bool:
@@ -150,6 +164,25 @@ class LiveConfig:
         )
         response.raise_for_status()
         return response.json()["value"]
+
+
+class CachingCredential:
+    """Reuses a token until five minutes before it expires.
+
+    Azure CLI credentials start an ``az`` process per call (about 1.5 s), and Semantic
+    Link asks for a token on every request; in a notebook the token comes from memory.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+        self._tokens: Dict[Any, Any] = {}
+
+    def get_token(self, *scopes, **kwargs):
+        key = (scopes, kwargs.get("tenant_id"), kwargs.get("claims"))
+        token = self._tokens.get(key)
+        if token is None or token.expires_on - time.time() < 300:
+            token = self._tokens[key] = self.inner.get_token(*scopes, **kwargs)
+        return token
 
 
 class ConfigDirCliCredential:
@@ -237,10 +270,33 @@ class WriteScope:
         self.labels = set(scope.get("label_ids") or [])
         self.connections = set(scope.get("connection_ids") or [])
         self.created: Dict[str, set] = {"domain": set(), "tag": set(), "mirror": set()}
+        # Names that existed before the run: never created again, even when listed.
+        self.protected_domains: set = set()
+        self.protected_tags: set = set()
         self.log: List[Dict[str, Any]] = []
 
+    def protect(self, domain_names, tag_names) -> None:
+        self.protected_domains = {str(n).casefold() for n in domain_names}
+        self.protected_tags = {str(n).casefold() for n in tag_names}
+
+    def may_create_domain(self, name) -> bool:
+        return (
+            name in self.domain_names
+            and str(name).casefold() not in self.protected_domains
+        )
+
+    def may_create_tag(self, name) -> bool:
+        return (
+            name in self.tag_names and str(name).casefold() not in self.protected_tags
+        )
+
     def writes(self, since: int = 0) -> List[Dict[str, Any]]:
-        return [e for e in self.log[since:] if e["method"] != "GET"]
+        # Purview is only read; its search and query POSTs are not writes.
+        return [
+            e
+            for e in self.log[since:]
+            if e["method"] != "GET" and "purview" not in e.get("url", "")
+        ]
 
     def allowed(self, method: str, url: str, body: Any) -> bool:
         if "login.microsoft" in url or "vault.azure.net" in url:
@@ -266,11 +322,11 @@ class WriteScope:
             return ws_id in self.workspaces | self.landing
         if method == "POST" and path == "/v1/admin/tags/bulkCreateTags":
             names = {t.get("displayName") for t in body.get("createTagsRequest") or []}
-            return bool(names) and names <= self.tag_names
+            return bool(names) and all(self.may_create_tag(n) for n in names)
         if method == "DELETE" and path.startswith("/v1/admin/tags/"):
             return path.rsplit("/", 1)[1] in self.created["tag"]
         if method == "POST" and path == "/v1/admin/domains":
-            return body.get("displayName") in self.domain_names
+            return self.may_create_domain(body.get("displayName"))
         if method == "PATCH" and re.match(r"^/v1/admin/domains/[^/]+$", path):
             return path.rsplit("/", 1)[1] in self.created["domain"] and set(body) <= {
                 "description"
@@ -345,10 +401,12 @@ def _connection_of(body: Dict[str, Any]) -> Optional[str]:
 
 
 @contextlib.contextmanager
-def write_guard(config: LiveConfig) -> Iterator[WriteScope]:
+def write_guard(
+    config: LiveConfig, scope: Optional[WriteScope] = None
+) -> Iterator[WriteScope]:
     import requests
 
-    scope = WriteScope(config.facts["write_scope"])
+    scope = scope or WriteScope(config.facts["write_scope"])
     original = requests.Session.request
 
     def guarded(self, method, url, *args, **kwargs):

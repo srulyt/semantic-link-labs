@@ -70,8 +70,14 @@ def live_config(request):
 
 
 @pytest.fixture(scope="session")
-def live_states():
-    return {}
+def live_run(live_config):
+    from tests.purview_to_fabric.live.runner import LiveRun
+
+    run = LiveRun(live_config)
+    run.start()
+    yield run
+    # Undo anything a state's last case left in place, and record that it was undone.
+    _RESULTS.extend(run.finish())
 
 
 @pytest.fixture

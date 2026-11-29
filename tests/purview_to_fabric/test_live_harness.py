@@ -124,6 +124,20 @@ def test_resources_the_run_created_may_be_deleted():
     assert not scope.allowed("DELETE", f"{FABRIC}/v1/admin/domains/d-other", None)
 
 
+def test_purview_reads_are_not_counted_as_writes():
+    scope = _scope()
+
+    class Response:
+        status_code = 200
+        content = b""
+
+    scope.record(
+        "POST", "https://contoso.purview.azure.com/datamap/api/search/query", Response()
+    )
+    scope.record("PATCH", f"{FABRIC}/v1/workspaces/ws/items/i", Response())
+    assert [w["method"] for w in scope.writes()] == ["PATCH"]
+
+
 def test_kit_cases_run_in_area_order_then_features(tmp_path):
     document = {
         "facts": {
@@ -192,7 +206,18 @@ def _dry_run(monkeypatch, spec):
             }
         }
     )
-    return runner.run_case(config, "standard", "dry-run", spec, {}), fabric
+    run = runner.LiveRun(config)
+    run.start()
+    if isinstance(spec, list):
+        return (
+            [
+                runner.run_case(run, "standard", f"dry-run-{i}", s)
+                for i, s in enumerate(spec)
+            ],
+            fabric,
+            run,
+        )
+    return runner.run_case(run, "standard", "dry-run", spec), fabric
 
 
 def test_a_case_executes_in_scope_undoes_and_proves_the_restore(monkeypatch):
@@ -226,3 +251,47 @@ def test_a_case_reports_every_unmet_expectation(monkeypatch):
     )
     assert len(result["failures"]) == 3
     assert fabric.writes == []
+
+
+def test_a_state_chain_is_undone_as_a_whole(monkeypatch):
+    # The kit splits work into cases sharing a state: an earlier "undo: false" case's
+    # changes are undone by the state's last case, and the tenant must equal the
+    # snapshot taken before the state's first change.
+    results, fabric, run = _dry_run(
+        monkeypatch,
+        [
+            {"state": "s", "execute": {"kinds": ["create_domain"]}, "undo": False},
+            {"state": "s", "execute": {"kinds": ["set_item_description"]}},
+        ],
+    )
+    assert [r["failures"] for r in results] == [[], []]
+    kinds = [w[0] for w in fabric.writes]
+    assert kinds.count("create_domain") == kinds.count("delete_domain") >= 1
+    assert results[1]["measurements"]["restore_differences"] == 0
+    assert not run.states["s"].pending
+
+
+def test_names_that_existed_before_the_run_are_never_created():
+    scope = WriteScope(
+        {
+            "create_domain_names": ["Finance", "Lab Domain"],
+            "create_tag_names": ["PII", "Lab Tag"],
+        }
+    )
+    scope.protect(["finance"], ["PII"])
+    assert not scope.may_create_domain("Finance") and scope.may_create_domain(
+        "Lab Domain"
+    )
+    assert not scope.allowed(
+        "POST", f"{FABRIC}/v1/admin/domains", {"displayName": "Finance"}
+    )
+    assert not scope.allowed(
+        "POST",
+        f"{FABRIC}/v1/admin/tags/bulkCreateTags",
+        {"createTagsRequest": [{"displayName": "PII"}]},
+    )
+    assert scope.allowed(
+        "POST",
+        f"{FABRIC}/v1/admin/tags/bulkCreateTags",
+        {"createTagsRequest": [{"displayName": "Lab Tag"}]},
+    )
