@@ -26,6 +26,11 @@ def pytest_addoption(parser):
         default=None,
         help="Only run live cases of this area (e.g. standard, feature:mirror_sql).",
     )
+    parser.addoption(
+        "--p2f-skip-passed",
+        default=None,
+        help="Comma-separated progress.jsonl files; cases that passed there are not rerun.",
+    )
 
 
 def pytest_configure(config):
@@ -55,9 +60,24 @@ def pytest_generate_tests(metafunc):
         "P2F_LIVE_AREA"
     )
     cases = [c for c in live.cases() if area is None or c["area"] == area]
+    passed = _passed(metafunc.config.getoption("--p2f-skip-passed", None))
+    cases = [c for c in cases if (c["area"], c["case"]) not in passed]
     metafunc.parametrize(
         "live_case", cases, ids=[f"{c['area']}::{c['case']}" for c in cases]
     )
+
+
+def _passed(files):
+    found = set()
+    for path in (files or "").split(","):
+        if not path.strip() or not os.path.exists(path.strip()):
+            continue
+        with open(path.strip(), encoding="utf-8") as handle:
+            for line in handle:
+                record = json.loads(line)
+                if not record.get("failures") and not record.get("error"):
+                    found.add((record["area"], record["case"]))
+    return found
 
 
 @pytest.fixture(scope="session")

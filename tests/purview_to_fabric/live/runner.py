@@ -34,6 +34,7 @@ Case contract (every key optional unless stated):
 An op selector is ``{"kind": str, "source": <qualified name or name>, "op_id_prefix": str}``.
 """
 
+import re
 import shlex
 import shutil
 import subprocess
@@ -66,6 +67,7 @@ class _State:
         )
         self.pending = False  # executed work not yet undone
         self.inventoried: set = set()  # personas that have read the source here
+        self.workspaces: set = set()  # workspaces whose state ``before`` holds
 
 
 class LiveRun:
@@ -80,10 +82,25 @@ class LiveRun:
             {}
         )  # round -> folder with the operator's inventory
         self.initial: Optional[Dict[str, Any]] = None
+        self.caches: Dict[str, Any] = {}
+
+    def cache(self, persona: str):
+        """The Fabric read cache shared by a persona's sessions (reads depend on identity)."""
+
+        from sempy_labs.migration._purview_to_fabric._fabric import FabricReadCache
+
+        return self.caches.setdefault(persona, FabricReadCache(ttl_seconds=3600))
+
+    def forget_reads(self, keep: Optional[str] = None) -> None:
+        """Changes made outside a persona's own sessions invalidate its reads."""
+
+        for persona, cache in self.caches.items():
+            if persona != keep:
+                cache.invalidate()
 
     def start(self) -> None:
         with harness.as_persona(self.config, self.config.facts["operator"]):
-            self.initial = harness.snapshot(self.config)
+            self.initial = harness.snapshot(self.config, workspaces=[])
         self.scope.protect(
             [d["displayName"] for d in self.initial["domains"]],
             [t.get("name") or t.get("displayName") for t in self.initial["tags"]],
@@ -109,7 +126,9 @@ class LiveRun:
                 harness.write_guard(self.config, self.scope),
                 harness.as_persona(self.config, persona),
             ):
-                session = harness.make_session(self.config, persona, state.folder)
+                session = harness.make_session(
+                    self.config, persona, state.folder, self.cache(persona)
+                )
                 if session.connect()["blocked"]:
                     failures.append("cleanup could not connect")
                 else:
@@ -246,6 +265,7 @@ def run_case(
     if spec.get("mutate_round") is not None:
         mutate(config, spec["mutate_round"])
         run.round += 1
+        run.forget_reads()
         measure["round"] = run.round
     mark = len(run.scope.log)
     refused = len(run.scope.refused)
@@ -256,6 +276,8 @@ def run_case(
         failures.extend(
             f"refused by the write guard: {r}" for r in run.scope.refused[refused:]
         )
+        if run.scope.writes(mark):
+            run.forget_reads(keep=persona)
     result["writes"] = len(run.scope.writes(mark))
     return result
 
@@ -271,7 +293,9 @@ def _run_case_body(run, area, case, spec, state, persona, result, expect) -> Non
             or "max_inventory_seconds" in expect
         ):
             inventory = not _seed_from_baseline(run, state, persona)
-        session = harness.make_session(config, persona, state.folder)
+        session = harness.make_session(
+            config, persona, state.folder, run.cache(persona)
+        )
         connection = session.connect()
         measure["connect_blocked"] = connection["blocked"]
         if connection["blocked"]:
@@ -288,7 +312,13 @@ def _run_case_body(run, area, case, spec, state, persona, result, expect) -> Non
                 and not session.state.records("tasks")
                 and not session.state.records("decisions")
             ):
-                run.baselines[run.round] = state.folder
+                # A frozen copy: later cases in this state must not leak into others.
+                baseline = harness.new_state_dir()
+                shutil.rmtree(baseline)
+                shutil.copytree(
+                    state.folder, baseline, ignore=shutil.ignore_patterns("*.leases")
+                )
+                run.baselines[run.round] = baseline
         snapshot = session.state.latest_snapshot()
         if snapshot is not None:
             measure["objects"] = sum((snapshot.get("counts") or {}).values())
@@ -517,13 +547,22 @@ def execute_and_undo(
             )
         )
         return
-    if state.before is None:
-        state.before = harness.snapshot(run.config)
+    _extend_before(
+        run,
+        state,
+        {by_id[o].get("destination", {}).get("workspace_id") for o in wanted},
+    )
     session.approve(wanted)
     mark = len(scope.log)
     state.pending = True
     _until_done(session.execute)
     measure["writes"] = len(scope.writes(mark))
+    outside = _written_workspaces(scope.writes(mark)) - state.workspaces
+    _expect(
+        not outside,
+        f"writes to workspaces whose restore is not checked: {sorted(outside)}",
+        failures,
+    )
     statuses = {
         op_id: (session.state.get("tasks", op_id) or {}).get("status")
         for op_id in wanted
@@ -545,6 +584,29 @@ def execute_and_undo(
     if spec.get("undo", True) is False:
         return
     undo_state(run, session, state, spec.get("attest_reviews", True), failures, measure)
+
+
+def _extend_before(run: LiveRun, state: _State, workspaces) -> None:
+    """Record the state of these workspaces (and tenant domains/tags) before any write."""
+
+    new = {w for w in workspaces if w} - state.workspaces
+    if state.before is not None and not new:
+        return
+    taken = harness.snapshot(run.config, workspaces=new)
+    if state.before is None:
+        state.before = taken
+    else:
+        state.before["workspaces"].update(taken["workspaces"])
+    state.workspaces |= new
+
+
+def _written_workspaces(writes) -> set:
+    return {
+        m.group(1).lower()
+        for w in writes
+        for m in [re.search(r"/v1/workspaces/([0-9a-fA-F-]{36})/", w["url"])]
+        if m
+    }
 
 
 def _landing_defaults(run: LiveRun, session, ops, spec) -> bool:
@@ -611,7 +673,7 @@ def undo_state(
         for op in plan["operations"]
         if op["status"] in ("blocked", "manual", "needs_decision")
     ]
-    after = harness.snapshot(run.config)
+    after = harness.snapshot(run.config, workspaces=state.workspaces)
     diff = harness.differences(state.before, after) if state.before is not None else []
     measure["restore_differences"] = len(diff)
     _expect(
@@ -633,6 +695,7 @@ def undo_state(
     )
     if not diff:
         state.before, state.pending = None, False
+        state.workspaces = set()
 
 
 def _undo_consents(session, plan) -> bool:

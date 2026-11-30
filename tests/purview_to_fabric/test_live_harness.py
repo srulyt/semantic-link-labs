@@ -187,17 +187,23 @@ def _dry_run(monkeypatch, spec):
 
     fabric, stores = fakes.FakeFabric(), {}
 
-    def make_session(config, persona, state_dir):
+    def make_session(config, persona, state_dir, read_cache=None):
         store = stores.setdefault(state_dir, MemoryStateStore())
-        return fakes.make_session(store=store, fabric=fabric, fabric_assets=True)[0]
+        return fakes.make_session(
+            store=store,
+            fabric=fabric,
+            fabric_assets=True,
+            fabric_read_cache=read_cache,
+        )[0]
 
-    def snapshot(config):
+    def snapshot(config, workspaces=None):
         return copy.deepcopy(
             {
                 "items": fabric.items,
                 "domains": fabric.domains,
                 "tags": fabric.tags,
                 "ws": fabric.workspace_domain,
+                "workspaces": {},
             }
         )
 

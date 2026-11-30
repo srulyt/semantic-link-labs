@@ -20,7 +20,7 @@ import os
 import re
 import tempfile
 import time
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 FABRIC = "https://api.fabric.microsoft.com"
 FABRIC_SCOPE = "https://api.fabric.microsoft.com/.default"
@@ -227,8 +227,13 @@ def as_persona(config: LiveConfig, persona: str) -> Iterator[Any]:
         sll_auth.token_provider.reset(token)
 
 
-def make_session(config: LiveConfig, persona: str, state_dir: str):
-    """A MigrationSession for ``persona`` with a local JSON state store shared by ``state_dir``."""
+def make_session(
+    config: LiveConfig, persona: str, state_dir: str, read_cache: Any = None
+):
+    """A MigrationSession for ``persona`` with a local JSON state store shared by ``state_dir``.
+
+    ``read_cache`` (a ``FabricReadCache``) is shared by the persona's sessions in a run.
+    """
 
     from sempy_labs.migration._purview_to_fabric._auth import credential_token_provider
     from sempy_labs.migration._purview_to_fabric._engine import MigrationSession
@@ -253,6 +258,7 @@ def make_session(config: LiveConfig, persona: str, state_dir: str):
         SemanticLinkFabricAdapter(),
         provider,
         workspace=(config.facts.get("state") or {}).get("workspace_id"),
+        fabric_read_cache=read_cache,
     )
 
 
@@ -443,8 +449,14 @@ def write_guard(
 
 
 # -- snapshots ---------------------------------------------------------------------------------
-def snapshot(config: LiveConfig) -> Dict[str, Any]:
-    """The Fabric state a run may touch, read by the operator with independent GETs."""
+def snapshot(
+    config: LiveConfig, workspaces: Optional[Iterable[str]] = None
+) -> Dict[str, Any]:
+    """The Fabric state a run may touch, read by the operator with independent GETs.
+
+    ``workspaces`` limits the per-workspace part to those workspaces (default: every
+    workspace in the write scope); tenant domains and tags are always read.
+    """
 
     import requests
 
@@ -452,7 +464,11 @@ def snapshot(config: LiveConfig) -> Dict[str, Any]:
     headers = {"Authorization": f"Bearer {token}"}
 
     def get(path):
-        response = requests.get(FABRIC + path, headers=headers, timeout=120)
+        for _ in range(8):
+            response = requests.get(FABRIC + path, headers=headers, timeout=120)
+            if response.status_code != 429:
+                break
+            time.sleep(min(float(response.headers.get("Retry-After") or 30), 120))
         response.raise_for_status()
         return response.json()
 
@@ -498,10 +514,10 @@ def snapshot(config: LiveConfig) -> Dict[str, Any]:
         ),
         "workspaces": {},
     }
-    for ws in sorted(
-        set(scope.get("workspace_ids") or [])
-        | set(scope.get("landing_workspace_ids") or [])
-    ):
+    in_scope = set(scope.get("workspace_ids") or []) | set(
+        scope.get("landing_workspace_ids") or []
+    )
+    for ws in sorted(in_scope if workspaces is None else set(workspaces) & in_scope):
         items = pages(f"/v1/workspaces/{ws}/items", "value")
         entry: Dict[str, Any] = {
             "domain": get(f"/v1/admin/workspaces/{ws}").get("domainId"),
