@@ -1279,6 +1279,7 @@ def make_session(
     fabric: Optional[FakeFabric] = None,
     token: Optional[FakeTokenProvider] = None,
     migration_id: Optional[str] = None,
+    fabric_read_cache=None,
     **route_options,
 ):
     """A connected-ready MigrationSession over fakes, plus its HTTP session."""
@@ -1304,5 +1305,6 @@ def make_session(
         purview_client=client,
         migration_id=migration_id,
         source_options={"read_workers": 2},
+        fabric_read_cache=fabric_read_cache,
     )
     return session, http

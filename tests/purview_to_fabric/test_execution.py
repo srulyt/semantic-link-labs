@@ -10,6 +10,7 @@ from sempy_labs.migration._purview_to_fabric._execution import (
     ExecutionControl,
     Executor,
 )
+from sempy_labs.migration._purview_to_fabric._fabric import FabricReadCache
 from sempy_labs.migration._purview_to_fabric._state import (
     JsonFileStateStore,
     LeaseUnavailableError,
@@ -21,12 +22,13 @@ LH = f"{fakes.WS_SALES}/{fakes.ITEM_LH}"
 DS = f"{fakes.WS_SALES}/{fakes.ITEM_DS}"
 
 
-def _approved(fabric=None, store=None, **options):
+def _approved(fabric=None, store=None, fabric_read_cache=None, **options):
     fabric = fabric or fakes.FakeFabric()
     session, http = fakes.make_session(
         fabric=fabric,
         store=store if store is not None else MemoryStateStore(),
         fabric_assets=True,
+        fabric_read_cache=fabric_read_cache,
         **options,
     )
     session.connect()
@@ -83,8 +85,11 @@ def test_another_actors_approval_is_not_reused():
     assert ren.fabric.writes == []
 
 
-def test_destination_change_after_approval_is_preserved_and_reported():
-    session, fabric = _approved()
+@pytest.mark.parametrize("cached", [False, True])
+def test_destination_change_after_approval_is_preserved_and_reported(cached):
+    # With reused planning reads too, approved work is re-planned from fresh reads.
+    cache = FabricReadCache(ttl_seconds=3600) if cached else None
+    session, fabric = _approved(fabric_read_cache=cache)
     fabric._item(fakes.WS_SALES, fakes.ITEM_LH)[
         "description"
     ] = "Edited in Fabric by a steward"
@@ -97,6 +102,79 @@ def test_destination_change_after_approval_is_preserved_and_reported():
     assert (
         "Changed since approval"
         in _task(session, f"item_description|{LH}")["outcomes"][-1]["detail"]
+    )
+
+
+def _counting_reads(fabric):
+    reads = []
+    original = fabric.get_item
+
+    def get_item(workspace_id, item_id):
+        reads.append(item_id)
+        return original(workspace_id, item_id)
+
+    fabric.get_item = get_item
+    return reads
+
+
+def test_a_shared_read_cache_reuses_planning_reads_until_work_is_written():
+    cache = FabricReadCache(ttl_seconds=3600)
+    fabric = fakes.FakeFabric()
+    reads = _counting_reads(fabric)
+    session, _ = fakes.make_session(
+        fabric=fabric,
+        store=MemoryStateStore(),
+        fabric_assets=True,
+        fabric_read_cache=cache,
+    )
+    session.connect()
+    session.inventory()
+    first = session.plan()
+    planned = len(reads)
+    assert planned and session.plan()["fingerprint"] == first["fingerprint"]
+    assert len(reads) == planned  # the re-plan read nothing again
+
+    # Another session of the same identity reuses the reads as well.
+    other, _ = fakes.make_session(
+        fabric=fabric, store=session.store, fabric_read_cache=cache, fabric_assets=True
+    )
+    other.connect()
+    other.plan()
+    assert len(reads) == planned
+
+    session.approve([f"item_description|{LH}"])
+    mark = len(reads)
+    session.execute()
+    # Only the approved item is read again: to re-plan it, before its write and after.
+    assert set(reads[mark:]) == {fakes.ITEM_LH}
+    replanned = {op["op_id"]: op for op in session.plan()["operations"]}
+    # The write is seen: nothing is left to do for it.
+    assert replanned[f"item_description|{LH}"]["status"] in ("applied", "noop")
+
+
+def test_a_workspace_domain_changed_right_before_the_write_is_kept():
+    session, fabric = _approved()
+    op = next(
+        op
+        for op in session.plan()["operations"]
+        if op["kind"] == "assign_workspace_domain" and op["status"] == "ready"
+    )
+    workspace_id = op["destination"]["workspace_id"]
+    original = fabric.get_workspace_domain
+    calls = []
+
+    def get_workspace_domain(ws):
+        calls.append(ws)
+        # The execution plan sees the approved value; someone changes it just after.
+        if ws == workspace_id and len([c for c in calls if c == ws]) > 1:
+            return "someone-elses-domain"
+        return original(ws)
+
+    fabric.get_workspace_domain = get_workspace_domain
+    session.execute()
+    assert not [w for w in fabric.writes if w[0] == "assign_workspace_domain"]
+    assert "changed in Fabric after approval" in (
+        _task(session, op["op_id"])["outcomes"][-1]["detail"]
     )
 
 

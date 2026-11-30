@@ -235,6 +235,13 @@ class Executor:
             self.fabric.update_domain_description(dest["domain"], op["after"])
             return {"id": dest["domain"]}
         if kind == "assign_workspace_domain":
+            # Final check right before the write: a domain set since planning is kept.
+            before = (op.get("before") or {}).get("domain_id")
+            current = self.fabric.get_workspace_domain(dest["workspace_id"])
+            if op.get("before") is not None and (current or None) != (before or None):
+                raise _Conflict(
+                    "The workspace's domain was changed in Fabric after approval; it is kept."
+                )
             self.fabric.assign_workspace_domain(dest["domain"], dest["workspace_id"])
             return {"id": dest["workspace_id"]}
         if kind == "set_item_description":

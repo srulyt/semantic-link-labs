@@ -7,6 +7,7 @@ safeguard needs (a created ID, a tag's scope, per-item label results), the
 same documented endpoint is called through ``_base_api``.
 """
 
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from sempy_labs.migration._purview_to_fabric._auth import (
@@ -115,6 +116,156 @@ def check_from_probe(probe, denied_statuses=(401, 403)) -> Tuple[str, Optional[s
         if status in denied_statuses:
             return DENIED_PERMISSION, f"HTTP {status}"
         return UNKNOWN, safe_detail(str(exc), 200)
+
+
+class FabricReadCache:
+    """Fabric reads made while planning, reused by later plans of the same identity.
+
+    Planning reads the same items, tags and domains every time; with a cache a
+    re-plan does not repeat dozens of requests. Entries expire after
+    ``ttl_seconds`` and the whole cache is cleared by :meth:`invalidate`, which
+    sessions call after every execution, undo, inventory and connect. Writes never
+    rely on it: each write re-reads its destination first.
+
+    Parameters
+    ----------
+    ttl_seconds : float, default=120
+        How long a read is reused; 0 or less turns reuse off.
+    """
+
+    # Outcomes that do not change by asking again soon; others are retried.
+    _CACHED_ERRORS = ("denied", "not_found", "unsupported", "invalid")
+
+    def __init__(self, ttl_seconds: float = 120.0, clock=None):
+        import time
+
+        self.ttl_seconds = float(ttl_seconds)
+        self._clock = clock or time.monotonic
+        self._entries: Dict[Any, Tuple[float, bool, Any]] = {}
+        self.hits = 0
+        self.misses = 0
+
+    def invalidate(self, ids=None) -> None:
+        """Forget cached reads; with ``ids``, only tenant-wide reads and reads of those IDs."""
+
+        if ids is None:
+            self._entries.clear()
+            return
+        wanted = {str(i).lower() for i in ids if i}
+        for key in list(self._entries):
+            # An entry is about its most specific ID: the item of get_item(ws, item).
+            found = _GUID_TEXT.findall((key[1] + key[2]).lower())
+            if key[0] in _TENANT_READS or (found and found[-1] in wanted):
+                del self._entries[key]
+
+    def get(self, key: Any, read):
+        import copy
+
+        now = self._clock()
+        if self.ttl_seconds <= 0:
+            return read()
+        entry = self._entries.get(key)
+        if entry is None or now - entry[0] > self.ttl_seconds:
+            self.misses += 1
+            try:
+                entry = (now, True, read())
+            except Unverifiable as exc:
+                entry = (now, False, exc)
+            except FabricOperationError as exc:
+                if exc.kind not in self._CACHED_ERRORS:
+                    raise
+                entry = (now, False, exc)
+            self._entries[key] = entry
+        else:
+            self.hits += 1
+        if not entry[1]:
+            raise entry[2]
+        return copy.deepcopy(entry[2])
+
+
+# Reads whose answer only changes through writes; mirroring status is polled, so not cached.
+CACHED_READS = frozenset(
+    {
+        "list_workspaces",
+        "get_item",
+        "list_workspace_items",
+        "find_items_by_name",
+        "list_domains",
+        "get_workspace_domain",
+        "list_tags",
+        "list_labels",
+        "get_item_label",
+        "get_domain_default_label",
+        "workspace_name",
+        "list_domain_workspaces",
+        "list_tag_assignments",
+        "get_connection",
+        "list_lakehouse_tables",
+        "list_mirrored_databases",
+        "get_mirror_definition",
+        "list_databricks_catalogs",
+        "get_shortcut",
+    }
+)
+# Tenant-wide reads that any write may change.
+_GUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_TENANT_READS = frozenset(
+    {
+        "list_domains",
+        "list_tags",
+        "list_labels",
+        "list_tag_assignments",
+        "list_domain_workspaces",
+        "get_domain_default_label",
+        "list_databricks_catalogs",
+    }
+)
+
+
+class CachedReadsFabric:
+    """A Fabric adapter whose planning reads go through a :class:`FabricReadCache`.
+
+    Any write call is passed through and clears the cache first.
+    """
+
+    def __init__(self, fabric: "FabricAdapter", cache: FabricReadCache):
+        self._fabric = fabric
+        self._cache = cache
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._fabric, name)
+        if not callable(attr):
+            return attr
+        if name in CACHED_READS:
+
+            def cached(*args, **kwargs):
+                key = (name, repr(args), repr(sorted(kwargs.items())))
+                return self._cache.get(key, lambda: attr(*args, **kwargs))
+
+            return cached
+
+        if not name.startswith(_WRITE_PREFIXES):
+            return attr
+
+        def passthrough(*args, **kwargs):
+            self._cache.invalidate()
+            return attr(*args, **kwargs)
+
+        return passthrough
+
+
+_WRITE_PREFIXES = (
+    "create_",
+    "update_",
+    "assign_",
+    "unassign_",
+    "set_",
+    "apply_",
+    "unapply_",
+    "delete_",
+    "start_",
+    "stop_",
+)
 
 
 class FabricAdapter:

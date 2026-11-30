@@ -5,6 +5,8 @@ source, a Fabric adapter and a state store - so the same engine runs inside a
 Fabric notebook and offline against fakes.
 """
 
+import json
+import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -32,8 +34,10 @@ from sempy_labs.migration._purview_to_fabric._execution import (
     PersistenceError,
 )
 from sempy_labs.migration._purview_to_fabric._fabric import (
+    CachedReadsFabric,
     FabricAdapter,
     FabricOperationError,
+    FabricReadCache,
     run_preflight,
 )
 from sempy_labs.migration._purview_to_fabric._http import PurviewClient
@@ -77,6 +81,15 @@ _ADMIN_ONLY = {
 }
 
 ProgressCallback = Callable[[int, int, str], None]
+_GUID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _ids_in(values: Any) -> set:
+    """Every GUID mentioned in ``values`` (operation IDs, destinations)."""
+
+    return {m.lower() for m in _GUID.findall(json.dumps(values, default=str))}
 
 
 class MigrationBlockedError(Exception):
@@ -105,6 +118,9 @@ class MigrationSession:
         in the store is reopened, or a new one is created.
     source_options : dict, default=None
         Extra keyword arguments for :class:`PurviewSource`.
+    fabric_read_cache : FabricReadCache, default=None
+        Reuse planning reads across plans (sessions of the same identity may share
+        one). By default every plan reads Fabric again.
     """
 
     def __init__(
@@ -118,12 +134,16 @@ class MigrationSession:
         migration_id: Optional[str] = None,
         source_options: Optional[Dict[str, Any]] = None,
         purview_client: Optional[PurviewClient] = None,
+        fabric_read_cache: Optional[FabricReadCache] = None,
     ):
         if not purview_account or not str(purview_account).strip():
             raise ValueError("A Purview account name is required.")
         self.purview_account = str(purview_account).strip()
         self.store = store
         self.fabric = fabric
+        self.read_cache = fabric_read_cache or FabricReadCache(ttl_seconds=0)
+        # Planning reads only; execution and undo always read Fabric directly.
+        self._planning_fabric = CachedReadsFabric(fabric, self.read_cache)
         self.token_provider = purview_token_provider
         if purview_client is None:
             if purview_http_session is None:
@@ -650,7 +670,7 @@ class MigrationSession:
             k: {"value": v}
             for k, v in self._actor_decisions().subjects("match").items()
         }
-        results = match_assets(assets, self.fabric, chosen)
+        results = match_assets(assets, self._planning_fabric, chosen)
         self._apply_landings(results, {a["object_key"]: a for a in assets})
         return results
 
@@ -698,7 +718,7 @@ class MigrationSession:
             if destination is None or result["status"] == MATCHED:
                 continue
             try:
-                item = self.fabric.get_item(
+                item = self._planning_fabric.get_item(
                     destination["workspace_id"], destination["item_id"]
                 )
             except FabricOperationError:
@@ -788,7 +808,9 @@ class MigrationSession:
         if snapshot is None:
             raise MigrationBlockedError("Run an inventory before planning.")
         matches = self.matches()
-        built = Planner(state, snapshot["snapshot_id"], self.fabric, matches).build()
+        built = Planner(
+            state, snapshot["snapshot_id"], self._planning_fabric, matches
+        ).build()
         # Superseding generations read their own decisions; re-plan until the
         # mapping from base operation to generation is stable.
         aliases: Dict[str, str] = {}
@@ -802,7 +824,7 @@ class MigrationSession:
                 break
             aliases = found
             built = Planner(
-                state, snapshot["snapshot_id"], self.fabric, matches, aliases
+                state, snapshot["snapshot_id"], self._planning_fabric, matches, aliases
             ).build()
         self._annotate_permissions(built["operations"])
         self._block_source_dependent(state, snapshot, built["operations"])
@@ -1292,13 +1314,45 @@ class MigrationSession:
         """
 
         self._refresh_for_execution()
+        # Approved work is re-planned from fresh reads of what it touches (FR-11).
+        targets = self._approved_targets()
+        self.read_cache.invalidate(targets)
         plan = self.plan()
         operations = plan["operations"]
         if wave is not None:
             operations = [op for op in operations if op.get("wave") == wave]
-        return self._run_operations(
-            operations, max_ops, "execution", plan_revision=plan.get("revision")
+        try:
+            return self._run_operations(
+                operations, max_ops, "execution", plan_revision=plan.get("revision")
+            )
+        finally:
+            self.read_cache.invalidate(
+                targets | _ids_in([op.get("destination") for op in operations])
+            )
+
+    def _approved_targets(self) -> set:
+        """IDs named by approved operations that have not been applied yet."""
+
+        state = self._require_connected()
+        applied = {
+            t["task_id"]
+            for t in state.records("tasks")
+            if t.get("status") == contract.APPLIED
+        }
+        return _ids_in(
+            [
+                op_id
+                for a in state.records("approvals")
+                if not a.get("revoked")
+                for op_id in a.get("operations") or {}
+                if op_id not in applied
+            ]
         )
+
+    def refresh_fabric_reads(self) -> None:
+        """Re-read Fabric on the next plan instead of reusing recent planning reads."""
+
+        self.read_cache.invalidate()
 
     def _refresh_for_execution(self) -> None:
         state = self._require_connected()
@@ -1655,7 +1709,7 @@ class MigrationSession:
         latest = self.latest_undo_plan()
         if task_ids is None:
             task_ids = (latest or {}).get("selection") or []
-        built = UndoPlanner(state, self.fabric, list(task_ids)).build()
+        built = UndoPlanner(state, self._planning_fabric, list(task_ids)).build()
         self._annotate_permissions(built["operations"])
         signature = contract.payload_hash(
             [built["selection"]]
@@ -1709,6 +1763,12 @@ class MigrationSession:
         """Run approved reversals in dependency order (FR-33); unapproved ones never run."""
 
         self._refresh_for_execution()
-        return self._run_operations(
-            self.plan_undo()["operations"], max_ops, "undo_execution"
-        )
+        targets = self._approved_targets()
+        self.read_cache.invalidate(targets)
+        operations = self.plan_undo()["operations"]
+        try:
+            return self._run_operations(operations, max_ops, "undo_execution")
+        finally:
+            self.read_cache.invalidate(
+                targets | _ids_in([op.get("destination") for op in operations])
+            )
