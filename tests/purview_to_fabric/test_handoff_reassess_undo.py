@@ -487,6 +487,10 @@ def _tagged_fabric():
 
 def test_reused_tags_and_existing_assignments_are_never_removed():
     session, fabric, _ = _executed(_tagged_fabric())
+    # Once applied, a reused tag is still shown as a reuse, never as a creation.
+    replanned = {op["op_id"]: op for op in session.plan()["operations"]}
+    assert replanned["tag|pii"]["kind"] == "reuse_tag"
+    assert replanned[FIN_TAG]["kind"] == "create_tag"
     ops = _undo_ops(session.plan_undo([TAGS, "tag|pii", FIN_TAG]))
     assert (ops["tag|pii"]["kind"], ops["tag|pii"]["status"]) == ("keep", "noop")
     session.approve_undo()

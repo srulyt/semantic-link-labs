@@ -1025,6 +1025,9 @@ class Planner:
             applied = self._applied_id(op_id)
             if applied:
                 op["status"] = DONE
+                recorded = dispatch_record(self._latest_applied_task(op_id)) or {}
+                if recorded.get("kind") == "reuse_tag":
+                    op.update(kind="reuse_tag", requires=None)
                 # A reused tag keeps its own scope; read it back by identity.
                 known = next((t for t in catalog or [] if t.get("id") == applied), None)
                 op["destination"] = {
