@@ -29,6 +29,8 @@ AZURE_CLI_CLIENT_ID = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"
 # Evolution mutates the source and the destination, so it runs after every other area.
 AREAS = ("standard", "scale", "delegation", "revert", "gap")
 LAST_AREAS = ("evolution",)
+# Fabric reads that are POSTs: they change nothing and are allowed anywhere.
+READ_POSTS = ("/getMirroringStatus", "/getTablesMirroringStatus", "/getDefinition")
 
 
 class GuardError(RuntimeError):
@@ -274,6 +276,7 @@ class WriteScope:
         self.protected_domains: set = set()
         self.protected_tags: set = set()
         self.log: List[Dict[str, Any]] = []
+        self.refused: List[str] = []
 
     def protect(self, domain_names, tag_names) -> None:
         self.protected_domains = {str(n).casefold() for n in domain_names}
@@ -291,11 +294,14 @@ class WriteScope:
         )
 
     def writes(self, since: int = 0) -> List[Dict[str, Any]]:
-        # Purview is only read; its search and query POSTs are not writes.
+        # Purview is only read; its search and query POSTs are not writes, nor are
+        # Fabric's POST reads (mirroring status, item definitions).
         return [
             e
             for e in self.log[since:]
-            if e["method"] != "GET" and "purview" not in e.get("url", "")
+            if e["method"] != "GET"
+            and "purview" not in e.get("url", "")
+            and not e.get("url", "").endswith(READ_POSTS)
         ]
 
     def allowed(self, method: str, url: str, body: Any) -> bool:
@@ -307,6 +313,8 @@ class WriteScope:
                 ("/search/query", "/query")
             )
         if method == "GET":
+            return True
+        if method == "POST" and url.split("?")[0].endswith(READ_POSTS):
             return True
         path = "/" + re.sub(r"/+", "/", url.split("?")[0].replace(FABRIC, "")).lstrip(
             "/"
@@ -418,6 +426,7 @@ def write_guard(
             except ValueError:
                 body = None
         if not scope.allowed(method, url, body):
+            scope.refused.append(f"{method} {url.split('?')[0]}")
             raise GuardError(
                 f"Refused by the live write guard: {method} {url.split('?')[0]}"
             )

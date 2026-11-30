@@ -138,6 +138,19 @@ def test_purview_reads_are_not_counted_as_writes():
     assert [w["method"] for w in scope.writes()] == ["PATCH"]
 
 
+def test_fabric_reads_that_are_posts_are_allowed_and_not_counted():
+    scope = _scope()
+    url = f"{FABRIC}/v1/workspaces/any/mirroredDatabases/m/getMirroringStatus"
+    assert scope.allowed("POST", url, None)
+
+    class Response:
+        status_code = 200
+        content = b""
+
+    scope.record("POST", url, Response())
+    assert scope.writes() == []
+
+
 def test_kit_cases_run_in_area_order_then_features(tmp_path):
     document = {
         "facts": {

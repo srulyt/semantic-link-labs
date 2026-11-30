@@ -44,6 +44,14 @@ from typing import Any, Dict, List, Optional
 from tests.purview_to_fabric.live import harness
 
 READY = "ready"
+# Operations on a workspace or the tenant that list every asset they cover as a source.
+_SHARED_OP_KINDS = (
+    "assign_workspace_domain",
+    "create_domain",
+    "reuse_domain",
+    "create_tag",
+    "reuse_tag",
+)
 
 
 class CaseFailure(AssertionError):
@@ -240,6 +248,21 @@ def run_case(
         run.round += 1
         measure["round"] = run.round
     mark = len(run.scope.log)
+    refused = len(run.scope.refused)
+    try:
+        _run_case_body(run, area, case, spec, state, persona, result, expect)
+    finally:
+        # A refused request is a tool write outside scope, or a read the guard misjudged.
+        failures.extend(
+            f"refused by the write guard: {r}" for r in run.scope.refused[refused:]
+        )
+    result["writes"] = len(run.scope.writes(mark))
+    return result
+
+
+def _run_case_body(run, area, case, spec, state, persona, result, expect) -> None:
+    config = run.config
+    failures, measure = result["failures"], result["measurements"]
     with harness.write_guard(config, run.scope), harness.as_persona(config, persona):
         inventory = _needs_inventory(run, spec, state, persona)
         if inventory and not (
@@ -253,8 +276,7 @@ def run_case(
         measure["connect_blocked"] = connection["blocked"]
         if connection["blocked"]:
             check_connect(expect, connection, failures)
-            result["writes"] = len(run.scope.writes(mark))
-            return result
+            return
         if inventory:
             started = time.perf_counter()
             snapshot = session.inventory()
@@ -285,8 +307,6 @@ def run_case(
             execute_and_undo(
                 run, session, state, spec, plan, objects, failures, measure
             )
-    result["writes"] = len(run.scope.writes(mark))
-    return result
 
 
 def check_connect(
@@ -422,12 +442,14 @@ def check(
                     failures,
                 )
         if item.get("no_ops"):
-            # "noop" (already in sync) and "excluded" (Fabric value kept) never write.
+            # "noop" (already in sync) and "excluded" (Fabric value kept) never write;
+            # workspace- and tenant-level ops (domains) list every asset they cover.
             ops = [
                 op
                 for op in plan["operations"]
                 if obj["object_key"] in (op.get("source_keys") or [])
                 and op["status"] not in ("noop", "excluded")
+                and op["kind"] not in _SHARED_OP_KINDS
             ]
             _expect(
                 not ops,
@@ -555,26 +577,26 @@ def undo_state(
     scope = run.scope
     candidates = [t["task_id"] for t in session.undo_candidates()]
     plan = session.plan_undo(candidates)
-    reviews = [
-        op["op_id"]
-        for op in plan["operations"]
-        if any("record the review" in b for b in op["blockers"])
-    ]
-    if reviews and attest:
-        session.decide_many(
-            [(op_id, "attest", True) for op_id in reviews],
-            reason="live run: reviewed by the operator",
-        )
+    # Some reversals finish in steps (a mirror is stopped before it can be deleted).
+    for attempt in range(12):
+        if attest and _undo_consents(session, plan):
+            plan = session.plan_undo(candidates)
+        if attempt == 0:
+            measure["undo_statuses"] = sorted(
+                {op["status"] for op in plan["operations"]}
+            )
+        if not any(op["status"] == READY for op in plan["operations"]):
+            break
+        if attempt:
+            time.sleep(15)
+        session.approve_undo()
+        _until_done(session.execute_undo)
         plan = session.plan_undo(candidates)
-    measure["undo_statuses"] = sorted({op["status"] for op in plan["operations"]})
     kept = [
         f"{op['op_id']}={op['status']} {(op.get('blockers') or [''])[0][:150]}"
         for op in plan["operations"]
         if op["status"] in ("blocked", "manual", "needs_decision")
     ]
-    if any(op["status"] == READY for op in plan["operations"]):
-        session.approve_undo()
-        _until_done(session.execute_undo)
     after = harness.snapshot(run.config)
     diff = harness.differences(state.before, after) if state.before is not None else []
     measure["restore_differences"] = len(diff)
@@ -597,6 +619,24 @@ def undo_state(
     )
     if not diff:
         state.before, state.pending = None, False
+
+
+def _undo_consents(session, plan) -> bool:
+    """Record the operator's reviews and consent to delete mirrors this run created."""
+
+    decided = [
+        (op["op_id"], "attest", True)
+        for op in plan["operations"]
+        if any("record the review" in b for b in op["blockers"])
+    ] + [
+        # Mirrors this run created hold only test data: their copy may be deleted.
+        (op["op_id"], "delete_data", "delete")
+        for op in plan["operations"]
+        if op.get("choice_aspect") == "delete_data" and op.get("choice") != "delete"
+    ]
+    if decided:
+        session.decide_many(decided, reason="live run: reviewed by the operator")
+    return bool(decided)
 
 
 def _until_done(step, rounds: int = 60) -> None:
