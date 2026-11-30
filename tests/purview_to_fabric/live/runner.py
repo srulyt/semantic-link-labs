@@ -493,6 +493,20 @@ def execute_and_undo(
         and in_scope(op, scope)
         and (not kinds or op["kind"] in kinds)
     ]
+    # Approving an operation includes its ready prerequisites (a tag before its use).
+    by_id = {op["op_id"]: op for op in plan["operations"]}
+    queue = list(wanted)
+    while queue:
+        for dep in by_id.get(queue.pop(), {}).get("depends_on") or []:
+            needed = by_id.get(dep)
+            if (
+                needed is not None
+                and dep not in wanted
+                and needed["status"] == READY
+                and in_scope(needed, scope)
+            ):
+                wanted.append(dep)
+                queue.append(dep)
     measure["approved"] = len(wanted)
     if not wanted:
         failures.append(

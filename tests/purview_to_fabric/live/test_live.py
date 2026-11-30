@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 import traceback
 
 import pytest
@@ -22,6 +23,7 @@ def _progress(result):
 def test_live_case(live_case, live_run, live_results):
     from tests.purview_to_fabric.live import runner
 
+    started = time.time()
     try:
         result = runner.run_case(
             live_run, live_case["area"], live_case["case"], live_case["spec"]
@@ -32,9 +34,11 @@ def test_live_case(live_case, live_run, live_results):
                 "area": live_case["area"],
                 "case": live_case["case"],
                 "error": traceback.format_exc()[-3000:],
+                "seconds": round(time.time() - started),
             }
         )
         raise
+    result["seconds"] = round(time.time() - started)
     live_results.append(result)
     _progress(result)
     assert not result["failures"], "\n".join(result["failures"])
