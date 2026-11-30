@@ -65,6 +65,71 @@ def test_state_round_trips_identities_values_and_unknown_properties(
     assert again["added_by_newer_version"] == {"keep": True}
 
 
+def _signature(path):
+    stat = path.stat()
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def test_json_store_rewrites_the_inventory_only_when_it_changes(tmp_path):
+    store = JsonFileStateStore(str(tmp_path))
+    state, migration_id, snapshot_id = _state()
+    store.save(state)
+    inventory = tmp_path / f"{migration_id}.source_objects.json"
+    main = tmp_path / f"{migration_id}.json"
+    assert "source_objects" not in json.loads(main.read_text(encoding="utf-8"))
+    before = _signature(inventory)
+
+    state.update("snapshots", snapshot_id, status=contract.SNAPSHOT_COMPLETE)
+    store.save(state)
+    assert _signature(inventory) == before
+
+    record = dict(state.records("source_objects")[0], name="renamed")
+    state.put("source_objects", record)
+    store.save(state)
+    assert _signature(inventory) != before
+    reopened = store.load(migration_id)
+    assert reopened.records("source_objects")[0]["name"] == "renamed"
+    assert (
+        reopened.get("snapshots", snapshot_id)["status"] == contract.SNAPSHOT_COMPLETE
+    )
+    assert [m["migration_id"] for m in store.list_migrations()] == [migration_id]
+
+
+def test_a_single_file_state_still_loads_and_is_split_when_saved(tmp_path):
+    state, migration_id, _ = _state()
+    main = tmp_path / f"{migration_id}.json"
+    main.write_text(json.dumps(state.to_document()), encoding="utf-8")
+    store = JsonFileStateStore(str(tmp_path))
+    reopened = store.load(migration_id)
+    assert reopened.records("source_objects")[0]["name"] == UNICODE
+    store.save(reopened)
+    assert "source_objects" not in json.loads(main.read_text(encoding="utf-8"))
+    again = JsonFileStateStore(str(tmp_path)).load(migration_id)
+    assert again.records("source_objects")[0]["name"] == UNICODE
+
+
+def test_another_sessions_inventory_change_is_kept_and_adopted(tmp_path):
+    state, migration_id, snapshot_id = _state()
+    JsonFileStateStore(str(tmp_path)).save(state)
+    mine_store, theirs_store = (
+        JsonFileStateStore(str(tmp_path)),
+        JsonFileStateStore(str(tmp_path)),
+    )
+    mine, theirs = mine_store.load(migration_id), theirs_store.load(migration_id)
+    record = dict(theirs.records("source_objects")[0], name="theirs")
+    theirs.put("source_objects", record)
+    theirs_store.save(theirs)
+
+    mine.update("snapshots", snapshot_id, status=contract.SNAPSHOT_COMPLETE)
+    mine_store.save(mine)
+    assert mine.records("source_objects")[0]["name"] == "theirs"
+    reopened = JsonFileStateStore(str(tmp_path)).load(migration_id)
+    assert reopened.records("source_objects")[0]["name"] == "theirs"
+    assert (
+        reopened.get("snapshots", snapshot_id)["status"] == contract.SNAPSHOT_COMPLETE
+    )
+
+
 def test_earlier_revisions_survive_a_whole_document_save(tmp_path):
     store = JsonFileStateStore(str(tmp_path))
     state, migration_id, snapshot_id = _state()

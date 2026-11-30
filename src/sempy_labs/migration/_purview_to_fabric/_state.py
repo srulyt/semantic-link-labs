@@ -78,6 +78,9 @@ def _file_lock(path: str, timeout: float = 30.0, stale_after: float = 120.0):
             pass
 
 
+SIDECAR_COLLECTIONS = ("source_objects", "relationships", "plans")
+
+
 def merge_documents(stored: Dict[str, Any], state: MigrationState) -> Dict[str, Any]:
     """The stored document with this session's changed records applied.
 
@@ -88,16 +91,7 @@ def merge_documents(stored: Dict[str, Any], state: MigrationState) -> Dict[str, 
 
     merged = state.to_document()
     for name in COLLECTIONS:
-        by_id = {r["record_id"]: r for r in stored.get(name, []) if isinstance(r, dict)}
-        dirty = state.dirty_ids(name)
-        for record_id, ours in state.collections[name].items():
-            theirs = by_id.get(record_id)
-            if theirs is None or (
-                record_id in dirty
-                and int(ours.get("revision", 1)) >= int(theirs.get("revision", 1))
-            ):
-                by_id[record_id] = ours
-        merged[name] = [by_id[k] for k in sorted(by_id)]
+        merged[name] = merge_collection(stored.get(name, []), state, name)
     superseded = {}
     for source in (stored.get("superseded") or {}, merged.get("superseded") or {}):
         for name, records in source.items():
@@ -109,6 +103,23 @@ def merge_documents(stored: Dict[str, Any], state: MigrationState) -> Dict[str, 
             name: list(b.values()) for name, b in superseded.items()
         }
     return merged
+
+
+def merge_collection(
+    stored: List[Dict[str, Any]], state: MigrationState, name: str
+) -> List[Dict[str, Any]]:
+    """One collection of a stored document with this session's changes applied."""
+
+    by_id = {r["record_id"]: r for r in stored if isinstance(r, dict)}
+    dirty = state.dirty_ids(name)
+    for record_id, ours in state.collections[name].items():
+        theirs = by_id.get(record_id)
+        if theirs is None or (
+            record_id in dirty
+            and int(ours.get("revision", 1)) >= int(theirs.get("revision", 1))
+        ):
+            by_id[record_id] = ours
+    return [by_id[k] for k in sorted(by_id)]
 
 
 class StateStore:
@@ -247,6 +258,10 @@ class MemoryStateStore(StateStore):
 class JsonFileStateStore(StateStore):
     """Stores one JSON document per migration in a local folder.
 
+    The large collections (source objects, relationships, plans) are kept in
+    sidecar files next to the document and rewritten only when they change, so
+    recording one task does not rewrite a whole-account inventory.
+
     Leases are lock files created with ``O_CREAT | O_EXCL``, which the local
     file system makes atomic; an expired lease is taken over by atomically
     renaming it away first, so only one taker can succeed.
@@ -323,17 +338,44 @@ class JsonFileStateStore(StateStore):
     def __init__(self, folder: str):
         self.folder = folder
         self.description = f"local folder '{folder}'"
+        # (mtime, size) of each sidecar as this store last read or wrote it.
+        self._seen: Dict[str, Any] = {}
 
     def _path(self, migration_id: str) -> str:
         safe = "".join(c for c in str(migration_id) if c.isalnum() or c in "-_")
         return os.path.join(self.folder, f"{safe}.json")
+
+    @staticmethod
+    def _sidecar(path: str, name: str) -> str:
+        return path[: -len(".json")] + f".{name}.json"
+
+    @staticmethod
+    def _signature(path: str):
+        stat = os.stat(path)
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def _read(self, path: str) -> Any:
+        with open(path, encoding="utf-8") as handle:
+            value = json.load(handle)
+        self._seen[path] = self._signature(path)
+        return value
+
+    def _write(self, path: str, value: Any, indent: Optional[int]) -> None:
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(value, ensure_ascii=False, indent=indent, default=str)
+            )
+        os.replace(temporary, path)
+        self._seen[path] = self._signature(path)
 
     def list_migrations(self) -> List[Dict[str, Any]]:
         if not os.path.isdir(self.folder):
             return []
         result = []
         for name in sorted(os.listdir(self.folder)):
-            if not name.endswith(".json") or ".v" in name:
+            # Sidecars (<id>.<collection>.json) and backups (<id>.v<n>.json) are skipped.
+            if not name.endswith(".json") or "." in name[: -len(".json")]:
                 continue
             with open(os.path.join(self.folder, name), encoding="utf-8") as handle:
                 document = json.load(handle)
@@ -346,8 +388,11 @@ class JsonFileStateStore(StateStore):
         if not os.path.exists(path):
             return None
         try:
-            with open(path, encoding="utf-8") as handle:
-                document = json.load(handle)
+            document = self._read(path)
+            for name in SIDECAR_COLLECTIONS:
+                side = self._sidecar(path, name)
+                if os.path.exists(side):
+                    document[name] = self._read(side)
         except ValueError as exc:
             raise StateCompatibilityError(
                 f"The saved state at '{path}' is not valid JSON; it may be corrupted. "
@@ -367,21 +412,36 @@ class JsonFileStateStore(StateStore):
             stored = None
             if state.upgraded_from is not None and os.path.exists(path):
                 # Keep the pre-upgrade document recoverable (AC-43.3).
-                backup = path[: -len(".json")] + f".v{state.upgraded_from}.json"
-                if not os.path.exists(backup):
-                    os.replace(path, backup)
+                base = path[: -len(".json")] + f".v{state.upgraded_from}"
+                if not os.path.exists(base + ".json"):
+                    os.replace(path, base + ".json")
+                    for name in SIDECAR_COLLECTIONS:
+                        side = self._sidecar(path, name)
+                        if os.path.exists(side):
+                            os.replace(side, f"{base}.{name}.json")
             elif os.path.exists(path):
-                with open(path, encoding="utf-8") as handle:
-                    stored = json.load(handle)
+                stored = self._read(path)
             document = merge_documents(stored, state) if stored else state.to_document()
-            temporary = path + ".tmp"
-            with open(temporary, "w", encoding="utf-8") as handle:
-                handle.write(
-                    json.dumps(document, ensure_ascii=False, indent=1, default=str)
-                )
-            os.replace(temporary, path)
+            adopted = {
+                k: v for k, v in document.items() if k not in SIDECAR_COLLECTIONS
+            }
+            for name in SIDECAR_COLLECTIONS:
+                merged = document.pop(name, [])
+                side = self._sidecar(path, name)
+                inline = stored is not None and name in stored  # single-file layout
+                exists = os.path.exists(side)
+                if exists and not inline:
+                    changed = self._signature(side) != self._seen.get(side)
+                    if not state.dirty_ids(name) and not changed:
+                        continue  # unchanged on disk and here: not rewritten
+                    merged = merge_collection(self._read(side), state, name)
+                elif not merged and not exists:
+                    continue
+                self._write(side, merged, None)
+                adopted[name] = merged
+            self._write(path, document, 1)
         state.mark_saved()
-        state.merge_from(document)
+        state.merge_from(adopted)
 
 
 # ---------------------------------------------------------------------------
