@@ -30,6 +30,7 @@ from sempy_labs.migration._purview_to_fabric._contract import (
     check_document,
     utc_now,
 )
+from sempy_labs.migration._purview_to_fabric._quiet import quiet_output
 
 
 class LeaseUnavailableError(Exception):
@@ -725,12 +726,13 @@ class LakehouseStateStore(StateStore):
                 }
                 for record in records
             ]
-            save_as_delta_table(
-                dataframe=pd.DataFrame(rows, columns=list(_ROW_SCHEMA)),
-                delta_table_name=table_name(collection),
-                write_mode="append",
-                schema=_ROW_SCHEMA,
-                lakehouse=self.lakehouse_id,
-                workspace=self.workspace_id,
-            )
+            with quiet_output():
+                save_as_delta_table(
+                    dataframe=pd.DataFrame(rows, columns=list(_ROW_SCHEMA)),
+                    delta_table_name=table_name(collection),
+                    write_mode="append",
+                    schema=_ROW_SCHEMA,
+                    lakehouse=self.lakehouse_id,
+                    workspace=self.workspace_id,
+                )
         state.mark_saved()

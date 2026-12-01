@@ -976,3 +976,68 @@ def test_asset_types_are_not_shadowed_by_other_products_names(
     from sempy_labs.migration._purview_to_fabric._coverage import source_for_type
 
     assert source_for_type(asset_type, qualified_name) == source
+
+
+# Notebook output (demo finding: one status line per state write pushed the widget away)
+def test_state_writes_and_fabric_calls_print_nothing(monkeypatch, capsys):
+    import sempy_labs._helper_functions as helpers
+    from sempy_labs.migration._purview_to_fabric import _contract as contract
+    from sempy_labs.migration._purview_to_fabric._state import LakehouseStateStore
+
+    def noisy_save(**kwargs):
+        print(
+            f"The dataframe has been saved as the '{kwargs['delta_table_name']}' table"
+        )
+
+    monkeypatch.setattr(helpers, "save_as_delta_table", noisy_save)
+    store = object.__new__(LakehouseStateStore)
+    store.lakehouse_id, store.workspace_id = "lh", "ws"
+    state = contract.MigrationState()
+    state.put(
+        "migration",
+        contract.make_migration(
+            tenant_id="t",
+            purview_account="p",
+            workspace_id="ws",
+            workspace_name="W",
+            actor="a",
+        ),
+    )
+    store.save(state)
+
+    def noisy_call():
+        print("Tags applied to the item")
+        return 7
+
+    assert SemanticLinkFabricAdapter._call(noisy_call, write=True) == 7
+    print("visible")
+    assert capsys.readouterr().out == "visible\n"
+
+
+def test_quiet_output_restores_stdout_when_threads_overlap():
+    import sys
+    import threading
+
+    from sempy_labs.migration._purview_to_fabric._quiet import quiet_output
+
+    original = sys.stdout
+    inside = threading.Barrier(2)
+    leave_first = threading.Event()
+
+    def first():
+        with quiet_output():
+            inside.wait()
+            leave_first.wait()
+
+    def second():
+        with quiet_output():
+            inside.wait()
+        leave_first.set()
+
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    # Overlapping exits in the other order than the entries still restore stdout.
+    assert sys.stdout is original

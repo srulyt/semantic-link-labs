@@ -21,6 +21,7 @@ from sempy_labs.migration._purview_to_fabric._contract import (
     UNKNOWN,
 )
 from sempy_labs.migration._purview_to_fabric._redaction import safe_detail
+from sempy_labs.migration._purview_to_fabric._quiet import quiet_output
 
 DOMAIN_NAME_LIMIT = 40
 DESCRIPTION_LIMIT = 256
@@ -565,7 +566,8 @@ class SemanticLinkFabricAdapter(FabricAdapter):
     @staticmethod
     def _call(fn, write: bool = False):
         try:
-            return fn()
+            with quiet_output():
+                return fn()
         except FabricOperationError:
             raise
         except Exception as exc:
