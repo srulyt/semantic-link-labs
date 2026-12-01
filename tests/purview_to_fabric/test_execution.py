@@ -440,6 +440,8 @@ def test_json_lease_takeover_has_a_single_winner(tmp_path):
             t.start()
         for t in threads:
             t.join()
+        # Every taker gets an answer (none crashes) and all see the same single winner.
+        assert len(owners) == 4
         assert len(set(owners)) == 1 and owners[0] != "crashed"
 
 

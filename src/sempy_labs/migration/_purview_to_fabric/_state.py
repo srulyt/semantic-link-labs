@@ -57,13 +57,14 @@ def _file_lock(path: str, timeout: float = 30.0, stale_after: float = 120.0):
             handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.close(handle)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
+            # Windows reports a lock file that is being deleted as PermissionError.
             try:
                 if time.time() - os.path.getmtime(path) > stale_after:
                     os.remove(path)  # left behind by a crashed process
                     continue
             except OSError:
-                continue
+                pass
             if time.time() > deadline:
                 raise LeaseUnavailableError(
                     f"The state lock '{path}' could not be acquired."
@@ -274,16 +275,17 @@ class JsonFileStateStore(StateStore):
     def claim(self, migration_id, op_id, owner, actor, ttl_seconds=900):
         path = self._lease_path(migration_id, op_id)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        for _ in range(3):
+        for _ in range(20):
             now = time.time()
             lease = _lease(migration_id, op_id, owner, actor, now, ttl_seconds)
             try:
                 handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
+            except (FileExistsError, PermissionError):
                 try:
                     with open(path, encoding="utf-8") as existing:
                         current = json.load(existing)
                 except (OSError, ValueError):
+                    time.sleep(0.01)  # removed or being removed by a taker
                     continue
                 if current.get("owner") == owner or current.get("expires_at", 0) > now:
                     return current
