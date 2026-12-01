@@ -59,6 +59,7 @@ class LiveConfig:
             if key not in self.facts:
                 raise ValueError(f"The test-kit manifest has no facts.{key}.")
         self._credentials: Dict[str, Any] = {}
+        self._state_roles: Dict[str, Optional[str]] = {}
         factory = self.facts.get("credential_factory") or os.environ.get(
             "P2F_LIVE_CREDENTIALS"
         )
@@ -125,6 +126,51 @@ class LiveConfig:
 
     def persona_has_purview(self, persona: str) -> bool:
         return (self.facts.get("personas") or {}).get(persona, {}).get("purview", True)
+
+    def state_writable(self, persona: str) -> bool:
+        """Whether ``persona``'s role on the migration-state workspace allows updates.
+
+        The live run keeps state in local files, so the real lakehouse permission is
+        read (as the operator) and modelled: Viewer, or no role, reads but cannot save.
+        """
+
+        if persona == self.facts["operator"]:
+            return True
+        workspace = (self.facts.get("state") or {}).get("workspace_id")
+        upn = str(
+            (self.facts.get("personas") or {}).get(persona, {}).get("upn") or ""
+        ).casefold()
+        if not workspace or not upn:
+            return True
+        if persona not in self._state_roles:
+            import requests
+
+            token = (
+                self.credential(self.facts["operator"])
+                .get_token("https://api.fabric.microsoft.com/.default")
+                .token
+            )
+            response = requests.get(
+                f"https://api.fabric.microsoft.com/v1/workspaces/{workspace}/roleAssignments",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=60,
+            )
+            response.raise_for_status()
+            self._state_roles[persona] = next(
+                (
+                    a.get("role")
+                    for a in response.json().get("value") or []
+                    if str(
+                        ((a.get("principal") or {}).get("userDetails") or {}).get(
+                            "userPrincipalName"
+                        )
+                        or ""
+                    ).casefold()
+                    == upn
+                ),
+                None,
+            )
+        return self._state_roles[persona] in ("Admin", "Member", "Contributor")
 
     def _build(self, spec: Dict[str, Any]):
         from azure.identity import (
@@ -232,6 +278,31 @@ def as_persona(config: LiveConfig, persona: str) -> Iterator[Any]:
         sll_auth.token_provider.reset(token)
 
 
+class ReadOnlyStore:
+    """A persona's view of the shared state when its workspace role cannot update it."""
+
+    def __init__(self, store):
+        self.store = store
+        self.description = store.description
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+    def save(self, state) -> None:
+        raise PermissionError(
+            "403 This request is not authorized to perform this operation"
+        )
+
+    def claim(self, *args, **kwargs):
+        from sempy_labs.migration._purview_to_fabric._state import (
+            LeaseUnavailableError,
+        )
+
+        raise LeaseUnavailableError(
+            "The lease table cannot be updated with your access."
+        )
+
+
 def make_session(
     config: LiveConfig, persona: str, state_dir: str, read_cache: Any = None
 ):
@@ -257,9 +328,12 @@ def make_session(
             raise RuntimeError("This persona has no Purview access in this run.")
 
         provider.description = f"live persona {persona} (no Purview)"  # type: ignore[attr-defined]
+    store = JsonFileStateStore(state_dir)
+    if not config.state_writable(persona):
+        store = ReadOnlyStore(store)
     return MigrationSession(
         config.facts["purview_account"],
-        JsonFileStateStore(state_dir),
+        store,
         SemanticLinkFabricAdapter(),
         provider,
         workspace=(config.facts.get("state") or {}).get("workspace_id"),
