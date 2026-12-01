@@ -45,6 +45,24 @@ def test_connect_blocks_a_purview_identity_from_another_tenant():
     assert http.calls == []  # nothing was read from the wrong tenant
 
 
+def test_connect_blocks_when_the_migration_workspace_cannot_be_opened():
+    # Live: a viewer without access to the migration workspace got a crash.
+    fabric = fakes.FakeFabric()
+
+    def not_found(workspace=None):
+        raise ValueError("The 'ws-state' workspace was not found.")
+
+    fabric.resolve_workspace = not_found
+    store = MemoryStateStore()
+    session, _ = fakes.make_session(fabric=fabric, store=store)
+    connection = session.connect()
+    assert connection["blocked"]
+    assert "cannot be found or opened with your access" in connection["message"]
+    assert store.list_migrations() == []  # no migration was created
+    with pytest.raises(MigrationBlockedError):
+        session.inventory()
+
+
 def test_connect_blocks_a_migration_of_another_source_account():
     store = MemoryStateStore()
     first, _ = fakes.make_session(store=store)

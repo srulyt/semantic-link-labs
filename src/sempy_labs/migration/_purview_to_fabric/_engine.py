@@ -202,7 +202,19 @@ class MigrationSession:
         self.persistence_error = None
         fabric_tenant = self.fabric.tenant_id()
         actor = self.fabric.actor() or {}
-        workspace_name, workspace_id = self.fabric.resolve_workspace(self.workspace)
+        workspace_problem = None
+        try:
+            workspace_name, workspace_id = self.fabric.resolve_workspace(self.workspace)
+        except Exception as exc:
+            # FR-03: missing access is reported, never a crash.
+            workspace_name, workspace_id = (
+                str(self.workspace) if self.workspace else None
+            ), None
+            workspace_problem = (
+                f"The migration workspace '{self.workspace or 'of this notebook'}' cannot "
+                f"be found or opened with your access ({safe_detail(str(exc), 200)}). "
+                "Ask a workspace administrator to add you to it."
+            )
 
         purview_identity: Dict[str, Optional[str]] = {}
         purview_error = None
@@ -217,7 +229,7 @@ class MigrationSession:
             purview_error = safe_detail(str(exc), 600)
             purview_failure = getattr(exc, "reason", None)
 
-        problems: List[str] = []
+        problems: List[str] = [workspace_problem] if workspace_problem else []
         purview_tenant = purview_identity.get("tenant_id")
         if fabric_tenant and purview_tenant and purview_tenant != fabric_tenant:
             problems.append(
