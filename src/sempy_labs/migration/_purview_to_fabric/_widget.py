@@ -466,7 +466,7 @@ function render({ model, el }) {
             <td>${esc(op.source_label)}</td><td>${esc(op.destination_label)}</td>
             <td><span class="slls-p2f-muted">${esc(fmt(op.before))}</span> \u2192 ${esc(fmt(op.after))}</td>
             <td>${esc(op.requires || "No write")}</td><td>${pill(op.disposition, DISPOSITION_CLASS[op.disposition])}</td>
-            <td>${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${approval}${notes}${opControls(op)}${landingControls(op)}${outcome}</td></tr>`;
+            <td>${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${op.drifted ? pill("Changed in Fabric", "warn") : ""} ${approval}${notes}${opControls(op)}${landingControls(op)}${outcome}</td></tr>`;
     }
     const planTable = (phase) => table(["", "Operation", "Source", "Destination", "Before \u2192 after", "Requires", "Disposition", "Status"], planOps(phase).map(opRow), "No operations in this phase.");
     const planButtons = () => `<span class="slls-p2f-muted">Plan revision ${esc(plan().revision)}</span><button class="slls-p2f-btn" data-plan ${busyAttr()}>${I.refresh}<span>Refresh plan</span></button>`;
@@ -518,7 +518,7 @@ function render({ model, el }) {
         const outcomes = outcomeOps.map((o) => `<tr><td>${esc(KIND_LABEL[o.kind] || o.kind)}<div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${pill(label(o.outcome), OUTCOME_CLASS[o.outcome])}</td><td>${esc(o.outcome_detail)}</td><td>${esc(o.outcome_actor)}</td><td>${esc(o.outcome_at)}</td></tr>`);
         const done = count((o) => o.outcome === "applied");
         const progress = approved + done ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * done / (approved + done))}%"></div></div><div class="slls-p2f-progress-label">${esc(done)} applied, ${esc(approved)} approved and waiting${running ? " \u2013 running" : ""}</div></div>` : "";
-        const stats = [["Ready to approve", ready], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Need attention", count((o) => ["pending", "blocked", "uncertain", "failed"].includes(o.outcome))]];
+        const stats = [["Ready to approve", ready], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Changed in Fabric", count((o) => o.drifted)], ["Need attention", count((o) => ["pending", "blocked", "uncertain", "failed"].includes(o.outcome))]];
         box.innerHTML = card(I.play, "Review, approve and execute",
             `<p class="slls-p2f-hint">Only operations you approve run, in dependency order. Any later change to an operation's source, destination or plan entry voids its approval. Permission denials leave work pending without trying another identity, and unconfirmed writes are checked in Fabric before any retry.</p>` +
             (earlier ? banner("", I.info, `${esc(earlier)} operation(s) were approved in an earlier session. A saved approval authorizes nothing by itself: review them and approve again in this session.`) : "") +
@@ -949,6 +949,7 @@ _OP_FIELDS = (
     "kind",
     "phase",
     "title",
+    "drifted",
     "source_label",
     "destination_label",
     "before",
@@ -1143,6 +1144,7 @@ class MigrationController:
         self.purview_provider = None
         self.execution_wave: Optional[str] = None
         self._scope_names: Dict[str, Optional[str]] = {}
+        self._busy_depth = 0
 
     # -- helpers ------------------------------------------------------------
     def _status(self, message: str, kind: str = "info") -> None:
@@ -1213,13 +1215,22 @@ class MigrationController:
         handler = handlers.get(action)
         if handler is None:
             return
+        self._busy_depth += 1
         self.widget.busy = True
         try:
             handler(data)
         except Exception as exc:
             self._status(f"{type(exc).__name__}: {safe_detail(str(exc), 500)}", "error")
         finally:
-            self.widget.busy = False
+            self._busy_depth -= 1
+            if self._busy_depth <= 0:
+                self._busy_depth = 0
+                self.widget.busy = False
+                # traitlets only sends a change; re-send so a browser that missed an
+                # earlier update (seen in Fabric) cannot stay disabled.
+                send_state = getattr(self.widget, "send_state", None)
+                if callable(send_state):
+                    send_state(["busy", "status"])
 
     def reload_workspaces(self, data: Dict[str, Any]) -> None:
         self.widget.picker_loading = True
@@ -1253,7 +1264,12 @@ class MigrationController:
             )
             return
         self._status("Connecting...")
+        # Nothing from an earlier connection attempt (another credential) may remain.
+        self.widget.connection = {}
         self.widget.preflight = {}
+        if self.purview_provider is None and form.get("auth_mode") != "device_code":
+            self.widget.device_code = {}
+        self.session = None
         self.session = self.session_factory(form)
         if form.get("auth_mode") in (None, "", "default", "device_code"):
             if self.purview_provider is not None:

@@ -424,3 +424,60 @@ def test_offline_preview_renders_the_real_widget():
     assert "Purview to Fabric migration - offline preview" in html
     assert "createSearchSelect" in html
     assert '"status": "complete"' in html
+
+
+def test_a_reconnect_never_keeps_the_previous_attempts_connection_or_preflight():
+    """Demo finding: a stale notebook-identity failure stayed after a Key Vault connect."""
+
+    widget = _stand_in()
+    attempts = iter(["notebook", "broken", "key_vault"])
+
+    def refused(*_args, **_kwargs):
+        raise RuntimeError(
+            "The notebook identity cannot obtain a Purview token (INTERNAL_ERROR)"
+        )
+
+    def factory(form):
+        attempt = next(attempts)
+        if attempt == "broken":
+            raise ValueError("Key Vault settings are missing: key_vault_uri.")
+        session, _ = fakes.make_session(
+            token=refused if attempt == "notebook" else None
+        )
+        return session
+
+    controller = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    form = {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"}
+    controller.handle({"action": "connect", "form": form})
+    assert "INTERNAL_ERROR" in str(widget.connection)
+
+    controller.handle({"action": "connect", "form": dict(form, auth_mode="key_vault")})
+    assert widget.status["kind"] == "error"
+    assert widget.connection == {} and widget.preflight == {}
+    assert controller.session is None
+
+    controller.handle({"action": "connect", "form": dict(form, auth_mode="key_vault")})
+    assert not widget.connection["blocked"]
+    assert widget.connection["source_access"]["available"] is True
+    assert "INTERNAL_ERROR" not in str(widget.connection) + str(widget.preflight)
+
+
+def test_busy_clears_after_nested_and_failing_actions_and_is_resent():
+    """Demo finding: Connect stayed disabled after an action finished."""
+
+    widget = _stand_in()
+    sent = []
+    widget.send_state = lambda keys: sent.append((list(keys), widget.busy))
+    controller = _controller(widget)
+    seen = []
+
+    def nested(data):
+        controller.handle({"action": "reload_workspaces"})
+        seen.append(widget.busy)
+        raise RuntimeError("boom")
+
+    controller.preflight = nested
+    controller.handle({"action": "preflight"})
+    assert seen == [True]  # an inner action does not clear the outer one's busy state
+    assert widget.busy is False and widget.status["kind"] == "error"
+    assert sent == [(["busy", "status"], False)]
