@@ -8,6 +8,7 @@ same documented endpoint is called through ``_base_api``.
 """
 
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from sempy_labs.migration._purview_to_fabric._auth import (
@@ -207,6 +208,8 @@ CACHED_READS = frozenset(
         "get_shortcut",
     }
 )
+# The tenant's admin item list, reused briefly by tag-use scans (see _scan_tag_uses).
+_ADMIN_ITEMS: Dict[str, Any] = {}
 # Tenant-wide reads that any write may change.
 _GUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _TENANT_READS = frozenset(
@@ -907,7 +910,13 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             except FabricOperationError:
                 continue
             if listed is None:
-                # One tenant-wide listing: the per-workspace filter is throttled quickly.
+                # One tenant-wide listing (the per-workspace filter is throttled quickly),
+                # reused for 15 minutes: it only checks the scan's item coverage, while
+                # tags always come from a fresh scan.
+                cached = _ADMIN_ITEMS.get("tenant")
+                if cached is not None and time.monotonic() - cached[0] < 900:
+                    listed = cached[1]
+            if listed is None:
                 try:
                     pages = self._call(
                         lambda: _base_api(
@@ -924,6 +933,7 @@ class SemanticLinkFabricAdapter(FabricAdapter):
                         listed.setdefault(str(i.get("workspaceId")).lower(), set()).add(
                             str(i.get("id")).lower()
                         )
+                _ADMIN_ITEMS["tenant"] = (time.monotonic(), listed)
             for workspace in scan.get("workspaces") or []:
                 workspace_id = str(workspace.get("id")).lower()
                 scanned: Dict[str, Dict[str, Any]] = {}

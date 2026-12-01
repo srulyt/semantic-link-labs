@@ -579,7 +579,9 @@ def test_tag_uses_are_unknown_when_a_workspace_cannot_be_read(monkeypatch):
 
 def _scanned_other_workspace(monkeypatch, scanned_items, listed_ids):
     import sempy_labs.admin as admin
+    from sempy_labs.migration._purview_to_fabric import _fabric
 
+    monkeypatch.setattr(_fabric, "_ADMIN_ITEMS", {})
     monkeypatch.setattr(
         admin,
         "scan_workspaces",
