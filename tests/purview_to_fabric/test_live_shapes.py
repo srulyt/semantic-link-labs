@@ -600,8 +600,8 @@ def _scanned_other_workspace(monkeypatch, scanned_items, listed_ids):
             f"/v1/workspaces/{OTHER_WS}/items": RuntimeError(
                 "401 Unauthorized: User is not authorized"
             ),
-            f"/v1/admin/items?workspaceId={OTHER_WS}": {
-                "itemEntities": [{"id": i} for i in listed_ids]
+            "/v1/admin/items": {
+                "itemEntities": [{"id": i, "workspaceId": OTHER_WS} for i in listed_ids]
             },
         },
     )

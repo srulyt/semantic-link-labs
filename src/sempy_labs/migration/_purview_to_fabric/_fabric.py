@@ -899,12 +899,31 @@ class SemanticLinkFabricAdapter(FabricAdapter):
         from sempy_labs.admin import scan_workspaces
 
         unknown = {w.lower() for w in workspace_ids}
+        listed: Optional[Dict[str, set]] = None
         for start in range(0, len(workspace_ids), 100):
             chunk = workspace_ids[start:][:100]
             try:
                 scan = self._call(lambda c=chunk: scan_workspaces(workspace=list(c)))
             except FabricOperationError:
                 continue
+            if listed is None:
+                # One tenant-wide listing: the per-workspace filter is throttled quickly.
+                try:
+                    pages = self._call(
+                        lambda: _base_api(
+                            request="/v1/admin/items",
+                            uses_pagination=True,
+                            client="fabric_sp",
+                        )
+                    )
+                except FabricOperationError:
+                    return unknown
+                listed = {}
+                for page in pages:
+                    for i in page.get("itemEntities", []):
+                        listed.setdefault(str(i.get("workspaceId")).lower(), set()).add(
+                            str(i.get("id")).lower()
+                        )
             for workspace in scan.get("workspaces") or []:
                 workspace_id = str(workspace.get("id")).lower()
                 scanned: Dict[str, Dict[str, Any]] = {}
@@ -913,22 +932,7 @@ class SemanticLinkFabricAdapter(FabricAdapter):
                         for item in value:
                             if isinstance(item, dict) and item.get("id"):
                                 scanned[str(item["id"]).lower()] = item
-                try:
-                    pages = self._call(
-                        lambda w=workspace_id: _base_api(
-                            request=f"/v1/admin/items?workspaceId={w}",
-                            uses_pagination=True,
-                            client="fabric_sp",
-                        )
-                    )
-                except FabricOperationError:
-                    continue
-                listed = {
-                    str(i.get("id")).lower()
-                    for page in pages
-                    for i in page.get("itemEntities", [])
-                }
-                if not listed <= set(scanned):
+                if not listed.get(workspace_id, set()) <= set(scanned):
                     continue
                 for item_id, item in scanned.items():
                     for tag_id in item.get("tags") or []:
