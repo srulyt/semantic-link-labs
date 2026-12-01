@@ -24,7 +24,7 @@ def pytest_addoption(parser):
     parser.addoption(
         "--p2f-area",
         default=None,
-        help="Only run live cases of this area (e.g. standard, feature:mirror_sql).",
+        help="Only run live cases of these areas, comma-separated (e.g. standard,revert).",
     )
     parser.addoption(
         "--p2f-skip-passed",
@@ -59,7 +59,11 @@ def pytest_generate_tests(metafunc):
     area = metafunc.config.getoption("--p2f-area", None) or os.environ.get(
         "P2F_LIVE_AREA"
     )
-    cases = [c for c in live.cases() if area is None or c["area"] == area]
+    cases = [
+        c
+        for c in live.cases()
+        if area is None or c["area"] in {a.strip() for a in area.split(",")}
+    ]
     passed = _passed(metafunc.config.getoption("--p2f-skip-passed", None))
     cases = [c for c in cases if (c["area"], c["case"]) not in passed]
     metafunc.parametrize(

@@ -30,7 +30,12 @@ AZURE_CLI_CLIENT_ID = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"
 AREAS = ("standard", "scale", "delegation", "revert", "gap")
 LAST_AREAS = ("evolution",)
 # Fabric reads that are POSTs: they change nothing and are allowed anywhere.
-READ_POSTS = ("/getMirroringStatus", "/getTablesMirroringStatus", "/getDefinition")
+READ_POSTS = (
+    "/getMirroringStatus",
+    "/getTablesMirroringStatus",
+    "/getDefinition",
+    "/admin/workspaces/getInfo",
+)
 
 
 class GuardError(RuntimeError):
@@ -449,6 +454,121 @@ def write_guard(
 
 
 # -- snapshots ---------------------------------------------------------------------------------
+class LockSet:
+    """Cross-process locks on what a state chain changes, so live lanes can run in parallel.
+
+    Keys are ``item:<id>``, ``tag:<name>``, ``landing`` and ``domains``. A chain takes all
+    its keys at once (or none), so lanes never wait while holding a partial set.
+    """
+
+    def __init__(self, folder: Optional[str] = None):
+        self.folder = (
+            folder
+            or os.environ.get("P2F_LIVE_LOCKS")
+            or os.path.join(tempfile.gettempdir(), "p2f-live-locks")
+        )
+        os.makedirs(self.folder, exist_ok=True)
+        self.held: set = set()
+
+    def _path(self, key: str) -> str:
+        import hashlib
+
+        return os.path.join(
+            self.folder, hashlib.sha1(key.lower().encode()).hexdigest() + ".lock"
+        )
+
+    @staticmethod
+    def _alive(pid: int) -> bool:
+        try:
+            import psutil  # type: ignore
+
+            return psutil.pid_exists(pid)
+        except ImportError:
+            import subprocess
+
+            out = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True
+            ).stdout
+            return str(pid) in out
+
+    def _try(self, key: str) -> bool:
+        path = self._path(key)
+        try:
+            handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except (FileExistsError, PermissionError):
+            try:
+                with open(path, encoding="utf-8") as existing:
+                    owner = json.load(existing)
+                if not self._alive(int(owner["pid"])):
+                    os.remove(path)  # left by a lane that stopped
+            except (OSError, ValueError, KeyError):
+                pass
+            return False
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump({"pid": os.getpid(), "key": key}, stream)
+        return True
+
+    def acquire(self, keys: Iterable[str], timeout: float = 3600) -> None:
+        wanted = sorted(set(keys) - self.held)
+        deadline = time.time() + timeout
+        while wanted:
+            got = []
+            for key in wanted:
+                if not self._try(key):
+                    break
+                got.append(key)
+            else:
+                self.held |= set(got)
+                return
+            for key in got:
+                self._drop(key)
+            if time.time() > deadline:
+                raise TimeoutError(f"Live lock wait timed out for {wanted[:5]}")
+            time.sleep(10)
+
+    def _drop(self, key: str) -> None:
+        try:
+            os.remove(self._path(key))
+        except OSError:
+            pass
+
+    def release(self, keys: Optional[Iterable[str]] = None) -> None:
+        for key in list(self.held if keys is None else set(keys) & self.held):
+            self._drop(key)
+            self.held.discard(key)
+
+
+def restrict(taken: Dict[str, Any], keys: Iterable[str], landing=()) -> Dict[str, Any]:
+    """The part of a snapshot that a state holding ``keys`` may change."""
+
+    keys = {k.lower() for k in keys}
+    items = {k.split(":", 1)[1] for k in keys if k.startswith("item:")}
+    tags = {k.split(":", 1)[1] for k in keys if k.startswith("tag:")}
+    landing = {w.lower() for w in landing} if "landing" in keys else set()
+    result: Dict[str, Any] = {
+        "tags": [
+            t
+            for t in taken.get("tags") or []
+            if str(t.get("name") or t.get("displayName") or "").lower() in tags
+        ],
+        "workspaces": {},
+    }
+    if "domains" in keys:
+        result["domains"] = taken.get("domains")
+        result["domain_workspaces"] = taken.get("domain_workspaces")
+    for ws, entry in (taken.get("workspaces") or {}).items():
+        if ws.lower() in landing:
+            result["workspaces"][ws] = entry
+            continue
+        kept = {
+            i: v for i, v in (entry.get("items") or {}).items() if i.lower() in items
+        }
+        result["workspaces"][ws] = {"items": kept}
+        if "domains" in keys:
+            result["workspaces"][ws]["domain"] = entry.get("domain")
+    return result
+
+
 def snapshot(
     config: LiveConfig, workspaces: Optional[Iterable[str]] = None
 ) -> Dict[str, Any]:

@@ -177,7 +177,7 @@ def test_kit_cases_run_in_area_order_then_features(tmp_path):
 
 
 # The case runner, dry-run against the fakes (the tenant replaced by FakeFabric) -----------------
-def _dry_run(monkeypatch, spec):
+def _dry_run(monkeypatch, spec, facts=None, prepare=None):
     import contextlib
     import copy
 
@@ -186,6 +186,8 @@ def _dry_run(monkeypatch, spec):
     from tests.purview_to_fabric.live import harness, runner
 
     fabric, stores = fakes.FakeFabric(), {}
+    if prepare:
+        prepare(fabric)
 
     def make_session(config, persona, state_dir, read_cache=None):
         store = stores.setdefault(state_dir, MemoryStateStore())
@@ -221,7 +223,9 @@ def _dry_run(monkeypatch, spec):
                 "write_scope": {
                     "workspace_ids": [fakes.WS_SALES],
                     "create_domain_names": ["Sales", "Sales EMEA"],
+                    "create_tag_names": ["finance-certified", "pii"],
                 },
+                **(facts or {}),
             }
         }
     )
@@ -288,6 +292,62 @@ def test_a_state_chain_is_undone_as_a_whole(monkeypatch):
     assert kinds.count("create_domain") == kinds.count("delete_domain") >= 1
     assert results[1]["measurements"]["restore_differences"] == 0
     assert not run.states["s"].pending
+
+
+def test_a_kit_tool_tag_kept_by_an_unproven_use_is_an_expected_outcome(monkeypatch):
+    def unreadable(fabric):
+        fabric.tag_assignments_readable = False
+
+    result, fabric = _dry_run(
+        monkeypatch,
+        {"execute": {"kinds": ["create_tag", "apply_item_tags"]}},
+        facts={
+            "fabric.write_scope_contribution": {
+                "create_tag_names": ["finance-certified", "pii"]
+            }
+        },
+        prepare=unreadable,
+    )
+    assert result["failures"] == []
+    assert result["measurements"]["kept_tool_tags"] == ["finance-certified", "pii"]
+    assert "unapply_tags" in [w[0] for w in fabric.writes]
+    assert "delete_tag" not in [w[0] for w in fabric.writes]
+
+
+def test_live_locks_are_all_or_nothing_and_released(tmp_path):
+    from tests.purview_to_fabric.live.harness import LockSet
+
+    lane_a, lane_b = LockSet(str(tmp_path)), LockSet(str(tmp_path))
+    lane_a.acquire(["item:1", "tag:x"])
+    with pytest.raises(TimeoutError):
+        lane_b.acquire(["item:2", "tag:x"], timeout=0)
+    # Nothing of the refused set stays held.
+    lane_a.acquire(["item:2"])
+    lane_a.release()
+    lane_b.acquire(["item:2", "tag:x"], timeout=0)
+    assert lane_b.held == {"item:2", "tag:x"}
+
+
+def test_a_restore_check_covers_only_what_the_state_locked():
+    from tests.purview_to_fabric.live.harness import differences, restrict
+
+    def taken(desc_1, desc_2, extra_tags):
+        return {
+            "domains": [],
+            "tags": [{"name": "Lab-Finance"}] + extra_tags,
+            "workspaces": {
+                "ws": {"domain": None, "items": {"i1": desc_1, "i2": desc_2}},
+                "land": {"items": {"m": 1}},
+            },
+        }
+
+    keys = {"item:i1", "tag:lab-finance"}
+    before = taken("a", "b", [])
+    # Another lane changed item i2 and created another tag meanwhile.
+    after = taken("a", "changed elsewhere", [{"name": "Other"}])
+    assert differences(restrict(before, keys), restrict(after, keys)) == []
+    after["workspaces"]["ws"]["items"]["i1"] = "left behind"
+    assert differences(restrict(before, keys), restrict(after, keys))
 
 
 def test_names_that_existed_before_the_run_are_never_created():

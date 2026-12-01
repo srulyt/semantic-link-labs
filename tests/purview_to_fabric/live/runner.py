@@ -34,6 +34,7 @@ Case contract (every key optional unless stated):
 An op selector is ``{"kind": str, "source": <qualified name or name>, "op_id_prefix": str}``.
 """
 
+import os
 import re
 import shlex
 import shutil
@@ -68,6 +69,7 @@ class _State:
         self.pending = False  # executed work not yet undone
         self.inventoried: set = set()  # personas that have read the source here
         self.workspaces: set = set()  # workspaces whose state ``before`` holds
+        self.keys: set = set()  # live locks this state's work holds
 
 
 class LiveRun:
@@ -83,6 +85,11 @@ class LiveRun:
         )  # round -> folder with the operator's inventory
         self.initial: Optional[Dict[str, Any]] = None
         self.caches: Dict[str, Any] = {}
+        self.locks = harness.LockSet()
+        # A frozen inventory to start from (P2F_LIVE_BASELINE), shared by parallel lanes.
+        seeded = os.environ.get("P2F_LIVE_BASELINE")
+        if seeded:
+            self.baselines[0] = seeded
 
     def cache(self, persona: str):
         """The Fabric read cache shared by a persona's sessions (reads depend on identity)."""
@@ -132,6 +139,7 @@ class LiveRun:
                 if session.connect()["blocked"]:
                     failures.append("cleanup could not connect")
                 else:
+                    self.locks.acquire(state.keys)
                     undo_state(self, session, state, True, failures, {})
             results.append(
                 {
@@ -142,6 +150,7 @@ class LiveRun:
                     "measurements": {},
                 }
             )
+        self.locks.release()
         return results
 
 
@@ -516,6 +525,10 @@ def execute_and_undo(
         plan = session.plan()
         candidates = select_ops(plan, objects, selector.get("op") or {})
     kinds = set(selector.get("kinds") or [])
+    if "create_tag" in kinds:
+        # A tool tag left by an earlier case (its deletion kept because its use could
+        # not be proven) is reused rather than created again.
+        kinds.add("reuse_tag")
     wanted = [
         op["op_id"]
         for op in candidates
@@ -547,6 +560,10 @@ def execute_and_undo(
             )
         )
         return
+    keys = _chain_keys(run, plan, objects, spec) | {
+        k for o in wanted for k in _op_keys(by_id[o])
+    }
+    measure["lock_wait_seconds"] = _acquire(run, state, keys)
     _extend_before(
         run,
         state,
@@ -561,6 +578,14 @@ def execute_and_undo(
     _expect(
         not outside,
         f"writes to workspaces whose restore is not checked: {sorted(outside)}",
+        failures,
+    )
+    unlocked = _written_items(scope.writes(mark)) - {
+        k.split(":", 1)[1] for k in state.keys if k.startswith("item:")
+    }
+    _expect(
+        "landing" in state.keys or not unlocked,
+        f"writes to items this case did not lock: {sorted(unlocked)[:5]}",
         failures,
     )
     statuses = {
@@ -584,6 +609,84 @@ def execute_and_undo(
     if spec.get("undo", True) is False:
         return
     undo_state(run, session, state, spec.get("attest_reviews", True), failures, measure)
+
+
+_LANDING_KINDS = (
+    "create_mirror",
+    "reuse_mirror",
+    "start_mirror",
+    "update_mirror_tables",
+    "create_shortcut",
+    "reuse_shortcut",
+)
+_DOMAIN_KINDS = ("create_domain", "assign_workspace_domain", "set_domain_description")
+
+
+def _op_keys(op: Dict[str, Any]) -> set:
+    """Live lock keys of what an operation (or its undo) changes."""
+
+    dest = op.get("destination") or {}
+    after = op.get("after") if isinstance(op.get("after"), dict) else {}
+    keys = set()
+    if op["kind"] in _LANDING_KINDS:
+        keys.add("landing")
+    elif op["kind"] in _DOMAIN_KINDS:
+        keys.add("domains")
+    elif op["kind"] == "create_tag":
+        keys.add(f"tag:{str(after.get('name') or dest.get('name')).lower()}")
+    elif dest.get("item_id"):
+        keys.add(f"item:{str(dest['item_id']).lower()}")
+    return keys
+
+
+def _chain_keys(run: LiveRun, plan, objects, spec) -> set:
+    """Keys of everything the cases sharing this state may change, taken up front so a
+    chain never waits for a lock while holding part of its set."""
+
+    name = spec.get("state")
+    specs = [
+        c["spec"]
+        for c in run.config.cases()
+        if name is not None and c["spec"].get("state") == name
+    ] or [spec]
+    by_id = {op["op_id"]: op for op in plan["operations"]}
+    keys: set = set()
+    for each in specs:
+        selector = each.get("execute")
+        if not selector:
+            continue
+        selector = selector if isinstance(selector, dict) else {}
+        kinds = set(selector.get("kinds") or [])
+        queue = [
+            op
+            for op in select_ops(plan, objects, selector.get("op") or {})
+            if not kinds or op["kind"] in kinds or op["kind"] == "reuse_tag"
+        ]
+        seen = set()
+        while queue:
+            op = queue.pop()
+            if op["op_id"] in seen:
+                continue
+            seen.add(op["op_id"])
+            keys |= _op_keys(op)
+            queue += [by_id[d] for d in op.get("depends_on") or [] if d in by_id]
+    return keys
+
+
+def _acquire(run: LiveRun, state: _State, keys: set) -> float:
+    started = time.time()
+    run.locks.acquire(keys)
+    state.keys |= keys
+    return round(time.time() - started)
+
+
+def _written_items(writes) -> set:
+    return {
+        m.group(1).lower()
+        for w in writes
+        for m in [re.search(r"/items/([0-9a-fA-F-]{36})", w["url"])]
+        if m
+    }
 
 
 def _extend_before(run: LiveRun, state: _State, workspaces) -> None:
@@ -674,7 +777,22 @@ def undo_state(
         if op["status"] in ("blocked", "manual", "needs_decision")
     ]
     after = harness.snapshot(run.config, workspaces=state.workspaces)
-    diff = harness.differences(state.before, after) if state.before is not None else []
+    kept_tags = _kept_tool_tags(run, plan)
+    if kept_tags:
+        # Expected: an unproven tag use keeps the tag; the kit's teardown removes it.
+        measure["kept_tool_tags"] = sorted(kept_tags)
+        for taken in (state.before, after):
+            if taken is not None:
+                taken["tags"] = [
+                    t
+                    for t in taken["tags"]
+                    if (t.get("name") or t.get("displayName")) not in kept_tags
+                ]
+    diff = (
+        harness.differences(*_compared(run, state, state.before, after))
+        if state.before is not None
+        else []
+    )
     measure["restore_differences"] = len(diff)
     _expect(
         not diff,
@@ -693,9 +811,43 @@ def undo_state(
         f"a repeated undo wrote again: {scope.writes(mark)[:3]}",
         failures,
     )
+    # Released even when the restore failed, so other lanes do not stall; ``finish``
+    # takes them again to retry this state's undo.
+    run.locks.release(state.keys)
     if not diff:
         state.before, state.pending = None, False
         state.workspaces = set()
+        state.keys = set()
+
+
+def _compared(run: LiveRun, state: _State, before, after):
+    """Both snapshots limited to what this state locked (all of them when it locked nothing)."""
+
+    if not state.keys:
+        return before, after
+    landing = run.scope.landing
+    return (
+        harness.restrict(before, state.keys, landing),
+        harness.restrict(after, state.keys, landing),
+    )
+
+
+def _kept_tool_tags(run: LiveRun, plan) -> set:
+    """Kit-listed tool tags whose deletion undo blocked because their use is unknown."""
+
+    listed = set(
+        (run.config.facts.get("fabric.write_scope_contribution") or {}).get(
+            "create_tag_names"
+        )
+        or []
+    )
+    return {
+        (op.get("before") or {}).get("name")
+        for op in plan["operations"]
+        if op["kind"] == "delete_tag"
+        and op["status"] == "blocked"
+        and any("cannot be established" in b for b in op["blockers"])
+    } & listed
 
 
 def _undo_consents(session, plan) -> bool:
