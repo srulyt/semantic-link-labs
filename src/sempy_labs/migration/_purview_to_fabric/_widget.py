@@ -204,6 +204,7 @@ function render({ model, el }) {
         <div class="slls-p2f-tabs" role="tablist"></div>
         <div class="slls-p2f-body">
             <div data-status></div>
+            <div data-device-code></div>
             ${TABS.map(([key]) => `<div class="slls-p2f-pane" data-pane="${key}"></div>`).join("")}
         </div>
         <div class="slls-p2f-attribution">__SLLS_ATTRIBUTION__</div>`;
@@ -295,19 +296,28 @@ function render({ model, el }) {
 
     // Only Microsoft sign-in pages are linked; anything else is shown as text (FR-36).
     const SIGN_IN_URL = /^https:\/\/(www\.)?microsoft\.com\/devicelogin\/?$|^https:\/\/login\.microsoft(online)?\.com\/[A-Za-z0-9_\-\/.?=&]*$/;
-    function deviceCodeCard() {
+    // The code is shown in the global area, never inside the Connection card: a
+    // connect started with device code clears the connection first, and the card
+    // only renders once a connection exists (seen in Fabric: no code was ever shown).
+    function deviceCodeBanner() {
         const d = model.get("device_code") || {};
-        const c = model.get("connection") || {};
         if (d.state === "waiting") {
             const url = SIGN_IN_URL.test(d.verification_uri || "") ? `<a href="${esc(d.verification_uri)}" target="_blank" rel="noopener noreferrer">${esc(d.verification_uri)}</a>` : esc(d.verification_uri);
             return banner("", I.shield, `<strong>Sign in to Purview.</strong> Open ${url} and enter the code <span class="slls-p2f-mono"><strong>${esc(d.user_code)}</strong></span>. Sign in with the account you use in Fabric; the tool continues when you finish. The code expires at ${esc(d.expires_on)}.`);
         }
         if (d.state === "failed") return banner("error", I.alert, `<strong>Purview sign-in did not complete.</strong> ${esc(d.message)} If your organization blocks device code sign-in, use a service principal from Key Vault.`);
-        if (c.purview_auth_failure === "notebook_identity_unsupported") {
+        return "";
+    }
+    function drawDeviceCode() { $("[data-device-code]").innerHTML = deviceCodeBanner(); }
+    function deviceCodeCard() {
+        const c = model.get("connection") || {};
+        const d = model.get("device_code") || {};
+        if (c.purview_auth_failure === "notebook_identity_unsupported" && !["waiting", "failed"].includes(d.state)) {
             return banner("", I.info, `<strong>Purview needs a sign-in.</strong> Fabric does not issue Purview tokens for the notebook identity. <button class="slls-p2f-btn" data-device-sign-in ${busyAttr()}>${I.shield}<span>Sign in to Purview</span></button> or choose a service principal from Key Vault.`);
         }
         return "";
-    }    function drawConnection() {
+    }
+    function drawConnection() {
         const c = model.get("connection") || {};
         const box = $("[data-connection]");
         if (!c.purview_account) {
@@ -692,7 +702,10 @@ function render({ model, el }) {
     }
     function drawStatus() {
         const st = model.get("status") || {};
-        $("[data-status]").innerHTML = st.message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : "", st.kind === "error" ? I.alert : I.info, esc(st.message)) : "";
+        // Busy without a message (e.g. before the first update reaches the browser)
+        // still says why the controls are disabled.
+        const message = st.message || (model.get("busy") ? "Working\u2026 the controls are available again when this step finishes." : "");
+        $("[data-status]").innerHTML = message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : "", st.kind === "error" ? I.alert : I.info, esc(message)) : "";
     }
     function drawTabs() {
         const ok = connected();
@@ -707,7 +720,7 @@ function render({ model, el }) {
     }
     function draw() {
         if (!connected() && s.tab !== "connect") s.tab = "connect";
-        applyTheme(); drawThemeButton(); drawTabs(); drawStatus(); drawPickers(); drawAuth();
+        applyTheme(); drawThemeButton(); drawTabs(); drawStatus(); drawDeviceCode(); drawPickers(); drawAuth();
         drawConnection(); drawPreflight(); drawInventory(); drawLater(); drawReadiness();
     }
 
@@ -881,6 +894,8 @@ function render({ model, el }) {
     draw();
     if (model.get("auto_connect") && !connected()) {
         model.set("auto_connect", false);
+        // Shown at once: the kernel may still be starting Spark when the widget appears.
+        model.set("status", { message: "Preparing: connecting to the Purview account and opening the migration state. In a new Spark session the first lakehouse read starts Spark, which can take a minute or two.", kind: "info" });
         dispatch("connect", { form: Object.assign({}, s.form) });
     }
 }
@@ -1263,7 +1278,12 @@ class MigrationController:
                 "Select the lakehouse that stores the migration state.", "error"
             )
             return
-        self._status("Connecting...")
+        self._status(
+            f"Connecting to Purview account '{form['purview_account'].strip()}' and opening "
+            f"the migration state in lakehouse '{form.get('lakehouse_name') or form.get('lakehouse_id')}'. "
+            "In a new Spark session the first lakehouse read starts Spark, which can take "
+            "a minute or two."
+        )
         # Nothing from an earlier connection attempt (another credential) may remain.
         self.widget.connection = {}
         self.widget.preflight = {}

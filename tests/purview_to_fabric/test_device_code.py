@@ -219,3 +219,73 @@ def test_the_sign_in_link_is_limited_to_microsoft_sign_in_pages():
         "const SIGN_IN_URL = /^https:\\/\\/(www\\.)?microsoft\\.com\\/devicelogin" in js
     )
     assert 'rel="noopener noreferrer"' in js
+
+
+def _render_device_code(device_code, connection):
+    """Run the widget's device-code banner code in node with the given traits."""
+
+    import re
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    js = _widget._WIDGET_JS
+    start = js.index("    const SIGN_IN_URL")
+    end = js.index("    function deviceCodeCard()")
+    snippet = js[start:end]
+    assert re.search(r"function drawDeviceCode\(\)", snippet)
+    program = (
+        "const traits = "
+        + json.dumps({"device_code": device_code, "connection": connection})
+        + ";\n"
+        "const model = { get: (k) => traits[k] };\n"
+        "const esc = (v) => String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;');\n"
+        'const banner = (kind, icon, html) => `<div class="${kind}">${html}</div>`;\n'
+        "const I = { shield: '', alert: '' };\n"
+        "const slot = { innerHTML: '' };\n"
+        "const $ = (sel) => { if (sel !== '[data-device-code]') throw new Error(sel); return slot; };\n"
+        + snippet
+        + "\ndrawDeviceCode(); process.stdout.write(slot.innerHTML);\n"
+    )
+    done = subprocess.run(
+        [node, "-e", program], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_a_device_code_connect_shows_the_code_before_any_connection_exists():
+    """Seen in Fabric: choosing device code and clicking Connect never showed the code,
+    because the code was drawn only inside the Connection card, which is empty then."""
+
+    controller, widget, _ = _controller()
+    rendered = []
+
+    def device(tenant, prompt):
+        def record(info):
+            prompt(info)
+            assert widget.connection == {}  # what the browser has at this moment
+            rendered.append(
+                _render_device_code(dict(widget.device_code), dict(widget.connection))
+            )
+
+        return device_code_token_provider(
+            tenant, record, credential_factory=_FakeDeviceCredential
+        )
+
+    controller.device_code_provider = device
+    form = {
+        "purview_account": fakes.ACCOUNT,
+        "lakehouse_id": "lh",
+        "auth_mode": "device_code",
+    }
+    controller.handle({"action": "connect", "form": form})
+    assert len(rendered) == 1
+    assert USER_CODE in rendered[0] and SIGN_IN in rendered[0]
+    assert not widget.connection["blocked"]
+    js = _widget._WIDGET_JS
+    # Drawn on every render, outside the tab panes and the Connection card.
+    assert "drawStatus(); drawDeviceCode();" in js
+    assert js.index("<div data-device-code></div>") < js.index("${TABS.map(")
