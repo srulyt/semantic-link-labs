@@ -602,6 +602,57 @@ def _canonical_assets(
     return [o for o in objects if o["object_key"] not in duplicates], len(duplicates)
 
 
+_EXPERIENCES = {"data_map": "Data Map", "unified_catalog": "Unified Catalog"}
+_WHY = {
+    "denied": "access was denied (HTTP 401/403) to the Purview identity",
+    "partial": "they were only partly read",
+    "failed": "reading them failed",
+}
+_ROLE_HINT = {
+    "data_map": "Data Map access comes from collection roles (Data Reader).",
+    "unified_catalog": "Unified Catalog access is granted separately from Data Map "
+    "collection roles, through governance-domain and catalog reader roles; a "
+    "collection-scoped service principal typically has none.",
+}
+
+
+def _incomplete_sentences(incomplete, extractions) -> List[str]:
+    """Which experience and scopes are missing, why, and what still proceeds."""
+
+    def words(entity):
+        return str(entity or "").replace("_", " ")
+
+    by_experience: Dict[str, Dict[str, List[str]]] = {}
+    for e in incomplete:
+        by_experience.setdefault(e.get("experience") or "", {}).setdefault(
+            e.get("status") or "failed", []
+        ).append(words(e.get("entity")))
+    sentences = []
+    for experience, statuses in by_experience.items():
+        label = _EXPERIENCES.get(experience, words(experience) or "Source")
+        for status, entities in statuses.items():
+            sentences.append(
+                f"{label} scopes not read completely ({', '.join(entities)}): "
+                f"{_WHY.get(status, 'they could not be read')}."
+            )
+        if "denied" in statuses and experience in _ROLE_HINT:
+            sentences.append(_ROLE_HINT[experience])
+    complete = sorted(
+        {
+            _EXPERIENCES.get(e.get("experience"), words(e.get("experience")))
+            for e in extractions
+            if e.get("status") in COMPLETE_EXTRACTION_STATES
+        }
+        - {_EXPERIENCES.get(x, words(x)) for x in by_experience}
+    )
+    if complete:
+        sentences.append(
+            f"{' and '.join(complete)} was read completely; its migration is not blocked "
+            "by the missing scopes."
+        )
+    return sentences
+
+
 def visibility(
     extractions: Iterable[Dict[str, Any]], snapshot_status: str
 ) -> Dict[str, Any]:
@@ -628,8 +679,9 @@ def visibility(
         )
     else:
         statement = (
-            "Visibility is incomplete: some scopes were denied, failed or only partly "
-            "read, so totals are lower bounds and percentages are undefined."
+            "Visibility is incomplete: "
+            + " ".join(_incomplete_sentences(incomplete, extractions))
+            + " Totals are lower bounds and percentages are undefined."
         )
     return {
         "complete": complete,

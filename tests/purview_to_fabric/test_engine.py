@@ -181,6 +181,21 @@ def test_denied_unified_catalog_is_incomplete_not_empty():
     assert coverage["total_is_lower_bound"]
 
 
+def test_a_denied_unified_catalog_is_explained_and_data_map_work_proceeds():
+    """Demo finding: a collection-scoped SP got 403 from Unified Catalog."""
+
+    session, _ = fakes.make_session(deny_unified=True, fabric_assets=True)
+    session.connect()
+    session.inventory()
+    statement = session.coverage()["visibility"]["statement"]
+    assert "Unified Catalog scopes not read completely (governance domains" in statement
+    assert "access was denied" in statement
+    assert "collection-scoped service principal" in statement
+    assert "Data Map was read completely; its migration is not blocked" in statement
+    ready = [op for op in session.plan()["operations"] if op["status"] == "ready"]
+    assert {"apply_item_tags", "set_item_description"} <= {op["kind"] for op in ready}
+
+
 def test_denied_collections_leave_other_scopes_complete():
     session, _ = fakes.make_session(deny_collections=True)
     session.connect()
