@@ -83,16 +83,28 @@ def pytest_generate_tests(metafunc):
 
 
 def _passed(files):
-    found = set()
-    for path in (files or "").split(","):
-        if not path.strip() or not os.path.exists(path.strip()):
-            continue
-        with open(path.strip(), encoding="utf-8") as handle:
-            for line in handle:
+    """Cases whose latest recorded run passed.
+
+    Records are ordered by ``finished_at``; older records without it take their
+    file's modification time and line order.
+    """
+
+    paths = [p.strip() for p in (files or "").split(",") if p.strip()]
+    records = []
+    for path in (p for p in paths if os.path.exists(p)):
+        written = os.path.getmtime(path)
+        with open(path, encoding="utf-8") as handle:
+            for line_no, line in enumerate(handle):
                 record = json.loads(line)
-                if not record.get("failures") and not record.get("error"):
-                    found.add((record["area"], record["case"]))
-    return found
+                records.append(
+                    ((record.get("finished_at") or written, line_no), record)
+                )
+    latest = {}
+    for _, record in sorted(records, key=lambda entry: entry[0]):
+        latest[(record["area"], record["case"])] = not record.get(
+            "failures"
+        ) and not record.get("error")
+    return {case for case, ok in latest.items() if ok}
 
 
 @pytest.fixture(scope="session")

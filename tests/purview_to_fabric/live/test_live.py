@@ -16,6 +16,7 @@ def _progress(result):
         os.getcwd(), "p2f-live-report"
     )
     os.makedirs(folder, exist_ok=True)
+    result = dict(result, finished_at=round(time.time(), 1))
     with open(os.path.join(folder, "progress.jsonl"), "a", encoding="utf-8") as handle:
         handle.write(json.dumps(result, default=str) + "\n")
 
