@@ -328,16 +328,82 @@ def shortcut_candidates(
         p[: i + 1] for p in paths if p for i, char in enumerate(p[:-1]) if char == "/"
     }
     result = []
+    leaves = []
     for (source, asset), path in zip(storage, paths):
         parsed = split_qualified_name(asset.get("qualified_name"))
-        if (
-            SHORTCUT_FAMILIES.get(source, "storage") in _ROOT_TARGETS
-            and parsed
-            and not parsed[2]
-        ):
+        rooted = SHORTCUT_FAMILIES.get(source, "storage") in _ROOT_TARGETS
+        if rooted and parsed and not parsed[2]:
             continue
         if path and path.rstrip("/") + "/" in prefixes:
             continue
+        if rooted and parsed:
+            leaves.append((source, asset))
+        else:
+            result.append((source, asset))
+    return result + _storage_targets(storage, leaves)
+
+
+def _path_key(asset: Dict[str, Any]) -> Optional[Tuple[str, ...]]:
+    """``(host, segment, ...)`` of a storage path, lower-cased; a resource set (a file
+    pattern) is keyed by its fixed folder, the path its shortcut references."""
+
+    parsed = split_qualified_name(asset.get("qualified_name"))
+    if parsed is None:
+        return None
+    fixed = []
+    for segment in parsed[2]:
+        if "{" in segment:
+            break
+        fixed.append(segment.lower())
+    return (parsed[1], *fixed)
+
+
+def _storage_targets(
+    storage: List[Tuple[str, Dict[str, Any]]],
+    leaves: List[Tuple[str, Dict[str, Any]]],
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """One shortcut per distinct storage target.
+
+    A folder with an inventoried ``_delta_log`` is a Delta table: one shortcut to the
+    table folder (a verified table path) replaces shortcuts to its log, partitions and
+    files. Resource sets in one folder share that folder's shortcut, and a path under
+    another proposed target is already exposed by it.
+    """
+
+    folders: Dict[Tuple[str, ...], Tuple[str, Dict[str, Any]]] = {}
+    delta_roots = set()
+    for source, asset in storage:
+        if SHORTCUT_FAMILIES.get(source, "storage") not in _ROOT_TARGETS:
+            continue
+        key = _path_key(asset)
+        if key is None or "{" in str(asset.get("qualified_name")):
+            continue
+        folders.setdefault(key, (source, asset))
+        if len(key) > 2 and key[-1] == "_delta_log":
+            delta_roots.add(key[:-1])
+    delta_roots &= set(folders)
+
+    def root_of(key):
+        for size in range(2, len(key) + 1):
+            if key[:size] in delta_roots:
+                return key[:size]
+        return key
+
+    grouped: Dict[Tuple[str, ...], List[Tuple[str, Dict[str, Any]]]] = {}
+    for source, asset in leaves:
+        key = _path_key(asset)
+        if key is not None and len(key) > 1:
+            grouped.setdefault(root_of(key), []).append((source, asset))
+    targets = set(grouped)
+    result = []
+    for key in sorted(grouped):
+        if any(key[:size] in targets for size in range(2, len(key))):
+            continue
+        source, asset = folders.get(key) or min(
+            grouped[key], key=lambda entry: str(entry[1].get("qualified_name"))
+        )
+        if key in delta_roots:
+            asset = {**asset, "_delta_root": True}
         result.append((source, asset))
     return result
 
@@ -1033,7 +1099,11 @@ class LandingPlanner:
     def _plan_shortcut(self, source: str, asset: Dict[str, Any]) -> None:
         target_type = SHORTCUT_FAMILIES.get(source, "storage")
         op_id = f"shortcut|{asset['object_key']}"
-        verified_table = _is_table_format(asset) or target_type == "dataverse"
+        verified_table = (
+            _is_table_format(asset)
+            or bool(asset.get("_delta_root"))
+            or target_type == "dataverse"
+        )
         representation = self.p.decisions.get(op_id, "representation") or (
             "Tables" if verified_table else "Files"
         )

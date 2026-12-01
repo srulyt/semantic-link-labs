@@ -396,6 +396,46 @@ def test_a_verified_delta_path_becomes_a_tables_shortcut():
     assert op["landing"]["table_recognition"] is True
 
 
+def test_storage_shortcuts_target_delta_tables_and_folders_once():
+    from sempy_labs.migration._purview_to_fabric._landing import shortcut_candidates
+
+    adls = "Azure Data Lake Storage Gen2"
+    root = "https://acct.dfs.core.windows.net/lake"
+    paths = [
+        "",
+        "/delta/",
+        "/delta/orders/",
+        "/delta/orders/_delta_log/",
+        "/delta/orders/{SparkPartitions}",
+        "/delta/orders/_p{N}f_loaded.json",
+        "/delta/orders/region=eu/",
+        "/csv/",
+        "/csv/rates/",
+        "/csv/rates/rates.csv",
+        "/csv/rates/_p{N}f_loaded.json",
+        "/raw/{Year}/{Month}/events.json",
+        "/raw/{Year}/{Month}/audit.json",
+        "/readme.txt",
+    ]
+    storage = [
+        (adls, {"object_key": f"k{i}", "name": p, "qualified_name": root + p})
+        for i, p in enumerate(paths)
+    ]
+    chosen = {
+        asset["qualified_name"].replace(root, "", 1): asset
+        for _, asset in shortcut_candidates(storage)
+    }
+    # One Tables-eligible shortcut per Delta table, one per folder, none for the log.
+    assert sorted(chosen) == [
+        "/csv/rates/",
+        "/delta/orders/",
+        "/raw/{Year}/{Month}/audit.json",
+        "/readme.txt",
+    ]
+    assert chosen["/delta/orders/"].get("_delta_root") is True
+    assert not chosen["/csv/rates/"].get("_delta_root")
+
+
 def test_an_existing_shortcut_with_another_target_needs_an_explicit_overwrite():
     fabric = fakes.FakeFabric()
     fabric.shortcuts[
