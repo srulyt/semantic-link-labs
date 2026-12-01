@@ -827,7 +827,8 @@ class SemanticLinkFabricAdapter(FabricAdapter):
         from sempy_labs._helper_functions import _base_api
 
         # The admin item APIs do not return item tags (verified live); Items - List
-        # Items does. A tag is only proven unused when every workspace is readable.
+        # Items does, and the admin metadata scan covers workspaces it cannot read.
+        # A tag is only proven unused when every workspace is accounted for.
         try:
             pages = self._call(
                 lambda: _base_api(
@@ -860,7 +861,9 @@ class SemanticLinkFabricAdapter(FabricAdapter):
                 try:
                     items = self.list_workspace_items(workspace_id)
                 except FabricOperationError:
-                    unreadable.append(str(workspace.get("name") or workspace_id))
+                    unreadable.append(
+                        (workspace_id, str(workspace.get("name") or workspace_id))
+                    )
                     continue
                 for item in items:
                     for tag in item.get("tags") or []:
@@ -872,14 +875,77 @@ class SemanticLinkFabricAdapter(FabricAdapter):
                                     "name": str(item.get("displayName") or ""),
                                 }
                             )
-        if unreadable:
-            shown = ", ".join(sorted(unreadable)[:5])
+        unscanned = self._scan_tag_uses([w for w, _ in unreadable], wanted, result)
+        if unscanned:
+            names = sorted(n for w, n in unreadable if w.lower() in unscanned)
+            shown = ", ".join(names[:5])
             raise Unverifiable(
-                f"{len(unreadable)} workspace(s) cannot be read with your access "
-                f"({shown}{', ...' if len(unreadable) > 5 else ''}), so other uses of "
+                f"{len(names)} workspace(s) cannot be read with your access "
+                f"({shown}{', ...' if len(names) > 5 else ''}), so other uses of "
                 "the tag are unknown."
             )
         return result
+
+    def _scan_tag_uses(self, workspace_ids, wanted, result) -> set:
+        """Tag uses in workspaces the Items API cannot read, from the admin metadata scan.
+
+        Fabric administrators can scan any workspace; the scan lists each item's tag
+        IDs (verified live to match Items - List Items). A workspace counts as read
+        only when every item the admin item list reports is in its scan. Returns the
+        workspaces that could not be established.
+        """
+
+        from sempy_labs._helper_functions import _base_api
+        from sempy_labs.admin import scan_workspaces
+
+        unknown = {w.lower() for w in workspace_ids}
+        for start in range(0, len(workspace_ids), 100):
+            chunk = workspace_ids[start:][:100]
+            try:
+                scan = self._call(lambda c=chunk: scan_workspaces(workspace=list(c)))
+            except FabricOperationError:
+                continue
+            for workspace in scan.get("workspaces") or []:
+                workspace_id = str(workspace.get("id")).lower()
+                scanned: Dict[str, Dict[str, Any]] = {}
+                for value in workspace.values():
+                    if isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, dict) and item.get("id"):
+                                scanned[str(item["id"]).lower()] = item
+                try:
+                    pages = self._call(
+                        lambda w=workspace_id: _base_api(
+                            request=f"/v1/admin/items?workspaceId={w}",
+                            uses_pagination=True,
+                            client="fabric_sp",
+                        )
+                    )
+                except FabricOperationError:
+                    continue
+                listed = {
+                    str(i.get("id")).lower()
+                    for page in pages
+                    for i in page.get("itemEntities", [])
+                }
+                if not listed <= set(scanned):
+                    continue
+                for item_id, item in scanned.items():
+                    for tag_id in item.get("tags") or []:
+                        if tag_id in wanted:
+                            result[tag_id].append(
+                                {
+                                    "workspace_id": workspace_id,
+                                    "item_id": item_id,
+                                    "name": str(
+                                        item.get("name")
+                                        or item.get("displayName")
+                                        or ""
+                                    ),
+                                }
+                            )
+                unknown.discard(workspace_id.lower())
+        return unknown
 
     def delete_domain(self, domain_id):
         from sempy_labs.admin import delete_domain

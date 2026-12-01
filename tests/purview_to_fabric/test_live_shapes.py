@@ -554,6 +554,12 @@ def test_tag_uses_are_read_from_each_workspace_item_list(monkeypatch):
 
 
 def test_tag_uses_are_unknown_when_a_workspace_cannot_be_read(monkeypatch):
+    import sempy_labs.admin as admin
+
+    def scan_refused(workspace):
+        raise RuntimeError("401 Unauthorized: not a Fabric administrator")
+
+    monkeypatch.setattr(admin, "scan_workspaces", scan_refused)
     adapter = _fabric_api(
         monkeypatch,
         {
@@ -568,6 +574,65 @@ def test_tag_uses_are_unknown_when_a_workspace_cannot_be_read(monkeypatch):
         },
     )
     with pytest.raises(Unverifiable, match="1 workspace"):
+        adapter.list_tag_assignments([TAG])
+
+
+def _scanned_other_workspace(monkeypatch, scanned_items, listed_ids):
+    import sempy_labs.admin as admin
+
+    monkeypatch.setattr(
+        admin,
+        "scan_workspaces",
+        lambda workspace: {
+            "workspaces": [
+                {"id": OTHER_WS.upper(), "Lakehouse": scanned_items, "reports": []}
+            ]
+        },
+    )
+    return _fabric_api(
+        monkeypatch,
+        {
+            "/v1/admin/workspaces": _workspaces(
+                {"id": WS, "name": "P2F Test - Commercial"},
+                {"id": OTHER_WS, "name": "Someone's workspace"},
+            ),
+            f"/v1/workspaces/{WS}/items": {"value": []},
+            f"/v1/workspaces/{OTHER_WS}/items": RuntimeError(
+                "401 Unauthorized: User is not authorized"
+            ),
+            f"/v1/admin/items?workspaceId={OTHER_WS}": {
+                "itemEntities": [{"id": i} for i in listed_ids]
+            },
+        },
+    )
+
+
+def test_a_fabric_admin_establishes_tag_uses_in_unreadable_workspaces_by_scanning(
+    monkeypatch,
+):
+    # Live: the admin metadata scan lists each item's tag IDs, matching List Items.
+    used = "aaaaaaaa-2222-0000-0000-000000000009"
+    untagged = "aaaaaaaa-2222-0000-0000-000000000008"
+    adapter = _scanned_other_workspace(
+        monkeypatch,
+        [{"id": used, "name": "Their lakehouse", "tags": [TAG]}, {"id": untagged}],
+        [used, untagged],
+    )
+    assert adapter.list_tag_assignments([TAG])[TAG] == [
+        {"workspace_id": OTHER_WS, "item_id": used, "name": "Their lakehouse"}
+    ]
+
+
+def test_a_scan_missing_an_item_leaves_the_tag_use_unknown(monkeypatch):
+    adapter = _scanned_other_workspace(
+        monkeypatch,
+        [{"id": "aaaaaaaa-2222-0000-0000-000000000009"}],
+        [
+            "aaaaaaaa-2222-0000-0000-000000000009",
+            "aaaaaaaa-2222-0000-0000-00000000000a",
+        ],
+    )
+    with pytest.raises(Unverifiable, match="Someone's workspace"):
         adapter.list_tag_assignments([TAG])
 
 
