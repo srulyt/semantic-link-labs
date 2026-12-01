@@ -511,6 +511,17 @@ def check(
                     f"{ref}: {ops[0]['status']} not in {item['op_status_in']}",
                     failures,
                 )
+        if item.get("absent_op_kinds"):
+            present = sorted(
+                {
+                    op["kind"]
+                    for op in plan["operations"]
+                    if obj["object_key"] in (op.get("source_keys") or [])
+                    and op["kind"] in item["absent_op_kinds"]
+                    and op["status"] not in ("noop", "excluded")
+                }
+            )
+            _expect(not present, f"{ref}: unexpected {present}", failures)
         if item.get("no_ops"):
             # "noop" (already in sync) and "excluded" (Fabric value kept) never write;
             # workspace- and tenant-level ops (domains) list every asset they cover.
