@@ -19,6 +19,11 @@ Case contract (every key optional unless stated):
     so the whole account is read once per round instead of once per case.
 ``decisions``
     ``[{"op": <op selector>, "aspect": str, "value": any}]`` recorded before approval.
+``critical``
+    Qualified names (or names) the customer designates as critical (AC-06.4, FR-52);
+    partner consideration and readiness refer to them.
+``attest_prereqs``
+    Default true: guided landing prerequisites are recorded as done by the operator.
 ``execute``
     ``true`` or ``{"kinds": [...], "op": <op selector>}``: approve the matching ready
     operations inside ``facts.write_scope`` and run them; a rerun must write nothing.
@@ -340,6 +345,13 @@ def _run_case_body(run, area, case, spec, state, persona, result, expect) -> Non
                     decision["value"],
                     reason=f"live case {case}",
                 )
+        critical = [
+            (objects.get(ref) or {}).get("object_key")
+            for ref in spec.get("critical") or []
+        ]
+        if critical:
+            # Customer-designated critical assets (AC-06.4, FR-52).
+            session.set_priority([k for k in critical if k], "critical")
         plan = session.plan() if snapshot is not None else None
         check(session, snapshot, plan, objects, expect, failures, measure)
         if spec.get("execute"):
@@ -423,8 +435,19 @@ def check(
             f"objects {measure['objects']} < {expect['min_objects']}",
             failures,
         )
+    by_source_type: Dict[str, int] = {}
+    if expect.get("objects_by_type_min"):
+        for o in session.state.records(
+            "source_objects", snapshot_id=snapshot["snapshot_id"]
+        ):
+            by_source_type[str(o.get("source_type"))] = (
+                by_source_type.get(str(o.get("source_type")), 0) + 1
+            )
     for object_type, minimum in (expect.get("objects_by_type_min") or {}).items():
-        count = (snapshot.get("counts") or {}).get(object_type, 0)
+        # Kit types are Purview type names; object types ("asset") also count.
+        count = by_source_type.get(object_type) or (snapshot.get("counts") or {}).get(
+            object_type, 0
+        )
         _expect(count >= minimum, f"{object_type}: {count} < {minimum}", failures)
     for disposition, minimum in (expect.get("dispositions_min") or {}).items():
         count = coverage["by_disposition"].get(disposition, 0)
@@ -466,6 +489,14 @@ def check(
             continue
         if "disposition" in item:
             actual = (outcomes.get(obj["object_key"]) or {}).get("disposition")
+            if actual is None and obj["object_type"] != "asset":
+                # Lineage processes and other non-asset objects are counted by their
+                # source row but not listed per asset.
+                from sempy_labs.migration._purview_to_fabric._coverage import (
+                    outcome_for,
+                )
+
+                actual = outcome_for(obj).get("disposition")
             _expect(
                 actual == item["disposition"],
                 f"{ref}: disposition {actual} != {item['disposition']}",
@@ -520,10 +551,16 @@ def execute_and_undo(
 ) -> None:
     scope = run.scope
     selector = spec["execute"] if isinstance(spec["execute"], dict) else {}
-    candidates = select_ops(plan, objects, selector.get("op") or {})
+    # Take this state's locks first, then plan: work another lane finished meanwhile
+    # (a tool tag it created and deleted) is then settled.
+    measure["lock_wait_seconds"] = _acquire(
+        run, state, _chain_keys(run, plan, objects, spec)
+    )
+    plan = session.plan()
+    candidates = select_ops(plan, objects, _tolerant(selector.get("op") or {}))
     if _landing_defaults(run, session, candidates, spec):
         plan = session.plan()
-        candidates = select_ops(plan, objects, selector.get("op") or {})
+        candidates = select_ops(plan, objects, _tolerant(selector.get("op") or {}))
     kinds = set(selector.get("kinds") or [])
     if "create_tag" in kinds:
         # A tool tag left by an earlier case (its deletion kept because its use could
@@ -559,11 +596,14 @@ def execute_and_undo(
                 for op in candidates[:5]
             )
         )
+        if not state.pending:
+            run.locks.release(state.keys)
+            state.keys = set()
         return
     keys = _chain_keys(run, plan, objects, spec) | {
-        k for o in wanted for k in _op_keys(by_id[o])
+        k for o in wanted for k in _op_keys(by_id[o], _tool_tags(run))
     }
-    measure["lock_wait_seconds"] = _acquire(run, state, keys)
+    measure["lock_wait_seconds"] += _acquire(run, state, keys)
     _extend_before(
         run,
         state,
@@ -622,21 +662,38 @@ _LANDING_KINDS = (
 _DOMAIN_KINDS = ("create_domain", "assign_workspace_domain", "set_domain_description")
 
 
-def _op_keys(op: Dict[str, Any]) -> set:
-    """Live lock keys of what an operation (or its undo) changes."""
+def _op_keys(op: Dict[str, Any], tool_tags=frozenset()) -> set:
+    """Live lock keys of what an operation (or its undo) changes.
+
+    Reusing a tool tag locks it too: another lane may delete the tag it created.
+    """
 
     dest = op.get("destination") or {}
-    after = op.get("after") if isinstance(op.get("after"), dict) else {}
     keys = set()
+    folded = op["op_id"].split("|", 1)[-1].lower()
     if op["kind"] in _LANDING_KINDS:
         keys.add("landing")
     elif op["kind"] in _DOMAIN_KINDS:
         keys.add("domains")
-    elif op["kind"] == "create_tag":
-        keys.add(f"tag:{str(after.get('name') or dest.get('name')).lower()}")
+    elif op["kind"] == "create_tag" or (
+        op["kind"] == "reuse_tag" and folded in tool_tags
+    ):
+        keys.add(f"tag:{folded}")
     elif dest.get("item_id"):
         keys.add(f"item:{str(dest['item_id']).lower()}")
     return keys
+
+
+def _tolerant(selector: Dict[str, Any]) -> Dict[str, Any]:
+    """A tool tag that already exists is reused: select it whether created or reused."""
+
+    if selector.get("kind") == "create_tag":
+        return {k: v for k, v in selector.items() if k != "kind"}
+    return selector
+
+
+def _tool_tags(run: LiveRun) -> frozenset:
+    return frozenset(str(n).lower() for n in run.scope.tag_names)
 
 
 def _chain_keys(run: LiveRun, plan, objects, spec) -> set:
@@ -659,7 +716,7 @@ def _chain_keys(run: LiveRun, plan, objects, spec) -> set:
         kinds = set(selector.get("kinds") or [])
         queue = [
             op
-            for op in select_ops(plan, objects, selector.get("op") or {})
+            for op in select_ops(plan, objects, _tolerant(selector.get("op") or {}))
             if not kinds or op["kind"] in kinds or op["kind"] == "reuse_tag"
         ]
         seen = set()
@@ -668,7 +725,7 @@ def _chain_keys(run: LiveRun, plan, objects, spec) -> set:
             if op["op_id"] in seen:
                 continue
             seen.add(op["op_id"])
-            keys |= _op_keys(op)
+            keys |= _op_keys(op, _tool_tags(run))
             queue += [by_id[d] for d in op.get("depends_on") or [] if d in by_id]
     return keys
 
