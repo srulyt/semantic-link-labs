@@ -178,6 +178,25 @@ def test_new_source_objects_appear_as_unapproved_work():
     assert "Marketing" not in [w[1] for w in _writes(fabric, "create_domain")]
 
 
+def test_a_plan_after_relaunch_rereads_fabric_and_shows_drift():
+    """Demo finding: tags removed outside the tool still showed as applied."""
+
+    store = MemoryStateStore()
+    session, fabric, _ = _executed(store=store)
+    assert not any(op.get("drifted") for op in session.plan()["operations"])
+    fabric._item(fakes.WS_SALES, fakes.ITEM_LH)["tags"] = []
+    writes = len(fabric.writes)
+
+    relaunched, _ = fakes.make_session(store=store, fabric=fabric, fabric_assets=True)
+    relaunched.connect()
+    ops = {op["op_id"]: op for op in relaunched.plan()["operations"]}
+    assert ops[TAGS]["drifted"] is True
+    assert relaunched.plan()["tasks"][TAGS]["status"] == "applied"
+    assert "Changed in Fabric" in " ".join(ops[TAGS]["warnings"])
+    assert not ops[DESC].get("drifted")
+    assert len(fabric.writes) == writes
+
+
 def test_deletions_and_fabric_edits_are_reported_never_applied():
     session, fabric, http = _executed()
     fakes.patch_route(

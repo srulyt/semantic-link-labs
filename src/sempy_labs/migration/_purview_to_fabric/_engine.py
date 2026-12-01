@@ -840,6 +840,7 @@ class MigrationSession:
             ).build()
         self._annotate_permissions(built["operations"])
         self._block_source_dependent(state, snapshot, built["operations"])
+        self._annotate_drift(state, built["operations"])
         latest = self.latest_plan()
         signature = contract.payload_hash(
             [
@@ -904,6 +905,30 @@ class MigrationSession:
                 "and its freshness is unverified."
             ),
         }
+
+    def _annotate_drift(self, state, operations) -> None:
+        """Applied work is re-read in Fabric on every plan; a change made outside the
+        tool since is reported on the operation and kept, never rewritten (AC-31.3)."""
+
+        applied = {
+            t["task_id"]: t
+            for t in state.records("tasks")
+            if t.get("status") == contract.APPLIED
+        }
+        for op in operations:
+            task = applied.get(op["op_id"])
+            if op["status"] in (NOOP, BLOCKED) or task is None:
+                continue
+            try:
+                present = effect_present(self._planning_fabric, task)
+            except Exception:
+                present = None
+            if present is False:
+                op["drifted"] = True
+                op["warnings"].append(
+                    "Changed in Fabric after the migration applied it; the current Fabric "
+                    "value is kept. Reassess to review it, or undo the operation."
+                )
 
     def _block_source_dependent(self, state, snapshot, operations) -> None:
         """Without a current Purview read, work whose saved source context is
