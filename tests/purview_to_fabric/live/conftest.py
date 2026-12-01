@@ -65,7 +65,18 @@ def pytest_generate_tests(metafunc):
         if area is None or c["area"] in {a.strip() for a in area.split(",")}
     ]
     passed = _passed(metafunc.config.getoption("--p2f-skip-passed", None))
-    cases = [c for c in cases if (c["area"], c["case"]) not in passed]
+    # A state chain runs as a whole: its later cases undo what earlier ones left in place.
+    rerun_states = {
+        c["spec"].get("state")
+        for c in cases
+        if c["spec"].get("state") and (c["area"], c["case"]) not in passed
+    }
+    cases = [
+        c
+        for c in cases
+        if (c["area"], c["case"]) not in passed
+        or c["spec"].get("state") in rerun_states
+    ]
     metafunc.parametrize(
         "live_case", cases, ids=[f"{c['area']}::{c['case']}" for c in cases]
     )
