@@ -481,3 +481,49 @@ def test_busy_clears_after_nested_and_failing_actions_and_is_resent():
     assert seen == [True]  # an inner action does not clear the outer one's busy state
     assert widget.busy is False and widget.status["kind"] == "error"
     assert sent == [(["busy", "status"], False)]
+
+
+def test_connect_again_after_a_default_mode_failure_answers_at_once(monkeypatch):
+    """Seen in Fabric: right after the default-mode failure, Connect stayed disabled
+    because the next Connect asked the notebook identity again and waited."""
+
+    import sys
+    import threading
+    import time
+    import types
+
+    from sempy_labs.migration._purview_to_fabric import _auth
+
+    monkeypatch.setattr(_auth, "_NOTEBOOK_FAILURE", {})
+    release, calls = threading.Event(), []
+
+    def get_token(audience):
+        calls.append(audience)
+        release.wait(5)
+        raise RuntimeError("INTERNAL_ERROR")
+
+    stub = types.ModuleType("notebookutils")
+    stub.credentials = SimpleNamespace(getToken=get_token)
+    monkeypatch.setitem(sys.modules, "notebookutils", stub)
+    widget = _stand_in()
+    sent = []
+    widget.send_state = lambda keys: sent.append(widget.busy)
+
+    def factory(form):
+        session, _ = fakes.make_session(
+            token=_auth.notebook_token_provider(timeout=0.2)
+        )
+        return session
+
+    controller = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    form = {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"}
+    try:
+        controller.handle({"action": "connect", "form": form})
+        assert widget.connection["blocked"] and widget.busy is False
+        started = time.monotonic()
+        controller.handle({"action": "connect", "form": form})
+        assert time.monotonic() - started < 0.15
+    finally:
+        release.set()
+    assert widget.connection["blocked"] and widget.busy is False
+    assert sent == [False, False] and len(calls) == 1

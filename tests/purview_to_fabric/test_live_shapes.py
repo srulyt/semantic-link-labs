@@ -811,7 +811,10 @@ def test_a_notebook_purview_token_failure_is_short_and_actionable(monkeypatch):
     import sys
     import types
 
+    from sempy_labs.migration._purview_to_fabric import _auth
     from sempy_labs.migration._purview_to_fabric._auth import notebook_token_provider
+
+    monkeypatch.setattr(_auth, "_NOTEBOOK_FAILURE", {})
 
     def get_token(audience):
         raise RuntimeError(_GET_TOKEN_500)
@@ -827,18 +830,25 @@ def test_a_notebook_purview_token_failure_is_short_and_actionable(monkeypatch):
 
 
 def test_a_hanging_notebook_purview_token_is_bounded_and_asked_once(monkeypatch):
-    """Seen live: the Purview audience can hang for more than 45 s before failing."""
+    """Seen live: the Purview audience can hang for more than 45 s before failing.
+
+    The widget builds a new provider on every Connect, so the failure is remembered
+    across providers: a second Connect right after the first answers at once
+    (seen in Fabric: Connect stayed disabled for 15 s after a default-mode failure).
+    """
 
     import sys
     import threading
     import time
     import types
 
+    from sempy_labs.migration._purview_to_fabric import _auth
     from sempy_labs.migration._purview_to_fabric._auth import (
         PurviewTokenUnavailable,
         notebook_token_provider,
     )
 
+    monkeypatch.setattr(_auth, "_NOTEBOOK_FAILURE", {})
     release, calls = threading.Event(), []
 
     def get_token(audience):
@@ -849,17 +859,23 @@ def test_a_hanging_notebook_purview_token_is_bounded_and_asked_once(monkeypatch)
     stub = types.ModuleType("notebookutils")
     stub.credentials = SimpleNamespace(getToken=get_token)
     monkeypatch.setitem(sys.modules, "notebookutils", stub)
-    provider = notebook_token_provider(timeout=0.2)
+    now = [1000.0]
     started = time.monotonic()
     try:
-        for _ in range(3):
+        for _ in range(3):  # a new provider each time, as for each Connect
             with pytest.raises(PurviewTokenUnavailable) as raised:
-                provider()
+                notebook_token_provider(timeout=0.2, clock=lambda: now[0])()
             assert "TimeoutError" in str(raised.value)
     finally:
         release.set()
     assert time.monotonic() - started < 2
     assert len(calls) == 1
+
+    # The memory expires, so a later fix in the platform is picked up.
+    stub.credentials = SimpleNamespace(getToken=lambda audience: "token")
+    now[0] += _auth.NOTEBOOK_FAILURE_MEMORY_SECONDS + 1
+    _auth._NOTEBOOK_FAILURE["worker"].join(5)
+    assert notebook_token_provider(clock=lambda: now[0])() == "token"
 
 
 class _FakeSpark:

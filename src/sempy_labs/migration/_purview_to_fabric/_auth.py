@@ -135,53 +135,74 @@ def credential_token_provider(credential: Any, description: str) -> CachedTokenP
 
 
 NOTEBOOK_TOKEN_TIMEOUT_SECONDS = 20.0
+NOTEBOOK_FAILURE_MEMORY_SECONDS = 600.0
+# Process-wide: the widget builds a new provider for every Connect, so a failure
+# remembered per provider was asked again (and waited again) on the next click.
+_NOTEBOOK_FAILURE: Dict[str, Any] = {}
+_NOTEBOOK_LOCK = threading.Lock()
 
 
 def notebook_token_provider(
     timeout: float = NOTEBOOK_TOKEN_TIMEOUT_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> CachedTokenProvider:
     """Token provider using the notebook identity through ``notebookutils``.
 
     The request is bounded by ``timeout`` seconds: seen live, the Purview audience
     can hang for more than 45 seconds before failing, which would freeze the UI.
-    A failure is remembered, so one session never waits for it twice.
+    A failure is remembered in this process for ten minutes, and no new request
+    starts while an earlier one is still running, so no Connect waits for it twice.
     """
 
-    failure: Dict[str, PurviewTokenUnavailable] = {}
+    def remembered():
+        error, at = _NOTEBOOK_FAILURE.get("error"), _NOTEBOOK_FAILURE.get("at", 0.0)
+        worker = _NOTEBOOK_FAILURE.get("worker")
+        if error is not None and (
+            clock() - at < NOTEBOOK_FAILURE_MEMORY_SECONDS
+            or (worker is not None and worker.is_alive())
+        ):
+            return error
+        return None
 
     def fetch():
-        if "error" in failure:
-            raise failure["error"]
-        outcome: Dict[str, Any] = {}
+        with _NOTEBOOK_LOCK:
+            error = remembered()
+            if error is not None:
+                raise error
+            outcome: Dict[str, Any] = {}
 
-        def request():
-            try:
-                import notebookutils
+            def request():
+                try:
+                    import notebookutils
 
-                outcome["token"] = notebookutils.credentials.getToken(PURVIEW_RESOURCE)
-            except BaseException as exc:  # noqa: B902 - reported to the caller
-                outcome["error"] = exc
+                    outcome["token"] = notebookutils.credentials.getToken(
+                        PURVIEW_RESOURCE
+                    )
+                except BaseException as exc:  # noqa: B902 - reported to the caller
+                    outcome["error"] = exc
 
-        worker = threading.Thread(
-            target=request, name="p2f-notebook-token", daemon=True
-        )
-        worker.start()
-        worker.join(timeout)
-        if worker.is_alive():
-            error = PurviewTokenUnavailable(
-                notebook_token_failure(
-                    TimeoutError(f"no answer within {int(timeout)} seconds")
-                ),
-                NOTEBOOK_IDENTITY_UNSUPPORTED,
+            worker = threading.Thread(
+                target=request, name="p2f-notebook-token", daemon=True
             )
-        elif "error" in outcome:
-            error = PurviewTokenUnavailable(
-                notebook_token_failure(outcome["error"]), NOTEBOOK_IDENTITY_UNSUPPORTED
-            )
-        else:
-            return outcome["token"], None
-        failure["error"] = error
-        raise error
+            worker.start()
+            worker.join(timeout)
+            if worker.is_alive():
+                error = PurviewTokenUnavailable(
+                    notebook_token_failure(
+                        TimeoutError(f"no answer within {int(timeout)} seconds")
+                    ),
+                    NOTEBOOK_IDENTITY_UNSUPPORTED,
+                )
+            elif "error" in outcome:
+                error = PurviewTokenUnavailable(
+                    notebook_token_failure(outcome["error"]),
+                    NOTEBOOK_IDENTITY_UNSUPPORTED,
+                )
+            else:
+                _NOTEBOOK_FAILURE.clear()
+                return outcome["token"], None
+            _NOTEBOOK_FAILURE.update(error=error, at=clock(), worker=worker)
+            raise error
 
     return CachedTokenProvider(fetch, "notebook identity")
 
