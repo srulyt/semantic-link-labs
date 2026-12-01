@@ -295,6 +295,16 @@ def _is_table_format(asset: Dict[str, Any]) -> bool:
 _ROOT_TARGETS = ("adlsGen2", "azureBlobStorage", "amazonS3")
 
 
+def _is_external_table(asset: Dict[str, Any]) -> bool:
+    """A Unity Catalog table whose files live in customer storage (not a view)."""
+
+    attributes = (asset.get("payload") or {}).get("attributes") or {}
+    return (
+        normalize_type(asset.get("source_type")).endswith("_table")
+        and str(attributes.get("tableType") or "").upper() == "EXTERNAL"
+    )
+
+
 def shortcut_candidates(
     storage: List[Tuple[str, Dict[str, Any]]],
 ) -> List[Tuple[str, Dict[str, Any]]]:
@@ -320,7 +330,11 @@ def shortcut_candidates(
     result = []
     for (source, asset), path in zip(storage, paths):
         parsed = split_qualified_name(asset.get("qualified_name"))
-        if SHORTCUT_FAMILIES[source] in _ROOT_TARGETS and parsed and not parsed[2]:
+        if (
+            SHORTCUT_FAMILIES.get(source, "storage") in _ROOT_TARGETS
+            and parsed
+            and not parsed[2]
+        ):
             continue
         if path and path.rstrip("/") + "/" in prefixes:
             continue
@@ -501,6 +515,10 @@ class LandingPlanner:
                 storage.append((source, asset))
             elif source == DATABRICKS_UC and self._plan_catalog_reuse(asset):
                 continue
+            elif source == DATABRICKS_UC and _is_external_table(asset):
+                # An external table's files can be referenced by a storage shortcut once
+                # the customer approves its backing path (spec source row).
+                storage.append((source, asset))
             elif source in GUIDED_PATHS:
                 self._plan_guided(source, asset)
         for source, asset in shortcut_candidates(storage):
@@ -1013,7 +1031,7 @@ class LandingPlanner:
 
     # -- shortcuts (FR-23) -------------------------------------------------------------------------
     def _plan_shortcut(self, source: str, asset: Dict[str, Any]) -> None:
-        target_type = SHORTCUT_FAMILIES[source]
+        target_type = SHORTCUT_FAMILIES.get(source, "storage")
         op_id = f"shortcut|{asset['object_key']}"
         verified_table = _is_table_format(asset) or target_type == "dataverse"
         representation = self.p.decisions.get(op_id, "representation") or (

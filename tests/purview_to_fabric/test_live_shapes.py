@@ -407,6 +407,39 @@ def test_a_sql_server_database_is_mirrored_with_its_tables_not_its_instance(
     assert mirrors[0]["after"] == {"tables": ["dbo.Orders"]}
 
 
+def test_a_unity_catalog_external_table_gets_a_storage_shortcut_on_an_approved_path(
+    monkeypatch,
+):
+    metastore = "databricks://11111111-1111-1111-1111-111111111111"
+    external = fakes._entity(
+        "g-uc-ext",
+        "databricks_table",
+        "raw_events",
+        f"{metastore}/catalogs/ops/schemas/iot/tables/raw_events",
+    )
+    external["attributes"].update(
+        {"tableType": "EXTERNAL", "dataSourceFormat": "PARQUET"}
+    )
+    managed = fakes._entity(
+        "g-uc-managed",
+        "databricks_table",
+        "orders",
+        f"{metastore}/catalogs/ops/schemas/iot/tables/orders",
+    )
+    managed["attributes"]["tableType"] = "MANAGED"
+    session = _session_with(
+        monkeypatch, {"g-uc-ext": external, "g-uc-managed": managed}
+    )
+    ops = _plan_ops(session)
+    shortcut = ops["shortcut|data_map:asset:g-uc-ext"]
+    assert shortcut["kind"] == "create_shortcut"
+    # No path is inferred from the metastore: the customer approves it.
+    assert shortcut["status"] == "needs_decision"
+    assert "storage_path" in {i["aspect"] for i in shortcut["inputs"]}
+    assert "shortcut|data_map:asset:g-uc-managed" not in ops
+    assert ops["guided|data_map:asset:g-uc-managed"]["kind"] == "guided_landing"
+
+
 def test_a_unity_catalog_catalog_reuses_its_existing_mirrored_catalog(monkeypatch):
     item = "44444444-0000-0000-0000-0000000000c1"
     fabric = fakes.FakeFabric()
