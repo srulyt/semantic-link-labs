@@ -134,18 +134,54 @@ def credential_token_provider(credential: Any, description: str) -> CachedTokenP
     return CachedTokenProvider(fetch, description)
 
 
-def notebook_token_provider() -> CachedTokenProvider:
-    """Token provider using the notebook identity through ``notebookutils``."""
+NOTEBOOK_TOKEN_TIMEOUT_SECONDS = 20.0
+
+
+def notebook_token_provider(
+    timeout: float = NOTEBOOK_TOKEN_TIMEOUT_SECONDS,
+) -> CachedTokenProvider:
+    """Token provider using the notebook identity through ``notebookutils``.
+
+    The request is bounded by ``timeout`` seconds: seen live, the Purview audience
+    can hang for more than 45 seconds before failing, which would freeze the UI.
+    A failure is remembered, so one session never waits for it twice.
+    """
+
+    failure: Dict[str, PurviewTokenUnavailable] = {}
 
     def fetch():
-        import notebookutils
+        if "error" in failure:
+            raise failure["error"]
+        outcome: Dict[str, Any] = {}
 
-        try:
-            return notebookutils.credentials.getToken(PURVIEW_RESOURCE), None
-        except Exception as exc:
-            raise PurviewTokenUnavailable(
-                notebook_token_failure(exc), NOTEBOOK_IDENTITY_UNSUPPORTED
-            ) from None
+        def request():
+            try:
+                import notebookutils
+
+                outcome["token"] = notebookutils.credentials.getToken(PURVIEW_RESOURCE)
+            except BaseException as exc:  # noqa: B902 - reported to the caller
+                outcome["error"] = exc
+
+        worker = threading.Thread(
+            target=request, name="p2f-notebook-token", daemon=True
+        )
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            error = PurviewTokenUnavailable(
+                notebook_token_failure(
+                    TimeoutError(f"no answer within {int(timeout)} seconds")
+                ),
+                NOTEBOOK_IDENTITY_UNSUPPORTED,
+            )
+        elif "error" in outcome:
+            error = PurviewTokenUnavailable(
+                notebook_token_failure(outcome["error"]), NOTEBOOK_IDENTITY_UNSUPPORTED
+            )
+        else:
+            return outcome["token"], None
+        failure["error"] = error
+        raise error
 
     return CachedTokenProvider(fetch, "notebook identity")
 
@@ -154,8 +190,10 @@ def notebook_token_failure(exc: BaseException) -> str:
     """A short, actionable explanation of a failed notebook-identity Purview token.
 
     Verified live: ``notebookutils.credentials.getToken`` does not issue Purview
-    tokens ("https://purview.azure.net" answers 500 INTERNAL_ERROR and "purview"
-    is "not a valid resource"); the raw error is a long Java stack trace.
+    tokens. The error varies by environment and over time (for example
+    ``INTERNAL_ERROR`` or ``USER_PBI_DEPENDENCYUSERERROR_NONRETRIABLE``, after the
+    call has hung for more than 45 seconds), and the raw text is a long Java stack
+    trace, so only the error code is shown.
     """
 
     text = str(exc)

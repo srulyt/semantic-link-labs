@@ -826,6 +826,42 @@ def test_a_notebook_purview_token_failure_is_short_and_actionable(monkeypatch):
     assert "java" not in message and len(message) < 400
 
 
+def test_a_hanging_notebook_purview_token_is_bounded_and_asked_once(monkeypatch):
+    """Seen live: the Purview audience can hang for more than 45 s before failing."""
+
+    import sys
+    import threading
+    import time
+    import types
+
+    from sempy_labs.migration._purview_to_fabric._auth import (
+        PurviewTokenUnavailable,
+        notebook_token_provider,
+    )
+
+    release, calls = threading.Event(), []
+
+    def get_token(audience):
+        calls.append(audience)
+        release.wait(5)
+        raise RuntimeError("USER_PBI_DEPENDENCYUSERERROR_NONRETRIABLE")
+
+    stub = types.ModuleType("notebookutils")
+    stub.credentials = SimpleNamespace(getToken=get_token)
+    monkeypatch.setitem(sys.modules, "notebookutils", stub)
+    provider = notebook_token_provider(timeout=0.2)
+    started = time.monotonic()
+    try:
+        for _ in range(3):
+            with pytest.raises(PurviewTokenUnavailable) as raised:
+                provider()
+            assert "TimeoutError" in str(raised.value)
+    finally:
+        release.set()
+    assert time.monotonic() - started < 2
+    assert len(calls) == 1
+
+
 class _FakeSpark:
     def __init__(self):
         self.sql_statements, self.saved = [], []
