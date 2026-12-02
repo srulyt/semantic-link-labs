@@ -2896,7 +2896,8 @@ __R__ :focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; 
 __R__ { font-size: var(--ui-fs-md); }
 __R__ [data-tone] { --tone-fg: var(--ui-text-secondary); --tone-bg: var(--ui-bg-secondary); --tone-bar: var(--ui-text-tertiary); }
 __TONES__
-__R__ .ui-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: var(--ui-r-pill); font-size: var(--ui-fs-sm); font-weight: 600; line-height: 1.5; white-space: nowrap; color: var(--ui-text-secondary); background: var(--ui-bg-secondary); border: 1px solid transparent; }
+__R__ .ui-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: var(--ui-r-pill); font-size: var(--ui-fs-sm); font-weight: 600; line-height: 1.5;
+  white-space: nowrap; color: var(--ui-text-secondary); background: var(--ui-bg-secondary); border: 1px solid transparent; }
 __R__ .ui-chip[data-tone] { color: var(--tone-fg); background: var(--tone-bg); }
 __R__ .ui-chip[data-tone]::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--tone-bar); flex: none; }
 __R__ .ui-chip[data-tone="excluded"] { background-image: repeating-linear-gradient(135deg, transparent 0 4px, rgba(128,128,128,.16) 4px 6px); }
@@ -2926,8 +2927,10 @@ __R__ .ui-lift { transition: transform var(--ui-dur) var(--ui-ease), box-shadow 
 __R__ .ui-lift:hover:not(:disabled) { transform: translateY(-2px); box-shadow: var(--ui-elev-2); }
 __R__ .ui-lift:active:not(:disabled) { transform: translateY(0); box-shadow: inset 0 1px 3px rgba(0,0,0,.18); }
 __R__ .ui-tabs { position: relative; }
-__R__ .ui-tabline { position: absolute; bottom: 0; height: 3px; border-radius: 3px 3px 0 0; background: var(--ui-accent); transition: left .28s var(--ui-ease), width .28s var(--ui-ease); pointer-events: none; }
-__R__ .ui-sticky { position: sticky; top: 0; z-index: 5; background: var(--ui-glass); -webkit-backdrop-filter: saturate(1.4) blur(12px); backdrop-filter: saturate(1.4) blur(12px); border-bottom: 1px solid var(--ui-border); }
+__R__ .ui-tabline { position: absolute; bottom: 0; height: 3px; border-radius: 3px 3px 0 0; background: var(--ui-accent); transition: left .28s var(--ui-ease), width .28s var(--ui-ease);
+  pointer-events: none; }
+__R__ .ui-sticky { position: sticky; top: 0; z-index: 5; background: var(--ui-glass); -webkit-backdrop-filter: saturate(1.4) blur(12px); backdrop-filter: saturate(1.4) blur(12px);
+  border-bottom: 1px solid var(--ui-border); }
 __R__ .ui-crumbbar { display: flex; flex-wrap: wrap; gap: var(--ui-sp-1); align-items: center; padding: 6px var(--ui-sp-2); font-size: var(--ui-fs-sm); color: var(--ui-text-secondary); }
 __R__ .ui-crumbbar b { color: var(--ui-text); font-weight: 600; }
 @keyframes ui-reveal { from { opacity: 0; transform: translateY(-6px); clip-path: inset(0 0 100% 0); } to { opacity: 1; transform: none; clip-path: inset(0 0 -20% 0); } }
@@ -2937,35 +2940,48 @@ __R__ .ui-crumbbar b { color: var(--ui-text); font-weight: 600; }
 __R__ .ui-enter { animation: ui-reveal .24s var(--ui-ease); }
 __R__ .ui-leave { animation: ui-hide .16s ease-in forwards; }
 __R__ .ui-skel { position: relative; overflow: hidden; border-radius: var(--ui-r-sm); background: var(--ui-bg-secondary); height: 14px; margin: 10px 0; }
-__R__ .ui-skel::after { content: ""; position: absolute; inset: 0; transform: translateX(-100%); background: linear-gradient(90deg, transparent, rgba(255,255,255,.35), transparent); animation: ui-shimmer 1.3s infinite; }
+__R__ .ui-skel::after { content: ""; position: absolute; inset: 0; transform: translateX(-100%); background: linear-gradient(90deg, transparent, rgba(255,255,255,.35), transparent);
+  animation: ui-shimmer 1.3s infinite; }
 __R__ .ui-skel.w60 { width: 60%; } __R__ .ui-skel.w80 { width: 80%; } __R__ .ui-skel.tall { height: 56px; }
 __R__ .ui-empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 6px; padding: var(--ui-sp-3) var(--ui-sp-2); color: var(--ui-text-secondary); }
 __R__ .ui-empty svg { width: 72px; height: 72px; }
 __R__ .ui-empty-t { font-weight: 650; font-size: var(--ui-fs-lg); color: var(--ui-text); }
 __R__ .ui-empty-h { max-width: 44ch; line-height: 1.5; }
-__R__ .ui-ill-a { fill: var(--ui-accent-soft); } __R__ .ui-ill-b { fill: none; stroke: var(--ui-accent); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; } __R__ .ui-ill-c { fill: var(--ui-bg); stroke: var(--ui-text-tertiary); stroke-width: 2; stroke-linejoin: round; }
-__R__ .ui-nba { display: flex; align-items: center; gap: var(--ui-sp-2); padding: var(--ui-sp-2); margin-bottom: var(--ui-sp-2); border-radius: var(--ui-r-md); border: 1px solid var(--ui-accent); background: linear-gradient(135deg, var(--ui-accent-soft), transparent 70%), var(--ui-bg); box-shadow: var(--ui-elev-1); }
-__R__ .ui-nba-ic { width: 36px; height: 36px; border-radius: 50%; background: var(--ui-accent); color: var(--ui-on-accent); display: flex; align-items: center; justify-content: center; flex: none; font-weight: 700; }
+__R__ .ui-ill-a { fill: var(--ui-accent-soft); } __R__ .ui-ill-b { fill: none; stroke: var(--ui-accent); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+  __R__ .ui-ill-c { fill: var(--ui-bg); stroke: var(--ui-text-tertiary); stroke-width: 2; stroke-linejoin: round; }
+__R__ .ui-nba { display: flex; align-items: center; gap: var(--ui-sp-2); padding: var(--ui-sp-2); margin-bottom: var(--ui-sp-2); border-radius: var(--ui-r-md);
+  border: 1px solid var(--ui-accent); background: linear-gradient(135deg, var(--ui-accent-soft), transparent 70%), var(--ui-bg); box-shadow: var(--ui-elev-1); }
+__R__ .ui-nba-ic { width: 36px; height: 36px; border-radius: 50%; background: var(--ui-accent); color: var(--ui-on-accent); display: flex; align-items: center; justify-content: center;
+  flex: none; font-weight: 700; }
 __R__ .ui-nba-b { min-width: 0; margin-right: auto; }
 __R__ .ui-nba-k { font-size: var(--ui-fs-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--ui-text-secondary); font-weight: 600; }
 __R__ .ui-nba-t { font-size: var(--ui-fs-lg); font-weight: 600; }
-__R__ .ui-nba-go { border: 0; border-radius: var(--ui-r-sm); padding: 8px 16px; background: var(--ui-accent); color: var(--ui-on-accent); font-weight: 600; cursor: pointer; white-space: nowrap; transition: transform var(--ui-dur) var(--ui-ease), background var(--ui-dur); }
+__R__ .ui-nba-go { border: 0; border-radius: var(--ui-r-sm); padding: 8px 16px; background: var(--ui-accent); color: var(--ui-on-accent); font-weight: 600; cursor: pointer;
+  white-space: nowrap; transition: transform var(--ui-dur) var(--ui-ease), background var(--ui-dur); }
 __R__ .ui-nba-go:hover { background: var(--ui-accent-hover); transform: translateY(-1px); } __R__ .ui-nba-go:active { transform: none; }
-__R__ .ui-kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--ui-fs-xs); padding: 1px 6px; border: 1px solid var(--ui-border-strong); border-bottom-width: 2px; border-radius: 5px; background: var(--ui-bg-secondary); color: var(--ui-text); }
+__R__ .ui-kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--ui-fs-xs); padding: 1px 6px; border: 1px solid var(--ui-border-strong);
+  border-bottom-width: 2px; border-radius: 5px; background: var(--ui-bg-secondary); color: var(--ui-text); }
 __R__ [data-tip] { position: relative; }
-__R__ [data-tip]::after { content: attr(data-tip); position: absolute; left: 50%; bottom: calc(100% + 6px); transform: translateX(-50%) translateY(2px); width: max-content; max-width: 260px; padding: 6px 10px; border-radius: var(--ui-r-sm); background: var(--ui-text); color: var(--ui-bg); font-size: var(--ui-fs-sm); font-weight: 400; line-height: 1.4; text-align: left; white-space: normal; opacity: 0; pointer-events: none; transition: opacity var(--ui-dur), transform var(--ui-dur); z-index: 30; box-shadow: var(--ui-elev-2); }
+__R__ [data-tip]::after { content: attr(data-tip); position: absolute; left: 50%; bottom: calc(100% + 6px); transform: translateX(-50%) translateY(2px); width: max-content;
+  max-width: 260px; padding: 6px 10px; border-radius: var(--ui-r-sm); background: var(--ui-text); color: var(--ui-bg); font-size: var(--ui-fs-sm); font-weight: 400; line-height: 1.4;
+  text-align: left; white-space: normal; opacity: 0; pointer-events: none; transition: opacity var(--ui-dur), transform var(--ui-dur); z-index: 30; box-shadow: var(--ui-elev-2); }
 __R__ [data-tip]:hover::after, __R__ [data-tip]:focus-visible::after { opacity: 1; transform: translateX(-50%); }
 __R__ .ui-invalid { border-color: var(--ui-danger-text) !important; }
 __R__ .ui-field-msg { font-size: var(--ui-fs-sm); color: var(--ui-danger-text); margin-top: 4px; }
-__R__ .ui-toasts { position: fixed; left: 50%; bottom: var(--ui-sp-3); transform: translateX(-50%); display: flex; flex-direction: column; gap: var(--ui-sp-1); z-index: 100000; align-items: center; pointer-events: none; max-width: calc(100% - 32px); }
-__R__ .ui-toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 14px; border-radius: var(--ui-r-md); background: var(--ui-text); color: var(--ui-bg); box-shadow: var(--ui-elev-3); animation: ui-pop .22s var(--ui-ease); font-size: var(--ui-fs-md); }
+__R__ .ui-toasts { position: fixed; left: 50%; bottom: var(--ui-sp-3); transform: translateX(-50%); display: flex; flex-direction: column; gap: var(--ui-sp-1); z-index: 100000;
+  align-items: center; pointer-events: none; max-width: calc(100% - 32px); }
+__R__ .ui-toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 14px; border-radius: var(--ui-r-md); background: var(--ui-text);
+  color: var(--ui-bg); box-shadow: var(--ui-elev-3); animation: ui-pop .22s var(--ui-ease); font-size: var(--ui-fs-md); }
 __R__ .ui-toast.out { opacity: 0; transform: translateY(8px); transition: opacity .18s, transform .18s; }
-__R__ .ui-toast-ic { width: 18px; height: 18px; border-radius: 50%; background: var(--ui-c-done-bar); color: #04210f; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 800; flex: none; }
+__R__ .ui-toast-ic { width: 18px; height: 18px; border-radius: 50%; background: var(--ui-c-done-bar); color: #04210f; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 800; flex: none; }
 __R__ .ui-toast button { border: 0; background: transparent; color: inherit; cursor: pointer; font: inherit; padding: 2px 8px; border-radius: var(--ui-r-sm); }
 __R__ .ui-toast-undo { font-weight: 700 !important; text-decoration: underline; color: var(--ui-accent-hover) !important; filter: invert(1) hue-rotate(180deg); }
 __R__ .ui-toast button:hover { background: rgba(128,128,128,.25); }
-__R__ .ui-modal { position: fixed; inset: 0; z-index: 100001; display: flex; align-items: flex-start; justify-content: center; padding: 12vh var(--ui-sp-2) var(--ui-sp-2); background: rgba(8,12,20,.45); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); animation: ui-pop .16s var(--ui-ease); }
-__R__ .ui-pal, __R__ .ui-sheet { width: min(580px, 100%); max-height: 70vh; display: flex; flex-direction: column; border-radius: var(--ui-r-lg); background: var(--ui-bg); color: var(--ui-text); border: 1px solid var(--ui-border-strong); box-shadow: var(--ui-elev-3); overflow: hidden; }
+__R__ .ui-modal { position: fixed; inset: 0; z-index: 100001; display: flex; align-items: flex-start; justify-content: center; padding: 12vh var(--ui-sp-2) var(--ui-sp-2);
+  background: rgba(8,12,20,.45); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); animation: ui-pop .16s var(--ui-ease); }
+__R__ .ui-pal, __R__ .ui-sheet { width: min(580px, 100%); max-height: 70vh; display: flex; flex-direction: column; border-radius: var(--ui-r-lg); background: var(--ui-bg);
+  color: var(--ui-text); border: 1px solid var(--ui-border-strong); box-shadow: var(--ui-elev-3); overflow: hidden; }
 __R__ .ui-pal-in { border: 0; border-bottom: 1px solid var(--ui-border); padding: 14px 16px; font-size: var(--ui-fs-lg); background: transparent; color: inherit; outline: none; }
 __R__ .ui-pal-list { list-style: none; margin: 0; padding: 6px; overflow: auto; }
 __R__ .ui-pal-list li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--ui-r-sm); cursor: pointer; }
@@ -2976,19 +2992,21 @@ __R__ .ui-sheet { padding: var(--ui-sp-2) var(--ui-sp-3); }
 __R__ .ui-sheet h3 { margin: 0 0 var(--ui-sp-1); font-size: var(--ui-fs-lg); }
 __R__ .ui-sheet dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; margin: 0; align-items: center; }
 __R__ .ui-sheet dd { margin: 0; }
-__R__ .ui-tour { position: fixed; right: var(--ui-sp-3); bottom: var(--ui-sp-3); width: min(340px, calc(100% - 32px)); z-index: 100002; padding: var(--ui-sp-2); border-radius: var(--ui-r-lg); background: var(--ui-bg); color: var(--ui-text); border: 1px solid var(--ui-accent); box-shadow: var(--ui-elev-3); animation: ui-pop .22s var(--ui-ease); }
+__R__ .ui-tour { position: absolute; top: var(--ui-sp-2); right: var(--ui-sp-2); width: min(340px, calc(100% - 32px)); z-index: 40; padding: var(--ui-sp-2);
+  border-radius: var(--ui-r-lg); background: var(--ui-bg); color: var(--ui-text); border: 1px solid var(--ui-accent); box-shadow: var(--ui-elev-3); animation: ui-pop .22s var(--ui-ease); }
 __R__ .ui-tour h4 { margin: 0 0 4px; font-size: var(--ui-fs-lg); }
 __R__ .ui-tour p { margin: 0 0 var(--ui-sp-2); color: var(--ui-text-secondary); line-height: 1.5; }
 __R__ .ui-tour-foot { display: flex; gap: var(--ui-sp-1); align-items: center; }
 __R__ .ui-tour-foot .n { margin-right: auto; color: var(--ui-text-tertiary); font-size: var(--ui-fs-sm); }
 __R__ .ui-tour-foot button { border: 1px solid var(--ui-border-strong); background: var(--ui-bg); color: var(--ui-text); padding: 6px 12px; border-radius: var(--ui-r-sm); cursor: pointer; }
 __R__ .ui-tour-foot button.go { background: var(--ui-accent); border-color: var(--ui-accent); color: var(--ui-on-accent); font-weight: 600; }
-__R__ .ui-tour-hit { outline: 2px solid var(--ui-accent) !important; outline-offset: 3px; border-radius: var(--ui-r-sm); }
+__R__ .ui-tour-hit { background-color: var(--ui-accent-soft) !important; box-shadow: inset 0 0 0 1px var(--ui-accent-soft); border-radius: var(--ui-r-sm); }
 __R__[data-density="compact"] .slls-p2f-table td, __R__[data-density="compact"] .slls-p2f-table th { padding-top: 3px; padding-bottom: 3px; }
 __R__[data-density="compact"] .ui-dense-pad { padding-top: 4px; padding-bottom: 4px; }
 __R__[data-density="compact"] .slls-p2f-card { padding: 12px; margin-bottom: 12px; }
 @media (prefers-reduced-motion: reduce) {
-  __R__ *, __R__ *::before, __R__ *::after, .ui-toasts * { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
+  __R__ *, __R__ *::before, __R__ *::after, .ui-toasts * { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important;
+    scroll-behavior: auto !important; }
   __R__ .ui-skel::after { display: none; }
 }
 """
@@ -3050,7 +3068,8 @@ function sllsKit(root, opt) {
   // ---- inline SVG charts (no libraries) ----
   const sv = {};
   const aria = (o, parts) => esc((o.label || "Chart") + ": " + parts.filter((p) => p.n > 0).map((p) => `${p.label || p.tone} ${num(p.n)}`).join(", "));
-  sv.defs = '<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs><pattern id="ui-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#8a8a8a"/><rect width="2.4" height="6" fill="#b8b8b8"/></pattern></defs></svg>';
+  sv.defs = '<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs><pattern id="ui-hatch" width="6" height="6" patternUnits="userSpaceOnUse" ' +
+      'patternTransform="rotate(45)"><rect width="6" height="6" fill="#8a8a8a"/><rect width="2.4" height="6" fill="#b8b8b8"/></pattern></defs></svg>';
   sv.stack = (parts, o) => {
     o = o || {};
     const h = o.h || 10, tot = parts.reduce((a, p) => a + (p.n || 0), 0) || 1;
@@ -3069,16 +3088,22 @@ function sllsKit(root, opt) {
     let off = 0;
     const arcs = parts.filter((p) => p.n > 0).map((p) => {
       const len = c * p.n / tot;
-      const a = `<circle class="ui-stroke" data-tone="${esc(K.tone(p.tone))}" cx="${mid}" cy="${mid}" r="${r}" fill="none" stroke-width="${th}" stroke-dasharray="${Math.max(len - 1.5, 0.5).toFixed(2)} ${c.toFixed(2)}" stroke-dashoffset="${(-off).toFixed(2)}" transform="rotate(-90 ${mid} ${mid})"><title>${esc(p.label || p.tone)}: ${num(p.n)}</title></circle>`;
+      const a = `<circle class="ui-stroke" data-tone="${esc(K.tone(p.tone))}" cx="${mid}" cy="${mid}" r="${r}" fill="none" stroke-width="${th}" stroke-dasharray="${Math.max(len - 1.5,
+          0.5).toFixed(2)} ${c.toFixed(2)}" stroke-dashoffset="${(-off).toFixed(2)}" transform="rotate(-90 ${mid} ${mid})"><title>${esc(p.label || p.tone)}: ${num(p.n)}</title></circle>`;
       off += len;
       return a;
     }).join("");
-    return `<svg class="ui-donut" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${aria(o, parts)}"><circle class="ui-track" cx="${mid}" cy="${mid}" r="${r}" stroke-width="${th}"/>${arcs}<text class="ui-donut-n" x="${mid}" y="${mid}" text-anchor="middle" dy=".1em">${esc(o.center == null ? "" : o.center)}</text><text class="ui-donut-s" x="${mid}" y="${mid}" text-anchor="middle" dy="1.8em">${esc(o.sub || "")}</text></svg>`;
+    return `<svg class="ui-donut" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${aria(o,
+        parts)}"><circle class="ui-track" cx="${mid}" cy="${mid}" r="${r}" stroke-width="${th}"/>${arcs}<text class="ui-donut-n" x="${mid}" y="${mid}" text-anchor="middle" ` +
+        `dy=".1em">${esc(o.center == null ? "" : o.center)}</text><text class="ui-donut-s" x="${mid}" y="${mid}" text-anchor="middle" dy="1.8em">${esc(o.sub || "")}</text></svg>`;
   };
   sv.ring = (frac, o) => {
     o = o || {};
     const size = o.size || 46, th = o.thickness || 5, r = (size - th) / 2, c = 2 * Math.PI * r, mid = size / 2, f = Math.max(0, Math.min(1, frac || 0));
-    return `<svg class="ui-ring" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${esc(o.label || "Progress")}: ${Math.round(f * 100)}%"><circle class="ui-track" cx="${mid}" cy="${mid}" r="${r}" stroke-width="${th}"/><circle class="ui-stroke" data-tone="${esc(K.tone(o.tone || "done"))}" cx="${mid}" cy="${mid}" r="${r}" fill="none" stroke-width="${th}" stroke-linecap="round" stroke-dasharray="${(c * f).toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 ${mid} ${mid})"/><text x="${mid}" y="${mid}" text-anchor="middle" dy=".35em">${Math.round(f * 100)}%</text></svg>`;
+    return `<svg class="ui-ring" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${esc(o.label || "Progress")}: ${Math.round(f * 100)}%"><circle ` +
+        `class="ui-track" cx="${mid}" cy="${mid}" r="${r}" stroke-width="${th}"/><circle class="ui-stroke" data-tone="${esc(K.tone(o.tone || "done"))}" cx="${mid}" cy="${mid}" r="${r}" ` +
+        `fill="none" stroke-width="${th}" stroke-linecap="round" stroke-dasharray="${(c * f).toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 ${mid} ${mid})"/><text x="${mid}" y="${mid}" ` +
+        `text-anchor="middle" dy=".35em">${Math.round(f * 100)}%</text></svg>`;
   };
   sv.spark = (values, o) => {
     o = o || {};
@@ -3086,7 +3111,9 @@ function sllsKit(root, opt) {
     const w = 84, h = 24, mn = Math.min.apply(null, values), mx = Math.max.apply(null, values), span = mx - mn || 1;
     const pts = values.map((v, i) => [2 + (w - 4) * i / (values.length - 1), h - 3 - (h - 6) * (v - mn) / span]);
     const line = pts.map((p) => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "), last = pts[pts.length - 1];
-    return `<svg class="ui-spark" data-tone="${esc(K.tone(o.tone || "done"))}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(o.label || "Trend")}: ${num(values[0])} to ${num(values[values.length - 1])}"><path class="ui-spark-area ui-fill" d="M2,${h} L${line.replace(/ /g, " L")} L${w - 2},${h} Z"/><polyline class="ui-spark-line ui-stroke" points="${line}"/><circle class="ui-fill" cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.6"/></svg>`;
+    return `<svg class="ui-spark" data-tone="${esc(K.tone(o.tone || "done"))}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(o.label || "Trend")}: ${num(values[0])} ` +
+        `to ${num(values[values.length - 1])}"><path class="ui-spark-area ui-fill" d="M2,${h} L${line.replace(/ /g,
+        " L")} L${w - 2},${h} Z"/><polyline class="ui-spark-line ui-stroke" points="${line}"/><circle class="ui-fill" cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.6"/></svg>`;
   };
   // rows: [{key,label}], cols: [{key,label,tone}], get(row,col) -> count, o.attrs(row,col) -> extra attributes
   sv.heat = (rows, cols, get, o) => {
@@ -3102,7 +3129,10 @@ function sllsKit(root, opt) {
       cols.forEach((c, j) => {
         const v = get(r, c) || 0, x = lw + cw * j;
         const op = v ? 0.12 + 0.5 * Math.sqrt(v / (mx || 1)) : 0;
-        out += `<rect class="ui-fill" data-tone="${esc(K.tone(c.tone))}" x="${x + 1}" y="${y + 1}" width="${cw - 2}" height="${ch - 2}" rx="5" fill-opacity="${v ? op.toFixed(2) : 0}" ${v ? "" : 'style="fill:var(--ui-bg-secondary);fill-opacity:.6"'} ${v && o.attrs ? o.attrs(r, c) : ""}><title>${esc(label)} \u00b7 ${esc(c.label)}: ${num(v)}</title></rect>${v ? `<text class="ui-heat-n" x="${x + cw / 2}" y="${y + ch / 2 + 4}">${v >= 10000 ? Math.round(v / 1000) + "k" : num(v)}</text>` : ""}`;
+        out += `<rect class="ui-fill" data-tone="${esc(K.tone(c.tone))}" x="${x + 1}" y="${y + 1}" width="${cw - 2}" height="${ch - 2}" rx="5" ` +
+            `fill-opacity="${v ? op.toFixed(2) : 0}" ${v ? "" : 'style="fill:var(--ui-bg-secondary);fill-opacity:.6"'} ${v && o.attrs ? o.attrs(r,
+            c) : ""}><title>${esc(label)} \u00b7 ${esc(c.label)}: ${num(v)}</title></rect>${v ? `<text class="ui-heat-n" x="${x + cw / 2}" ` +
+            `y="${y + ch / 2 + 4}">${v >= 10000 ? Math.round(v / 1000) + "k" : num(v)}</text>` : ""}`;
       });
     });
     return `<svg class="ui-heat" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(o.label || "Heat map")}">${out}</svg>`;
@@ -3110,17 +3140,25 @@ function sllsKit(root, opt) {
   K.svg = sv;
 
   // ---- skeletons and empty states ----
-  K.skeleton = (n) => '<div aria-busy="true" aria-label="Loading">' + Array.from({ length: n || 3 }, (_, i) => `<div class="ui-skel ${i % 3 === 1 ? "w80" : i % 3 === 2 ? "w60" : ""}"></div>`).join("") + "</div>";
+  K.skeleton = (n) => '<div aria-busy="true" aria-label="Loading">' + Array.from({ length: n || 3 }, (_,
+      i) => `<div class="ui-skel ${i % 3 === 1 ? "w80" : i % 3 === 2 ? "w60" : ""}"></div>`).join("") + "</div>";
   const ART = {
-    inbox: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="38" r="28"/><path class="ui-ill-c" d="M14 40l8-16h28l8 16v14a4 4 0 0 1-4 4H18a4 4 0 0 1-4-4z"/><path class="ui-ill-b" d="M14 40h14l3 6h10l3-6h14"/></svg>',
-    done: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><circle class="ui-ill-c" cx="36" cy="36" r="19"/><path class="ui-ill-b" d="M27 37l7 7 12-14"/></svg>',
-    search: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><circle class="ui-ill-c" cx="32" cy="32" r="14"/><path class="ui-ill-b" d="M42 42l12 12M26 30a7 7 0 0 1 6-6"/></svg>',
-    clock: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><circle class="ui-ill-c" cx="36" cy="36" r="19"/><path class="ui-ill-b" d="M36 25v12l8 5"/></svg>',
-    agent: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><rect class="ui-ill-c" x="20" y="26" width="32" height="24" rx="8"/><path class="ui-ill-b" d="M36 26v-7M30 38v2M42 38v2M31 45h10"/><circle class="ui-ill-b" cx="36" cy="17" r="2"/></svg>',
-    play: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><circle class="ui-ill-c" cx="36" cy="36" r="19"/><path class="ui-ill-b" d="M31 27l15 9-15 9z"/></svg>',
+    inbox: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="38" r="28"/><path class="ui-ill-c" d="M14 40l8-16h28l8 16v14a4 4 0 0 1-4 4H18a4 4 0 0 1-4-4z"/>' +
+        '<path class="ui-ill-b" d="M14 40h14l3 6h10l3-6h14"/></svg>',
+    done: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><circle class="ui-ill-c" cx="36" cy="36" r="19"/><path class="ui-ill-b" d="M27 37l7 ' +
+        '7 12-14"/></svg>',
+    search: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><circle class="ui-ill-c" cx="32" cy="32" r="14"/><path class="ui-ill-b" d="M42 ' +
+        '42l12 12M26 30a7 7 0 0 1 6-6"/></svg>',
+    clock: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><circle class="ui-ill-c" cx="36" cy="36" r="19"/><path class="ui-ill-b" d="M36 ' +
+        '25v12l8 5"/></svg>',
+    agent: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><rect class="ui-ill-c" x="20" y="26" width="32" height="24" rx="8"/><path ' +
+        'class="ui-ill-b" d="M36 26v-7M30 38v2M42 38v2M31 45h10"/><circle class="ui-ill-b" cx="36" cy="17" r="2"/></svg>',
+    play: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="36" r="28"/><circle class="ui-ill-c" cx="36" cy="36" r="19"/><path class="ui-ill-b" d="M31 27l15 ' +
+        '9-15 9z"/></svg>',
   };
   K.empty = (kind, title, hint) => `<div class="ui-empty">${ART[kind] || ART.inbox}<div class="ui-empty-t">${esc(title)}</div>${hint ? `<div class="ui-empty-h">${esc(hint)}</div>` : ""}</div>`;
-  K.nba = (title, label, attrs) => `<div class="ui-nba" role="region" aria-label="Next best action"><div class="ui-nba-ic" aria-hidden="true">\u2192</div><div class="ui-nba-b"><div class="ui-nba-k">Next best action</div><div class="ui-nba-t">${title}</div></div><button type="button" class="ui-nba-go" ${attrs || ""}>${esc(label)}</button></div>`;
+  K.nba = (title, label, attrs) => `<div class="ui-nba" role="region" aria-label="Next best action"><div class="ui-nba-ic" aria-hidden="true">\u2192</div><div class="ui-nba-b"><div ` +
+      `class="ui-nba-k">Next best action</div><div class="ui-nba-t">${title}</div></div><button type="button" class="ui-nba-go" ${attrs || ""}>${esc(label)}</button></div>`;
 
   // ---- toast with Undo ----
   K.toast = (msg, o) => {
@@ -3129,7 +3167,8 @@ function sllsKit(root, opt) {
     if (!h) { h = document.createElement("div"); h.className = "ui-toasts"; h.setAttribute("role", "status"); h.setAttribute("aria-live", "polite"); root.appendChild(h); }
     const el = document.createElement("div");
     el.className = "ui-toast";
-    el.innerHTML = `<span class="ui-toast-ic" aria-hidden="true">\u2713</span><span>${esc(msg)}</span>${o.undo ? '<button type="button" class="ui-toast-undo">Undo</button>' : ""}<button type="button" class="ui-toast-x" aria-label="Dismiss">\u00d7</button>`;
+    el.innerHTML = `<span class="ui-toast-ic" aria-hidden="true">\u2713</span><span>${esc(msg)}</span>${o.undo ? '<button type="button" class="ui-toast-undo">Undo</button>' : ""}<button ` +
+        `type="button" class="ui-toast-x" aria-label="Dismiss">\u00d7</button>`;
     const kill = () => { if (!el.isConnected) return; el.classList.add("out"); setTimeout(() => el.remove(), reduce() ? 0 : 180); };
     el.querySelector(".ui-toast-x").onclick = kill;
     if (o.undo) el.querySelector(".ui-toast-undo").onclick = () => { kill(); try { o.undo(); } catch (e) {} };
@@ -3163,14 +3202,17 @@ function sllsKit(root, opt) {
   K.palette = (commands) => {
     if (root.querySelector(".ui-pal")) return;
     const id = "ui-pal-" + (++K.n);
-    const m = modal(`<input class="ui-pal-in" role="combobox" aria-expanded="true" aria-controls="${id}" aria-autocomplete="list" aria-label="Command" placeholder="Type a command or search\u2026"><ul class="ui-pal-list" id="${id}" role="listbox"></ul><div class="ui-pal-foot"><span><span class="ui-kbd">\u2191</span> <span class="ui-kbd">\u2193</span> move</span><span><span class="ui-kbd">Enter</span> run</span><span><span class="ui-kbd">Esc</span> close</span></div>`, "Command palette", "ui-pal");
+    const m = modal(`<input class="ui-pal-in" role="combobox" aria-expanded="true" aria-controls="${id}" aria-autocomplete="list" aria-label="Command" placeholder="Type a command or ` +
+        `search\u2026"><ul class="ui-pal-list" id="${id}" role="listbox"></ul><div class="ui-pal-foot"><span><span class="ui-kbd">\u2191</span> <span class="ui-kbd">\u2193</span> ` +
+        `move</span><span><span class="ui-kbd">Enter</span> run</span><span><span class="ui-kbd">Esc</span> close</span></div>`, "Command palette", "ui-pal");
     const input = m.w.querySelector("input"), list = m.w.querySelector("ul");
     let shown = [], at = 0;
     const paint = () => {
       const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
       shown = commands.filter((c) => { const t = (c.label + " " + (c.hint || "")).toLowerCase(); return words.every((x) => t.includes(x)); }).slice(0, 40);
       at = Math.min(at, Math.max(shown.length - 1, 0));
-      list.innerHTML = shown.length ? shown.map((c, i) => `<li role="option" id="${id}-${i}" data-i="${i}" aria-selected="${i === at}">${esc(c.label)}<span class="h">${esc(c.hint || "")}</span></li>`).join("") : '<li role="option" aria-selected="false">No matching command</li>';
+      list.innerHTML = shown.length ? shown.map((c, i) => `<li role="option" id="${id}-${i}" data-i="${i}" aria-selected="${i === at}">${esc(c.label)}<span ` +
+          `class="h">${esc(c.hint || "")}</span></li>`).join("") : '<li role="option" aria-selected="false">No matching command</li>';
       input.setAttribute("aria-activedescendant", shown.length ? `${id}-${at}` : "");
       const sel = list.querySelector('[aria-selected="true"]'); if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: "nearest" });
     };
@@ -3186,7 +3228,9 @@ function sllsKit(root, opt) {
   };
   K.sheet = (rows, title) => {
     if (root.querySelector(".ui-sheet")) return;
-    const m = modal(`<h3>${esc(title || "Keyboard shortcuts")}</h3><dl>${rows.map(([k, d]) => `<dt>${k.split(" ").map((x) => `<span class="ui-kbd">${esc(x)}</span>`).join(" ")}</dt><dd>${esc(d)}</dd>`).join("")}</dl><div class="ui-tour-foot" style="margin-top:16px"><span class="n">Esc to close</span><button type="button" class="go" data-ui-close>Close</button></div>`, title || "Keyboard shortcuts", "ui-sheet");
+    const m = modal(`<h3>${esc(title || "Keyboard shortcuts")}</h3><dl>${rows.map(([k,
+        d]) => `<dt>${k.split(" ").map((x) => `<span class="ui-kbd">${esc(x)}</span>`).join(" ")}</dt><dd>${esc(d)}</dd>`).join("")}</dl><div class="ui-tour-foot" style="margin-top:16px">` +
+        `<span class="n">Esc to close</span><button type="button" class="go" data-ui-close>Close</button></div>`, title || "Keyboard shortcuts", "ui-sheet");
     m.w.querySelector("[data-ui-close]").onclick = m.close;
     m.w.querySelector("[data-ui-close]").focus();
   };
@@ -3200,12 +3244,25 @@ function sllsKit(root, opt) {
     card.className = "ui-tour"; card.setAttribute("role", "dialog"); card.setAttribute("aria-label", "Quick tour");
     root.appendChild(card);
     const end = (remember) => { if (hit) hit.classList.remove("ui-tour-hit"); card.remove(); if (remember) K.set(key, true); };
+    // Inside the tool, next to what it describes; a notebook page has no fixed corner of its own.
+    const place = () => {
+      try { if (window.getComputedStyle(root).position === "static") root.style.position = "relative"; } catch (e) {}
+      const rr = root.getBoundingClientRect(), w = card.offsetWidth || 340;
+      const hr = hit ? hit.getBoundingClientRect() : null;
+      if (!hr || !rr.width) { card.style.top = ""; card.style.left = ""; card.style.right = ""; return; }
+      const left = Math.max(16, Math.min(hr.left - rr.left, rr.width - w - 16));
+      card.style.top = Math.max(8, hr.bottom - rr.top + 10) + "px";
+      card.style.left = left + "px";
+      card.style.right = "auto";
+    };
     const show = () => {
       if (hit) hit.classList.remove("ui-tour-hit");
       const s = steps[i];
       hit = s.sel ? root.querySelector(s.sel) : null;
       if (hit) { hit.classList.add("ui-tour-hit"); if (hit.scrollIntoView) hit.scrollIntoView({ block: "nearest" }); }
-      card.innerHTML = `<h4>${esc(s.title)}</h4><p>${esc(s.text)}</p><div class="ui-tour-foot"><span class="n">${i + 1} of ${steps.length}</span><button type="button" data-t="skip">Skip tour</button>${i ? '<button type="button" data-t="back">Back</button>' : ""}<button type="button" class="go" data-t="next">${i === steps.length - 1 ? "Done" : "Next"}</button></div>`;
+      card.innerHTML = `<h4>${esc(s.title)}</h4><p>${esc(s.text)}</p><div class="ui-tour-foot"><span class="n">${i + 1} of ${steps.length}</span><button type="button" data-t="skip">Skip ` +
+          `tour</button>${i ? '<button type="button" data-t="back">Back</button>' : ""}<button type="button" class="go" data-t="next">${i === steps.length - 1 ? "Done" : "Next"}</button></div>`;
+      place();
       card.querySelector(".go").focus();
     };
     card.addEventListener("click", (e) => {
