@@ -481,3 +481,36 @@ def test_secrets_in_suggestions_and_comments_are_redacted():
     )
     assert "hunter2" not in stored and "abcdEFGH1234" not in stored
     assert stored.count("<redacted>") >= 5
+
+
+def test_hidden_work_is_reopened_not_included_and_rules_need_a_person():
+    agent, *_ = _shared()
+    agent.plan()
+    op = agent.query("operations", filters={"status": "ready"})["rows"][0]["op_id"]
+    agent.change([{"intent": "review", "op_id": op, "value": {"status": "deferred"}}])
+    agent.plan()
+    row = agent.query("operations", filters={"op_id": op})["rows"][0]
+    assert row["queue"] == "hidden" and row["review"]["status"] == "deferred"
+    with pytest.raises(ProposalError) as hidden:
+        agent.change([{"intent": "include", "op_id": op, "value": True}])
+    assert "reopen it" in hidden.value.reasons[0]["reason"]
+    assert (
+        "acknowledged"
+        not in agent.explain(
+            agent.query("operations", filters={"status": "ready"})["rows"][0]["op_id"]
+        )["allowed"]["review"]["status"]
+    )
+    rule = {
+        "name": "R",
+        "criteria": {"kind": row["kind"]},
+        "action": {"intent": "wave", "value": "W"},
+    }
+    with pytest.raises(ProposalError) as direct:
+        agent.change([{"intent": "rule", "value": rule}])
+    assert "applied by a person" in direct.value.reasons[0]["reason"]
+    assert (
+        agent.propose([{"intent": "rule", "value": rule}], rationale="Group it.")[
+            "changes"
+        ]
+        == 1
+    )
