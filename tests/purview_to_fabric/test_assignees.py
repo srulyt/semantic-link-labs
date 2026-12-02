@@ -184,7 +184,7 @@ def test_the_tasks_tab_picks_people_and_filters_by_identity():
     people = {p["object_id"]: p for p in widget.tasks["people"]}
     assert people[GUEST_OID]["value"] == "Sruly T (srulyt@microsoft.com)"
     assert people["oid-vic"]["can_update_state"] is False
-    ops = [op["op_id"] for op in widget.plan["operations"]][:3]
+    ops = [op["op_id"] for op in controller.rows][:3]
 
     controller.handle(
         {
@@ -198,7 +198,7 @@ def test_the_tasks_tab_picks_people_and_filters_by_identity():
         {"action": "organize", "field": "assign", "op_ids": ops[2:], "actor": "Vic"}
     )
     assert "can read the migration state but not save" in widget.status["message"]
-    rows = {r["op_id"]: r for r in widget.plan["operations"]}
+    rows = {r["op_id"]: r for r in controller.rows}
     assert [rows[o]["assigned_to_me"] for o in ops] == [True, True, False]
     assert rows[ops[0]]["assigned_upn"] == "srulyt@microsoft.com"
     assert rows[ops[0]]["assignee_key"] == f"id:{fakes.TENANT.lower()}/{GUEST_OID}"
@@ -216,6 +216,6 @@ def test_the_tasks_tab_picks_people_and_filters_by_identity():
         }
     )
     assert "not in the people list" in widget.status["message"]
-    row = next(r for r in widget.plan["operations"] if r["op_id"] == ops[2])
+    row = next(r for r in controller.rows if r["op_id"] == ops[2])
     assert row["assigned_principal"] is None
     assert row["assignee_key"] == "name:nobody@fabrikam.com"

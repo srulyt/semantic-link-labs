@@ -1008,17 +1008,28 @@ class MigrationSession:
         ]
         return max(plans, key=lambda p: p["revision"]) if plans else None
 
-    def plan(self) -> Dict[str, Any]:
+    def plan(self, progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
         """Build the current plan; a changed plan is saved as a new revision.
 
         Planning only reads Fabric; it never changes a destination (AC-11.1).
+
+        Parameters
+        ----------
+        progress : typing.Callable, default=None
+            ``progress(stage)`` is called as each planning stage starts.
         """
+
+        def stage(text: str) -> None:
+            if progress is not None:
+                progress(text)
 
         state = self._require_connected()
         snapshot = state.latest_snapshot()
         if snapshot is None:
             raise MigrationBlockedError("Run an inventory before planning.")
+        stage("Matching assets to Fabric items")
         matches = self.matches()
+        stage("Planning operations and reading the destination")
         built = Planner(
             state, snapshot["snapshot_id"], self._planning_fabric, matches
         ).build()
@@ -1037,6 +1048,7 @@ class MigrationSession:
             built = Planner(
                 state, snapshot["snapshot_id"], self._planning_fabric, matches, aliases
             ).build()
+        stage("Checking permissions and changes in Fabric")
         self._annotate_permissions(built["operations"])
         self._block_source_dependent(state, snapshot, built["operations"])
         self._annotate_drift(state, built["operations"])
@@ -1056,6 +1068,7 @@ class MigrationSession:
             ]
         )
         if latest is None or latest.get("signature") != signature:
+            stage("Saving the plan revision")
             record = contract.make_plan(
                 state.migration["migration_id"],
                 snapshot["snapshot_id"],

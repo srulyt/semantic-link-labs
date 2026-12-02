@@ -3,7 +3,7 @@
 
 import json
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 from uuid import UUID
 
 from sempy._utils._log import log
@@ -44,10 +44,21 @@ from sempy_labs.migration._purview_to_fabric._report import (
     render_markdown,
 )
 
-MAX_UI_OBJECTS = 5000
 # Operations written per kernel call; between calls the UI can pause or cancel (FR-18).
 EXECUTION_BATCH = 10
-# Minimum seconds between progress messages of one phase sent to the browser.
+# Long lists reach the browser one page at a time, each in its own synced value.
+VIEWS = (
+    "definitions",
+    "associations",
+    "data",
+    "matches",
+    "ready",
+    "outcomes",
+    "tasks",
+    "history",
+    "assets",
+    "undo",
+)  # Minimum seconds between progress messages of one phase sent to the browser.
 PROGRESS_INTERVAL = 0.5
 
 _WIDGET_CSS = """
@@ -181,7 +192,7 @@ function render({ model, el }) {
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
     const pill = (text, cls) => `<span class="slls-p2f-pill ${cls || ""}">${esc(text)}</span>`;
     const label = (value) => String(value || "").replace(/_/g, " ");
-    const s = { tab: model.get("tab") || "connect", assetQuery: "", assetFilter: "", objectQuery: "", form: Object.assign({}, model.get("form") || {}) };
+    const s = { tab: model.get("tab") || "connect", objectQuery: "", form: Object.assign({}, model.get("form") || {}) };
     // A click is only a request: in Fabric each action runs as a notebook statement.
     // Until the notebook reports it busy, the widget says the request is waiting, and
     // after a while that the notebook has not picked it up (seen live: a stopped
@@ -397,10 +408,9 @@ function render({ model, el }) {
         const scopes = card(I.info, "Scopes read", table(["Scope", "Experience", "Outcome", "Rows", "Detail"], ext, "No scopes yet."));
         const caps = (cov.by_capability || []).map((c) => `<tr><td>${esc(c.capability)}</td><td>${esc(c.kind)}</td><td>${Object.entries(c.dispositions).map(([d, n]) => `${pill(`${d} ${n}`, DISPOSITION_CLASS[d])} `).join("")}</td><td>${esc(c.destination)}</td></tr>`);
         const srcs = (cov.by_source || []).map((x) => `<tr><td>${esc(x.source)}</td><td>${pill(x.disposition, DISPOSITION_CLASS[x.disposition])}${x.stretch ? ` ${pill("Stretch", "d-stretch")}` : ""}</td><td class="num">${esc(x.assets)}</td><td class="num">${esc(x.file_assets)}</td><td>${esc(x.destination)}</td><td>${esc(x.behavior)}</td></tr>`);
-        const q = s.assetQuery.trim().toLowerCase();
-        const assets = (cov.assets || []).filter((a) => (!s.assetFilter || a.disposition === s.assetFilter) && (!q || `${a.name} ${a.qualified_name} ${a.source} ${a.source_type}`.toLowerCase().includes(q)));
-        const assetRows = assets.slice(0, 500).map((a) => `<tr><td>${esc(a.name)}<div class="slls-p2f-muted slls-p2f-mono">${esc(a.qualified_name)}</div></td><td>${esc(a.source)}<div class="slls-p2f-muted">${esc(a.source_type)}</div></td><td>${pill(a.disposition, DISPOSITION_CLASS[a.disposition])}</td><td>${esc(a.note)}</td></tr>`);
-        const filter = `<div class="slls-p2f-toolbar"><div class="slls-p2f-search">${I.search}<input class="slls-p2f-input" data-asset-search placeholder="Search assets" value="${esc(s.assetQuery)}"></div><select class="slls-p2f-input" style="width:auto" data-asset-filter><option value="">All outcomes</option>${(cov.dispositions || []).map((d) => `<option ${s.assetFilter === d ? "selected" : ""}>${esc(d)}</option>`).join("")}</select><span class="slls-p2f-muted">${esc(assets.length)} asset(s)${assets.length > 500 ? ", first 500 shown" : ""}</span></div>`;
+        const av = view("assets"), ap = av.params || {};
+        const assetRows = (av.rows || []).map((a) => `<tr><td>${esc(a.name)}<div class="slls-p2f-muted slls-p2f-mono">${esc(a.qualified_name)}</div></td><td>${esc(a.source)}<div class="slls-p2f-muted">${esc(a.source_type)}</div></td><td>${pill(a.disposition, DISPOSITION_CLASS[a.disposition])}</td><td>${esc(a.note)}</td></tr>`);
+        const filter = `<div class="slls-p2f-toolbar"><select class="slls-p2f-input" style="width:auto" data-asset-filter><option value="">All outcomes</option>${(cov.dispositions || []).map((d) => `<option ${ap.disposition === d ? "selected" : ""}>${esc(d)}</option>`).join("")}</select></div>` + pager("assets", true, "Search assets");
         const partner = cov.partner_consideration ? banner("error", I.alert, esc(cov.partner_consideration)) : "";
         const coverageCards = cov.by_disposition ? card(I.shield, "Coverage", visBanner + partner + dispositionCards() + (cov.percentage_note ? `<p class="slls-p2f-hint">${esc(cov.percentage_note)}</p>` : "") +
             `<h4>By metadata capability</h4>` + table(["Capability", "Kind", "Outcomes", "Destination"], caps, "Nothing inventoried.") +
@@ -408,8 +418,6 @@ function render({ model, el }) {
             `<h4>Assets</h4>` + filter + table(["Asset", "Source", "Outcome", "Note"], assetRows, "No assets match."),
             `<button class="slls-p2f-btn" data-report>${I.download}<span>Download report</span></button><button class="slls-p2f-btn" data-diagnostics>${I.download}<span>Diagnostics</span></button>`) : "";
         box.innerHTML = header + (snap.snapshot_id ? scopes + coverageCards : "");
-        const search = box.querySelector("[data-asset-search]");
-        if (search && s.focusAssetSearch) { search.focus(); search.setSelectionRange(search.value.length, search.value.length); s.focusAssetSearch = false; }
     }
     // ---------------------------------------------------------------- Plan, matches, execution
     const OP_STATUS_CLASS = { ready: "good", applied: "good", noop: "", needs_decision: "warn", blocked: "bad", deferred: "", excluded: "", manual: "warn", guided: "warn" };
@@ -453,7 +461,20 @@ function render({ model, el }) {
     const fmt = (v) => v === null || v === undefined || v === "" ? "\u2013" : Array.isArray(v) ? (v.length ? v.map(fmt).join(", ") : "none")
         : typeof v === "object" ? Object.entries(v).filter(([k]) => k !== "known").map(([k, x]) => `${label(k)}: ${fmt(x)}`).join("; ") : String(v);
     const plan = () => model.get("plan") || {};
-    const planOps = (phase) => (plan().operations || []).filter((o) => !phase || o.phase === phase);
+    const stats = () => plan().stats || {};
+    // Long lists arrive one page at a time; filters and searches run in the notebook.
+    const view = (name) => model.get(`view_${name}`) || {};
+    const viewRows = (name) => view(name).rows || [];
+    const num = (n) => Number(n || 0).toLocaleString();
+    function pager(name, searchable, placeholder = "Search") {
+        const v = view(name), rows = v.rows || [];
+        const total = v.total || 0, offset = v.offset || 0, limit = v.limit || 50;
+        const q = (v.params || {}).query || "";
+        const search = searchable ? `<div class="slls-p2f-search">${I.search}<input class="slls-p2f-input" data-view-search="${esc(name)}" placeholder="${esc(placeholder)} (press Enter)" aria-label="${esc(placeholder)}" value="${esc(q)}"></div>` : "";
+        const shown = total ? `${num(offset + 1)}\u2013${num(offset + rows.length)} of ${num(total)}` : "none";
+        const nav = total > rows.length ? `<button class="slls-p2f-btn" data-page="${esc(name)}" data-offset="${Math.max(0, offset - limit)}" ${offset ? "" : "disabled"}>Previous</button><button class="slls-p2f-btn" data-page="${esc(name)}" data-offset="${offset + rows.length}" ${offset + rows.length < total ? "" : "disabled"}>Next</button>` : "";
+        return `<div class="slls-p2f-toolbar">${search}<span class="slls-p2f-muted">${shown}</span>${nav}</div>`;
+    }
     const busyAttr = () => (model.get("busy") ? "disabled" : "");
     function needPlan(box) {
         if (!connected()) { box.innerHTML = `<div class="slls-p2f-empty">Connect to a Purview account first.</div>`; return true; }
@@ -501,7 +522,7 @@ function render({ model, el }) {
             <td>${esc(op.requires || "No write")}</td><td>${pill(op.disposition, DISPOSITION_CLASS[op.disposition])}</td>
             <td>${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${op.drifted ? pill("Changed in Fabric", "warn") : ""} ${approval}${notes}${opControls(op)}${landingControls(op)}${outcome}</td></tr>`;
     }
-    const planTable = (phase) => table(["", "Operation", "Source", "Destination", "Before \u2192 after", "Requires", "Disposition", "Status"], planOps(phase).map(opRow), "No operations in this phase.");
+    const planTable = (phase) => pager(phase, true, "Search operations") + table(["", "Operation", "Source", "Destination", "Before \u2192 after", "Requires", "Disposition", "Status"], viewRows(phase).map(opRow), (view(phase).params || {}).query ? "No operations match the search." : "No operations in this phase.");
     const planButtons = () => `<span class="slls-p2f-muted">Plan revision ${esc(plan().revision)}</span><button class="slls-p2f-btn" data-plan ${busyAttr()}>${I.refresh}<span>Refresh plan</span></button>`;
     function drawDefinitions() {
         const box = pane("definitions");
@@ -519,7 +540,7 @@ function render({ model, el }) {
         const box = pane("data");
         if (needPlan(box)) return;
         const p = plan();
-        const rows = (p.matches || []).map((m) => {
+        const rows = viewRows("matches").map((m) => {
             const options = (m.candidates || []).map((c) => `<option value="${esc(JSON.stringify({ workspace_id: c.workspace_id, item_id: c.item_id }))}">${esc(`${c.name} (${c.type}) in ${c.workspace_id}`)}</option>`).join("");
             const chooser = ["candidate", "ambiguous", "unresolved", "unmatched", "no_match"].includes(m.status) && (options || m.status !== "unmatched")
                 ? `<select class="slls-p2f-input slls-p2f-inline" data-match="${esc(m.source_key)}" ${busyAttr()}><option value="">Choose\u2026</option>${options}<option value="none">Do not match</option></select>` : "";
@@ -530,7 +551,7 @@ function render({ model, el }) {
         const srcRows = (cov.by_source || []).map((x) => `<tr><td>${esc(x.source)}</td><td>${pill(x.disposition, DISPOSITION_CLASS[x.disposition])}</td><td class="num">${esc(x.assets)}</td><td>${esc(x.destination)}</td></tr>`);
         const landing = model.get("landing") || {};
         const readyRows = (landing.rows || []).map((r) => `<tr><td>${esc(r.title)}</td><td class="slls-p2f-mono">${esc(r.created)}</td><td>${pill(label(r.state), READINESS_CLASS[r.state])}</td><td>${esc(r.detail)}${(r.failed_tables || []).length ? `<div class="slls-p2f-note bad">Failed tables: ${esc(r.failed_tables.join(", "))}</div>` : ""}${r.error ? `<div class="slls-p2f-note bad">${esc(r.error)}</div>` : ""}</td><td>${esc(r.checked_at)}</td></tr>`);
-        box.innerHTML = card(I.database, "Asset matching", `<p class="slls-p2f-hint">Assets are matched only through a stable Fabric identity or your explicit choice. Same-name items are candidates, never selected automatically; a destination that disappeared is unresolved, never rematched by name. Sources without a Fabric identity can land below as a mirror or shortcut.</p>` + table(["Asset", "Source", "Match", "Fabric item"], rows, "No assets with a Fabric identity or name candidate."), planButtons()) +
+        box.innerHTML = card(I.database, "Asset matching", `<p class="slls-p2f-hint">Assets are matched only through a stable Fabric identity or your explicit choice. Same-name items are candidates, never selected automatically; a destination that disappeared is unresolved, never rematched by name. Sources without a Fabric identity can land below as a mirror or shortcut.</p>` + (p.matches_total ? pager("matches", true, "Search assets") : "") + table(["Asset", "Source", "Match", "Fabric item"], rows, p.matches_total ? "No assets match the search." : "No assets with a Fabric identity or name candidate."), planButtons()) +
             card(I.database, "Landing plan", `<p class="slls-p2f-hint">A mirror replicates a copy and keeps running; a shortcut references data in place. Choose a connection you may use (the tool never creates one or reuses source credentials), record the guided setup once it is done, and review what each landing replicates and costs. Table scope never grows without a new approval, and a Files shortcut never counts as table metadata migration.</p>` + planTable("data"), planButtons()) +
             card(I.sync, "Landing readiness", `<p class="slls-p2f-hint">Created is not the same as ready: a mirror is ready once its tables replicate, a Tables shortcut once Fabric discovers its table. Work on landed items waits for a verified identity.</p>` + table(["Landing", "Created", "Readiness", "Detail", "Checked"], readyRows, "Nothing has landed yet, or readiness has not been checked."),
                 `<button class="slls-p2f-btn" data-readiness ${busyAttr()}>${I.refresh}<span>Check readiness</span></button>`) +
@@ -539,28 +560,25 @@ function render({ model, el }) {
     function drawExecute() {
         const box = pane("execute");
         if (needPlan(box)) return;
-        const ops = planOps();
-        const count = (pred) => ops.filter(pred).length;
-        const ready = count((o) => o.status === "ready" && o.included && o.outcome !== "applied");
-        const approved = count((o) => o.approval === "approved" && o.outcome !== "applied");
-        const stale = count((o) => o.approval === "stale");
-        const earlier = count((o) => o.approval === "earlier" && o.outcome !== "applied");
+        const st = stats();
+        const ready = st.ready || 0, approved = st.approved || 0, stale = st.stale || 0, earlier = st.earlier || 0, done = st.applied || 0;
         const ex = model.get("execution") || {};
         const running = !!ex.running && !s.paused;
-        const outcomeOps = ops.filter((o) => o.outcome);
-        const outcomes = outcomeOps.map((o) => `<tr><td>${esc(KIND_LABEL[o.kind] || o.kind)}<div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${pill(label(o.outcome), OUTCOME_CLASS[o.outcome])}</td><td>${esc(o.outcome_detail)}</td><td>${esc(o.outcome_actor)}</td><td>${esc(o.outcome_at)}</td></tr>`);
-        const done = count((o) => o.outcome === "applied");
-        const progress = approved + done ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * done / (approved + done))}%"></div></div><div class="slls-p2f-progress-label">${esc(done)} applied, ${esc(approved)} approved and waiting${running ? " \u2013 running" : ""}</div></div>` : "";
-        const stats = [["Ready to approve", ready], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Changed in Fabric", count((o) => o.drifted)], ["Need attention", count((o) => ["pending", "blocked", "uncertain", "failed"].includes(o.outcome))]];
+        const outcomes = viewRows("outcomes").map((o) => `<tr><td>${esc(KIND_LABEL[o.kind] || o.kind)}<div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${pill(label(o.outcome), OUTCOME_CLASS[o.outcome])}</td><td>${esc(o.outcome_detail)}</td><td>${esc(o.outcome_actor)}</td><td>${esc(o.outcome_at)}</td></tr>`);
+        const readyRows = viewRows("ready").map((o) => `<tr><td><strong>${esc(KIND_LABEL[o.kind] || label(o.kind))}</strong><div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${esc(o.destination_label)}</td><td><span class="slls-p2f-muted">${esc(fmt(o.before))}</span> \u2192 ${esc(fmt(o.after))}</td><td>${esc(o.requires || "No write")}</td><td>${o.wave ? esc(o.wave) : '<span class="slls-p2f-muted">&ndash;</span>'}</td><td>${approvalPill(o)}</td></tr>`);
+        const progress = approved + done ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * done / (approved + done))}%"></div></div><div class="slls-p2f-progress-label">${esc(num(done))} applied, ${esc(num(approved))} approved and waiting${running ? " \u2013 running" : ""}</div></div>` : "";
+        const cards = [["Ready to approve", ready], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Changed in Fabric", st.drifted || 0], ["Need attention", st.attention || 0]];
         box.innerHTML = card(I.play, "Review, approve and execute",
             `<p class="slls-p2f-hint">Only operations you approve run, in dependency order. Any later change to an operation's source, destination or plan entry voids its approval. Permission denials leave work pending without trying another identity, and unconfirmed writes are checked in Fabric before any retry.</p>` +
-            (earlier ? banner("", I.info, `${esc(earlier)} operation(s) were approved in an earlier session. A saved approval authorizes nothing by itself: review them and approve again in this session.`) : "") +
-            `<div class="slls-p2f-cards">${stats.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(v)}</div></div>`).join("")}</div>` + progress +
-            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-approve ${ready && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(ready)} ready operation(s)</span></button>` +
+            (earlier ? banner("", I.info, `${esc(num(earlier))} operation(s) were approved in an earlier session. A saved approval authorizes nothing by itself: review them and approve again in this session.`) : "") +
+            `<div class="slls-p2f-cards">${cards.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(num(v))}</div></div>`).join("")}</div>` + progress +
+            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-approve ${ready && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(num(ready))} ready operation(s)</span></button>` +
             `<button class="slls-p2f-btn primary" data-execute ${approved && !running ? busyAttr() : "disabled"}>${I.play}<span>Execute approved</span></button>` +
             `<button class="slls-p2f-btn" data-pause ${running ? "" : "disabled"}>Pause</button><button class="slls-p2f-btn" data-cancel ${approved || running ? "" : "disabled"}>Cancel</button></div>`,
             planButtons()) +
-            card(I.history, "Outcomes", table(["Operation", "Outcome", "Detail", "Actor", "When"], outcomes, "Nothing has been executed yet."));
+            (ready ? card(I.check, `What 'Approve ${num(ready)}' covers`, `<p class="slls-p2f-hint">It covers all ${esc(num(ready))} ready operations listed below, exactly as listed (a search only narrows what is shown). If the plan changes before you approve, nothing is approved and the list is refreshed for another review.</p>` +
+                pager("ready", true, "Search ready operations") + table(["Operation", "Destination", "Before \u2192 after", "Requires", "Wave", "Approval"], readyRows, "No ready operations match the search.")) : "") +
+            card(I.history, "Outcomes", (st.outcomes ? pager("outcomes", true, "Search outcomes") : "") + table(["Operation", "Outcome", "Detail", "Actor", "When"], outcomes, "Nothing has been executed yet."));
     }
     // ---------------------------------------------------------------- Tasks, waves and priorities (FR-44, FR-52, FR-53)
     const PRIORITY_CLASS = { critical: "bad", high: "warn", medium: "", low: "" };
@@ -571,33 +589,28 @@ function render({ model, el }) {
         if (needPlan(box)) return;
         const t = model.get("tasks") || {};
         s.taskSelect = s.taskSelect || {};
-        s.taskFilter = s.taskFilter || { actor: "", scope: "", wave: "" };
         s.org = s.org || {};
-        const f = s.taskFilter;
-        const all = planOps();
-        const byId = Object.fromEntries(all.map((o) => [o.op_id, o]));
-        const visible = all.filter((o) => {
-            if (f.actor === "__mine" && !o.assigned_to_me) return false;
-            if (f.actor === "__none" && (o.assigned_actor || o.assigned_scope)) return false;
-            if (f.actor && !f.actor.startsWith("__") && o.assignee_key !== f.actor) return false;
-            if (f.scope && o.scope !== f.scope && o.assigned_scope !== f.scope) return false;
-            if (f.wave === "__none" ? !!o.wave : f.wave && o.wave !== f.wave) return false;
-            return true;
-        });
-        const selected = visible.filter((o) => s.taskSelect[o.op_id]).map((o) => o.op_id);
+        const tv = view("tasks");
+        const f = Object.assign({ actor: "", scope: "", wave: "", query: "" }, tv.params || {});
+        const visible = tv.rows || [];
+        const selectedIds = Object.keys(s.taskSelect).filter((k) => s.taskSelect[k]);
+        const matchingAll = s.taskAll && s.taskAll.count === tv.total;
+        const selectedCount = matchingAll ? tv.total : selectedIds.length;
         const scopes = t.scopes || [];
         const waves = (t.waves || []).filter((w) => w.wave);
         const fresh = t.source_freshness || {};
         const banners = banner("", I.info, esc(t.notice)) +
             (fresh.snapshot_id && !fresh.verified ? banner("", I.alert, `<strong>Source freshness unverified.</strong> Saved inventory from ${esc(fresh.inventoried_at)} by ${esc(fresh.inventoried_by)}. ${esc(fresh.detail)}`) : "") +
             (t.read_only ? banner("error", I.alert, esc(t.read_only)) : "");
+        const pageAll = visible.length && visible.every((o) => s.taskSelect[o.op_id]);
         const filters = `<div class="slls-p2f-toolbar">
             <select class="slls-p2f-input" style="width:auto" data-task-filter="actor" aria-label="Filter by assignee">${option("", "Everyone", f.actor)}${option("__mine", "Assigned to me", f.actor)}${option("__none", "Unassigned", f.actor)}${(t.actors || []).map(([key, text]) => option(key, text, f.actor)).join("")}</select>
             <select class="slls-p2f-input" style="width:auto" data-task-filter="scope" aria-label="Filter by scope">${option("", "All scopes", f.scope)}${scopes.map(([id, name]) => option(id, name || id, f.scope)).join("")}</select>
             <select class="slls-p2f-input" style="width:auto" data-task-filter="wave" aria-label="Filter by wave">${option("", "All waves", f.wave)}${option("__none", "No wave", f.wave)}${waves.map((w) => option(w.wave, w.wave, f.wave)).join("")}</select>
-            <label class="slls-p2f-check"><input type="checkbox" data-task-select-all ${visible.length && selected.length === visible.length ? "checked" : ""} ${busyAttr()}><span>Select all shown</span></label>
-            <span class="slls-p2f-muted">${esc(visible.length)} of ${esc(all.length)} operation(s), ${esc(selected.length)} selected</span></div>`;
-        const dis = selected.length ? busyAttr() : "disabled";
+            <label class="slls-p2f-check"><input type="checkbox" data-task-select-all ${pageAll && !matchingAll ? "checked" : ""} ${busyAttr()}><span>Select this page</span></label>
+            ${tv.total > visible.length ? `<label class="slls-p2f-check"><input type="checkbox" data-task-select-matching ${matchingAll ? "checked" : ""} ${busyAttr()}><span>Select all ${esc(num(tv.total))} matching</span></label>` : ""}
+            <span class="slls-p2f-muted">${esc(num(tv.total))} of ${esc(num(stats().total))} operation(s) match, ${esc(num(selectedCount))} selected</span></div>`;
+        const dis = selectedCount ? busyAttr() : "disabled";
         const people = t.people || [];
         const personNote = (p) => p.type === "Group" ? "group: membership is not checked" : p.type && p.type !== "User" ? String(p.type).toLowerCase() : !p.can_update_state ? `${p.role || "no role"}: can read, cannot approve or run` : p.role || "";
         const picked = people.find((p) => [p.value, p.upn, p.object_id].some((v) => v && String(v).toLowerCase() === String(s.org.actor || "").trim().toLowerCase()));
@@ -616,8 +629,7 @@ function render({ model, el }) {
             <input class="slls-p2f-input" style="width:12em" data-org="evidence_source" placeholder="Evidence source" aria-label="Evidence source" value="${esc(s.org.evidence_source)}">
             <button class="slls-p2f-btn" data-org-priority ${dis}><span>Set priority</span></button></div>`;
         const rows = visible.map((o) => {
-            const waits = (o.depends_on || []).map((d) => byId[d]).filter((d) => d && !["applied", "noop"].includes(d.status) && d.outcome !== "applied")
-                .map((d) => `<div class="slls-p2f-note warn">${esc(d.title)} (${esc(label(d.status))}${d.wave ? `, ${esc(d.wave)}` : ""})</div>`).join("");
+            const waits = (o.waits || []).map((d) => `<div class="slls-p2f-note warn">${esc(d.title)} (${esc(label(d.status))}${d.wave ? `, ${esc(d.wave)}` : ""})</div>`).join("");
             const assigned = o.assigned_actor || o.assigned_scope ? `${o.assigned_actor ? `<span title="${esc(o.assigned_upn || (o.assigned_principal ? "" : "Name only: bound to an identity when this person connects"))}">${esc(o.assigned_actor)}</span>` : ""}${o.assigned_scope ? `<div class="slls-p2f-muted">${esc(o.assigned_scope_name || o.assigned_scope)}</div>` : ""}` : pill("unassigned");
             return `<tr><td><input type="checkbox" data-task-select="${esc(o.op_id)}" ${s.taskSelect[o.op_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)}"></td>
                 <td><strong>${esc(KIND_LABEL[o.kind] || label(o.kind))}</strong><div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${esc(o.scope_name || o.scope)}</td><td>${assigned}</td>
@@ -626,9 +638,10 @@ function render({ model, el }) {
         });
 
         const tasksCard = card(I.users, "Tasks", `<p class="slls-p2f-hint">Assign work to a person or a workspace scope, group it into waves and record the customer's priorities. None of this grants access or approves anything: each person reviews and approves their own executable work, and changing an assignment, wave or priority voids affected approvals.</p>` +
-            banners + filters + org + table(["", "Operation", "Scope", "Assigned", "Wave", "Priority", "Status", "Waits for"], rows, "No operations match the filter."), planButtons());
+            banners + filters + org + pager("tasks", true, "Search operations") + table(["", "Operation", "Scope", "Assigned", "Wave", "Priority", "Status", "Waits for"], rows, "No operations match the filter."), planButtons());
         const waveRows = (t.waves || []).map((w) => {
-            const pre = (w.external_prerequisites || []).map((p) => `<div class="slls-p2f-note ${p.done ? "" : "warn"}">${esc(p.title)} (${esc(p.wave || "no wave")}: ${esc(label(p.status))})</div>`).join("");
+            const pre = (w.external_prerequisites || []).map((p) => `<div class="slls-p2f-note ${p.done ? "" : "warn"}">${esc(p.title)} (${esc(p.wave || "no wave")}: ${esc(label(p.status))})</div>`).join("") +
+                (w.external_total > (w.external_prerequisites || []).length ? `<div class="slls-p2f-muted">and ${esc(num(w.external_total - w.external_prerequisites.length))} more</div>` : "");
             const actions = w.wave ? `<button class="slls-p2f-btn" data-wave-approve="${esc(w.wave)}" ${w.ready ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(w.ready)}</span></button> <button class="slls-p2f-btn primary" data-wave-execute="${esc(w.wave)}" ${w.approved_now ? busyAttr() : "disabled"}>${I.play}<span>Execute</span></button>` : '<span class="slls-p2f-muted">Not run by a wave</span>';
             return `<tr><td><strong>${esc(w.label)}</strong></td><td class="num">${esc(w.count)}</td><td>${pill(w.priority, PRIORITY_CLASS[w.priority] || "")}</td><td>${pill(w.status, WAVE_CLASS[w.status] || "")}</td>
                 <td>${esc(w.ready)} ready, ${esc(w.approved_now)} approved, ${esc(w.done)} done, ${esc(w.blocked)} blocked</td><td>${pre || '<span class="slls-p2f-muted">&ndash;</span>'}</td><td>${actions}</td></tr>`;
@@ -656,10 +669,12 @@ function render({ model, el }) {
             `<h4>Preserved or deferred metadata</h4>` + table(["Metadata", "Count"], (r.preserved || []).map((c) => `<tr><td>${esc(c.capability)}</td><td class="num">${esc(c.count)}</td></tr>`), "None recorded."));
         const gapsCard = card(I.alert, "Gaps", table(["Purview source", "Assets", "Critical", "Note"], (r.gaps || []).map((g) => `<tr><td>${esc(g.source)}</td><td class="num">${esc(g.assets)}</td><td>${g.critical ? pill("critical", "bad") : ""}</td><td>${esc(g.note)}</td></tr>`), "No source without a validated Fabric landing path."));
         const owners = Object.entries(r.outstanding_by_assignee || {});
-        const outRows = (r.outstanding || []).slice(0, 300).map((o) => `<tr><td><strong>${esc(KIND_LABEL[o.kind] || label(o.kind))}</strong><div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${esc(o.scope_name || o.scope)}</td><td>${esc(o.assigned_actor || o.assigned_scope || "Unassigned")}</td><td>${esc(o.wave || "\u2013")}</td><td>${pill(o.priority, PRIORITY_CLASS[o.priority] || "")}</td><td>${pill(label(o.status), OP_STATUS_CLASS[o.status])}</td></tr>`);
+        const outRows = (r.outstanding || []).map((o) => `<tr><td><strong>${esc(KIND_LABEL[o.kind] || label(o.kind))}</strong><div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${esc(o.scope_name || o.scope)}</td><td>${esc(o.assigned_actor || o.assigned_scope || "Unassigned")}</td><td>${esc(o.wave || "\u2013")}</td><td>${pill(o.priority, PRIORITY_CLASS[o.priority] || "")}</td><td>${pill(label(o.status), OP_STATUS_CLASS[o.status])}</td></tr>`);
         const notes = (r.unsettled_tasks || []).map((x) => `<div class="slls-p2f-note warn">Not settled: ${esc(x.title)} (${esc(label(x.status))})</div>`).join("") +
             (r.landing_not_ready || []).map((x) => `<div class="slls-p2f-note warn">Landing not ready: ${esc(x.title)} (${esc(label(x.state))})</div>`).join("");
-        const workCard = card(I.users, "Outstanding migration work", (owners.length ? statCards(owners) : "") + notes + table(["Operation", "Scope", "Assigned", "Wave", "Priority", "Status"], outRows, "No outstanding planned operations."));
+        const workCard = card(I.users, "Outstanding migration work", (owners.length ? statCards(owners) : "") + notes +
+            (r.outstanding_total > (r.outstanding || []).length ? `<p class="slls-p2f-hint">The first ${esc(num(r.outstanding.length))} of ${esc(num(r.outstanding_total))} are listed; the downloaded checklist has all of them.</p>` : "") +
+            table(["Operation", "Scope", "Assigned", "Wave", "Priority", "Status"], outRows, "No outstanding planned operations."));
         const checks = (r.continuity || []).map((c) => `<tr><td>${esc(c.title)}${c.security ? ` ${pill("security", "warn")}` : ""}</td><td>${pill(label(c.status), CONTINUITY_CLASS[c.status])}${c.by ? `<div class="slls-p2f-muted">${esc(c.by)}, ${esc(c.at)}</div>` : ""}</td><td>${esc(c.evidence)}</td><td>${esc(c.source)}</td>
             <td><div class="slls-p2f-row" style="flex-wrap:wrap"><select class="slls-p2f-input" style="width:auto" data-cont-status="${esc(c.key)}" aria-label="Status">${option("", "Status\u2026", "")}${["confirmed", "not_confirmed", "unverified", "unavailable"].map((x) => option(x, label(x), "")).join("")}</select>
             <input class="slls-p2f-input" style="width:9em" data-cont-evidence="${esc(c.key)}" placeholder="Evidence" aria-label="Evidence"><input class="slls-p2f-input" style="width:8em" data-cont-source="${esc(c.key)}" placeholder="Source" aria-label="Source"><button class="slls-p2f-btn" style="flex:none" data-cont-save="${esc(c.key)}" ${busyAttr()}>Save</button></div></td></tr>`);
@@ -700,7 +715,7 @@ function render({ model, el }) {
         const reassessCard = card(I.sync, "Reassess", `<p class="slls-p2f-hint">Re-reads Purview and Fabric and compares them with what was migrated. New or changed source metadata becomes new work to review; deletions and later edits in Fabric are reported, never deleted or overwritten.</p>` + raBody,
             `<button class="slls-p2f-btn" data-reassess ${busyAttr()}>${I.sync}<span>Reassess</span></button>`);
         const selected = Object.keys(s.undoSelect).filter((k) => s.undoSelect[k]);
-        const rows = (h.operations || []).map((o) => {
+        const rows = viewRows("history").map((o) => {
             const [provText, provClass] = PROVENANCE[o.provenance] || [o.provenance, ""];
             const links = [o.link ? `${o.provenance === "undo" ? "Reverses" : "Replaces"} \u201c${o.link_title || o.link}\u201d` : "", o.superseded_by ? "Replaced by a later operation" : "", o.reversed_by ? "Reversed by undo" : ""].filter(Boolean).map((x) => `<div class="slls-p2f-muted">${esc(x)}</div>`).join("");
             return `<tr><td>${o.undoable ? `<input type="checkbox" data-undo-select="${esc(o.task_id)}" ${s.undoSelect[o.task_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)} for undo">` : ""}</td>
@@ -708,18 +723,16 @@ function render({ model, el }) {
                 <td>${pill(label(o.status), OUTCOME_CLASS[o.status])}<div class="slls-p2f-muted">${esc(o.detail)}</div></td><td>${esc(fmt(o.prior))}</td><td class="slls-p2f-mono">${esc(o.result_id)}</td><td>${esc(o.actor)}</td><td>${esc(o.at)}</td></tr>`;
         });
         const opsCard = card(I.history, "Operation history", `<p class="slls-p2f-hint">Every operation with its actor, prior value and resulting identity. Superseding operations and undos keep their own records; the originals stay as they were.</p>` +
-            table(["", "Operation", "Provenance", "Outcome", "Prior value", "Result", "Actor", "When"], rows, "Nothing has been executed yet."),
+            (h.operations_total ? pager("history", true, "Search history") : "") + table(["", "Operation", "Provenance", "Outcome", "Prior value", "Result", "Actor", "When"], rows, h.operations_total ? "No operations match the search." : "Nothing has been executed yet."),
             `<button class="slls-p2f-btn" data-undo-plan ${selected.length && !running ? "" : "disabled"}>${I.refresh}<span>Plan undo of ${esc(selected.length)} selected</span></button>`);
-        const uops = u.operations || [];
-        const reversible = uops.filter((o) => o.status === "ready" && o.outcome !== "applied");
-        const approvedUndo = uops.filter((o) => o.approval === "approved" && o.outcome !== "applied");
+        const counts = u.counts || {};
         const undoCard = u.plan_id ? card(I.alert, "Undo plan",
             `<p class="slls-p2f-hint">Only changes the migration made, and that nobody changed since, are reversible. Reused resources are never deleted, labels are never weakened, and anything that cannot be verified as safe is left unchanged for manual review.</p>` +
-            statCards([["Reversible", uops.filter((o) => o.status === "ready").length], ["Blocked", uops.filter((o) => o.status === "blocked").length], ["Manual cleanup", uops.filter((o) => o.status === "manual").length], ["Nothing to reverse", uops.filter((o) => o.status === "noop").length]]) +
-            table(["Reversal", "Destination", "Now \u2192 restored", "Requires", "Status"], uops.map(undoRow), "No changes selected.") +
+            statCards([["Reversible", num(counts.ready)], ["Blocked", num(counts.blocked)], ["Manual cleanup", num(counts.manual)], ["Nothing to reverse", num(counts.noop)]]) +
+            pager("undo", false) + table(["Reversal", "Destination", "Now \u2192 restored", "Requires", "Status"], viewRows("undo").map(undoRow), "No changes selected.") +
             `<h4>Not reversed by undo</h4>` + (u.not_reversed || []).map((n) => `<div class="slls-p2f-note">${esc(n)}</div>`).join("") +
-            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-undo-approve ${reversible.length && !running ? "" : "disabled"}>${I.check}<span>Approve ${esc(reversible.length)} reversal(s)</span></button>` +
-            `<button class="slls-p2f-btn primary" data-undo-execute ${approvedUndo.length && !running ? "" : "disabled"}>${I.play}<span>Execute approved undo</span></button></div>`,
+            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-undo-approve ${u.reversible && !running ? "" : "disabled"}>${I.check}<span>Approve ${esc(num(u.reversible))} reversal(s)</span></button>` +
+            `<button class="slls-p2f-btn primary" data-undo-execute ${u.approved && !running ? "" : "disabled"}>${I.play}<span>Execute approved undo</span></button></div>`,
             `<span class="slls-p2f-muted">Undo plan revision ${esc(u.revision)}</span>`) : "";
         const timeline = (h.timeline || []).map((x) => `<tr><td>${esc(x.at)}</td><td>${esc(label(x.what))}</td><td>${esc(x.actor)}</td><td>${esc(x.detail)}</td></tr>`);
         const snaps = (model.get("snapshots") || []).map((x) => `<tr><td class="slls-p2f-mono">${esc(x.snapshot_id)}</td><td>${esc(x.started_at)}</td><td>${pill(label(x.status), x.status === "complete" ? "good" : "warn")}</td><td>${esc(x.actor)}</td><td class="num">${esc(x.objects)}</td></tr>`);
@@ -788,12 +801,13 @@ function render({ model, el }) {
         if (event.target.closest("[data-preflight-run]")) { dispatch("preflight"); return; }
         if (event.target.closest("[data-plan]")) { dispatch("plan"); return; }
         if (event.target.closest("[data-approve]")) {
-            // Approve exactly what is on screen; anything changed since is left unapproved (FR-11).
-            const fingerprints = {};
-            planOps().filter((o) => o.status === "ready" && o.included && o.outcome !== "applied").forEach((o) => { fingerprints[o.op_id] = o.fingerprint; });
-            dispatch("approve", { fingerprints });
+            // Approve exactly the ready operations summarized and listed on screen; the
+            // notebook refuses if they changed since (FR-11).
+            dispatch("approve", { ready_digest: plan().ready_digest, count: stats().ready });
             return;
         }
+        const pageBtn = event.target.closest("[data-page]");
+        if (pageBtn) { dispatch("view", { view: pageBtn.dataset.page, offset: Number(pageBtn.dataset.offset) || 0 }); return; }
         if (event.target.closest("[data-execute]")) { s.paused = false; dispatch("execute"); return; }
         if (event.target.closest("[data-reassess]")) { dispatch("reassess"); return; }
         if (event.target.closest("[data-readiness-refresh]")) { dispatch("readiness"); return; }
@@ -801,17 +815,21 @@ function render({ model, el }) {
         if (event.target.closest("[data-unlock]")) { model.set("busy", false); s.busySince = null; s.heardAt = Date.now(); draw(); return; }
         const orgBtn = event.target.closest("[data-org-assign],[data-org-wave],[data-org-priority]");
         if (orgBtn) {
-            const op_ids = Object.keys(s.taskSelect || {}).filter((k) => s.taskSelect[k] && planOps().some((o) => o.op_id === k));
+            const tv = view("tasks");
             const field = orgBtn.hasAttribute("data-org-assign") ? "assign" : orgBtn.hasAttribute("data-org-wave") ? "wave" : "priority";
-            dispatch("organize", Object.assign({ op_ids, field }, s.org || {}));
+            const selection = s.taskAll && s.taskAll.count === tv.total
+                ? { all_matching: Object.assign({}, tv.params || {}, { count: tv.total }) }
+                : { op_ids: Object.keys(s.taskSelect || {}).filter((k) => s.taskSelect[k]) };
+            s.taskSelect = {}; s.taskAll = null;
+            dispatch("organize", Object.assign(selection, { field }, s.org || {}));
             return;
         }
         const waveApprove = event.target.closest("[data-wave-approve]");
         if (waveApprove) {
-            // Approve exactly the wave's ready operations as shown (FR-11, AC-53.2).
-            const wave = waveApprove.dataset.waveApprove, fingerprints = {};
-            planOps().filter((o) => o.wave === wave && o.status === "ready" && o.included && o.outcome !== "applied").forEach((o) => { fingerprints[o.op_id] = o.fingerprint; });
-            dispatch("approve_wave", { wave, fingerprints });
+            // Approve exactly the wave's ready operations as summarized (FR-11, AC-53.2).
+            const wave = waveApprove.dataset.waveApprove;
+            const w = ((model.get("tasks") || {}).waves || []).find((x) => x.wave === wave) || {};
+            dispatch("approve_wave", { wave, ready_digest: w.ready_digest, count: w.ready });
             return;
         }
         const waveExecute = event.target.closest("[data-wave-execute]");
@@ -844,10 +862,9 @@ function render({ model, el }) {
             return;
         }
         if (event.target.closest("[data-undo-approve]")) {
-            // Approve exactly the reversals on screen (FR-11 applies to undo too, AC-32.3).
-            const fingerprints = {};
-            ((model.get("undo") || {}).operations || []).filter((o) => o.status === "ready" && o.outcome !== "applied").forEach((o) => { fingerprints[o.op_id] = o.fingerprint; });
-            dispatch("undo_approve", { fingerprints });
+            // Approve exactly the reversals summarized on screen (FR-11 applies to undo too, AC-32.3).
+            const u = model.get("undo") || {};
+            dispatch("undo_approve", { digest: u.reversible_digest, count: u.reversible });
             return;
         }
         if (event.target.closest("[data-undo-execute]")) { dispatch("undo_execute"); return; }
@@ -883,23 +900,29 @@ function render({ model, el }) {
         }
     });
     root.addEventListener("input", (event) => {
-        if (event.target.matches("[data-asset-search]")) { s.assetQuery = event.target.value; s.focusAssetSearch = true; drawInventory(); }
         if (event.target.matches("input[data-org]")) { s.org = s.org || {}; s.org[event.target.dataset.org] = event.target.value; }
     });
     root.addEventListener("change", (event) => {
+        if (event.target.matches("[data-view-search]")) { dispatch("view", { view: event.target.dataset.viewSearch, query: event.target.value.trim() }); return; }
         if (event.target.matches("[data-task-select-all]")) {
-            s.taskSelect = s.taskSelect || {};
-            [...root.querySelectorAll("[data-task-select]")].forEach((b) => { s.taskSelect[b.dataset.taskSelect] = event.target.checked; });
+            s.taskSelect = s.taskSelect || {}; s.taskAll = null;
+            viewRows("tasks").forEach((o) => { s.taskSelect[o.op_id] = event.target.checked; });
+            drawTasks();
+            return;
+        }
+        if (event.target.matches("[data-task-select-matching]")) {
+            s.taskSelect = {};
+            s.taskAll = event.target.checked ? { count: view("tasks").total } : null;
             drawTasks();
             return;
         }
         if (event.target.matches("[data-task-select]")) {
-            s.taskSelect = s.taskSelect || {};
+            s.taskSelect = s.taskSelect || {}; s.taskAll = null;
             s.taskSelect[event.target.dataset.taskSelect] = event.target.checked;
             drawTasks();
             return;
         }
-        if (event.target.matches("[data-task-filter]")) { s.taskFilter[event.target.dataset.taskFilter] = event.target.value; drawTasks(); return; }
+        if (event.target.matches("[data-task-filter]")) { s.taskSelect = {}; s.taskAll = null; dispatch("view", { view: "tasks", [event.target.dataset.taskFilter]: event.target.value }); return; }
         if (event.target.matches("select[data-org]")) { s.org = s.org || {}; s.org[event.target.dataset.org] = event.target.value; return; }
         // Show who was picked (role, group, or not in the list) once a value is chosen.
         if (event.target.matches('input[data-org="actor"]')) { s.org = s.org || {}; s.org.actor = event.target.value; drawTasks(); return; }
@@ -920,7 +943,7 @@ function render({ model, el }) {
             dispatch("decide", { subject, aspect, value });
             return;
         }
-        if (event.target.matches("[data-asset-filter]")) { s.assetFilter = event.target.value; drawInventory(); }
+        if (event.target.matches("[data-asset-filter]")) { dispatch("view", { view: "assets", disposition: event.target.value }); return; }
         if (event.target.matches("[data-include]")) {
             dispatch("decide", { subject: event.target.dataset.include, aspect: "include", value: event.target.checked });
         }
@@ -941,19 +964,20 @@ function render({ model, el }) {
         if (ex.running && !s.paused) setTimeout(() => { if (!s.paused) dispatch("execute_continue"); }, 50);
     });
     // Any answer from the notebook means it picked the request up.
-    ["status", "busy", "progress"].forEach((name) => model.on(`change:${name}`, () => { s.pending = null; }));
+    const VIEW_TRAITS = __VIEWS__.map((name) => `view_${name}`);
+    ["status", "busy", "progress", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.pending = null; }));
     // A busy view with no message from the notebook for a long time may have missed
     // the update that ends the step; the controls can then be unlocked here. A step
     // that is still running keeps its order: the notebook runs one action at a time.
     s.heardAt = Date.now();
-    ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "device_code"].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
+    ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "device_code", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
     model.on("change:form", () => {
         s.form = Object.assign({}, s.form, model.get("form") || {});
         connectPane.querySelectorAll("[data-form]").forEach((input) => { input.value = s.form[input.dataset.form] || ""; });
         draw();
     });
     model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
-    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code"].forEach((name) => model.on(`change:${name}`, draw));
+    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, draw));
     draw();
     if (model.get("auto_connect") && !connected()) {
         model.set("auto_connect", false);
@@ -988,6 +1012,7 @@ _WIDGET_JS = (
     .replace("__I_DOWNLOAD__", _UI_ICONS["download"])
     .replace("__I_SYNC__", _UI_ICONS["sync"])
     .replace("__I_USERS__", _UI_ICONS["users"])
+    .replace("__VIEWS__", json.dumps(list(VIEWS)))
 )
 _WIDGET_JS = _ui_fullscreen_setup_js() + "\n" + _UI_SEARCH_SELECT_JS + "\n" + _WIDGET_JS
 
@@ -1186,8 +1211,123 @@ def _history(state: contract.MigrationState, undoable: List[str]) -> Dict[str, A
     timeline.sort(key=lambda r: r.get("at") or "", reverse=True)
     operations.sort(key=lambda r: r.get("at") or "", reverse=True)
     return {
-        "operations": operations[:MAX_UI_OBJECTS],
+        "operations": operations,
         "timeline": timeline[:300],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Paged views: the browser only ever receives summaries and one page per list
+# ---------------------------------------------------------------------------
+# Every synced value stays far below what a notebook front end accepts in one
+# message (seen in Fabric: a 20 MB plan never reached the browser).
+PAGE_ROWS = 50
+
+PAGE_BYTES = 250_000
+LIST_CAP = 300
+_SEARCHED = {
+    "assets": ("name", "qualified_name", "source", "source_type"),
+    "matches": ("name", "qualified_name", "source"),
+    "history": ("title", "kind", "actor"),
+}
+_OP_SEARCHED = ("title", "kind", "source_label", "destination_label")
+
+
+def is_ready(row: Dict[str, Any]) -> bool:
+    """Ready to approve: what 'Approve N ready operation(s)' covers."""
+
+    return (
+        row.get("status") == "ready"
+        and bool(row.get("included"))
+        and row.get("outcome") != contract.APPLIED
+    )
+
+
+def selection_digest(rows: Iterable[Dict[str, Any]]) -> str:
+    """Identifies exactly which operations, in which form, a summary stands for."""
+
+    return contract.payload_hash(
+        sorted([r["op_id"], r.get("fingerprint")] for r in rows)
+    )
+
+
+def _matches_query(row: Dict[str, Any], fields: Iterable[str], query: str) -> bool:
+    return not query or any(query in str(row.get(f) or "").casefold() for f in fields)
+
+
+def task_filter(
+    rows: Iterable[Dict[str, Any]], params: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """The Tasks & waves filter, applied on the notebook side."""
+
+    actor = params.get("actor") or ""
+    scope = params.get("scope") or ""
+    wave = params.get("wave") or ""
+    query = str(params.get("query") or "").strip().casefold()
+    result = []
+    for row in rows:
+        if actor == "__mine" and not row.get("assigned_to_me"):
+            continue
+        if actor == "__none" and (
+            row.get("assigned_actor") or row.get("assigned_scope")
+        ):
+            continue
+        if actor and not actor.startswith("__") and row.get("assignee_key") != actor:
+            continue
+        if scope and scope not in (row.get("scope"), row.get("assigned_scope")):
+            continue
+        if (wave == "__none" and row.get("wave")) or (
+            wave and wave != "__none" and row.get("wave") != wave
+        ):
+            continue
+        if not _matches_query(row, _OP_SEARCHED, query):
+            continue
+        result.append(row)
+    return result
+
+
+def page_of(
+    rows: List[Dict[str, Any]], offset: int, limit: int = PAGE_ROWS
+) -> Dict[str, Any]:
+    """One page of rows, bounded by count and by size."""
+
+    total = len(rows)
+    offset = max(0, int(offset or 0))
+    if offset >= total:
+        offset = max(0, total - limit)
+    page: List[Dict[str, Any]] = []
+    size = 0
+    for row in rows[offset : offset + limit]:
+        n = len(json.dumps(row, default=str))
+        if page and size + n > PAGE_BYTES:
+            break
+        page.append(row)
+        size += n
+    return {"rows": page, "total": total, "offset": offset, "limit": limit}
+
+
+def plan_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The Execute tab's counters, computed where every operation is known."""
+
+    by_phase: Dict[str, int] = {}
+    for row in rows:
+        by_phase[row.get("phase") or ""] = by_phase.get(row.get("phase") or "", 0) + 1
+    open_ = [r for r in rows if r.get("outcome") != contract.APPLIED]
+    return {
+        "total": len(rows),
+        "by_phase": by_phase,
+        "ready": sum(1 for r in rows if is_ready(r)),
+        "approved": sum(1 for r in open_ if r.get("approval") == "approved"),
+        "stale": sum(1 for r in rows if r.get("approval") == "stale"),
+        "earlier": sum(1 for r in open_ if r.get("approval") == "earlier"),
+        "applied": sum(1 for r in rows if r.get("outcome") == contract.APPLIED),
+        "drifted": sum(1 for r in rows if r.get("drifted")),
+        "attention": sum(
+            1
+            for r in rows
+            if r.get("outcome") in ("pending", "blocked", "uncertain", "failed")
+        ),
+        "outcomes": sum(1 for r in rows if r.get("outcome")),
     }
 
 
@@ -1229,6 +1369,10 @@ class MigrationController:
         self._scope_names: Dict[str, Optional[str]] = {}
         self._busy_depth = 0
         self._people_cache: Optional[Dict[str, Any]] = None
+        # Every operation row of the published plan; the browser gets pages of it.
+        self.rows: List[Dict[str, Any]] = []
+        self._lists: Dict[str, List[Dict[str, Any]]] = {v: [] for v in VIEWS}
+        self._view_params: Dict[str, Dict[str, Any]] = {v: {"offset": 0} for v in VIEWS}
 
     # -- helpers ------------------------------------------------------------
     def _people(self) -> Dict[str, Any]:
@@ -1261,6 +1405,90 @@ class MigrationController:
     def _status(self, message: str, kind: str = "info") -> None:
         self.widget.status = {"message": message, "kind": kind}
 
+    # -- paged views ----------------------------------------------------------
+    def _view_rows(self, name: str) -> List[Dict[str, Any]]:
+        """Every row of a view after its filter, in display order."""
+
+        params = self._view_params[name]
+        query = str(params.get("query") or "").strip().casefold()
+        if name in ("definitions", "associations", "data"):
+            return [
+                r
+                for r in self.rows
+                if r.get("phase") == name and _matches_query(r, _OP_SEARCHED, query)
+            ]
+        if name == "ready":
+            return [
+                r
+                for r in self.rows
+                if is_ready(r) and _matches_query(r, _OP_SEARCHED, query)
+            ]
+        if name == "outcomes":
+            return [
+                r
+                for r in self.rows
+                if r.get("outcome") and _matches_query(r, _OP_SEARCHED, query)
+            ]
+        if name == "tasks":
+            return task_filter(self.rows, params)
+        rows = self._lists[name]
+        if name == "assets" and params.get("disposition"):
+            rows = [a for a in rows if a.get("disposition") == params["disposition"]]
+        fields = _SEARCHED.get(name)
+        if fields and query:
+            rows = [r for r in rows if _matches_query(r, fields, query)]
+        return rows
+
+    def _publish_view(self, name: str) -> None:
+        params = self._view_params[name]
+        page = page_of(self._view_rows(name), params.get("offset", 0))
+        params["offset"] = page["offset"]
+        if name == "tasks":
+            by_id = {r["op_id"]: r for r in self.rows}
+            page["rows"] = [dict(r, waits=self._waits(r, by_id)) for r in page["rows"]]
+        page["params"] = {k: v for k, v in params.items() if k != "offset"}
+        setattr(self.widget, f"view_{name}", page)
+
+    @staticmethod
+    def _waits(
+        row: Dict[str, Any], by_id: Dict[str, Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """The unfinished operations this one waits for."""
+
+        waits = []
+        for dep_id in row.get("depends_on") or []:
+            dep = by_id.get(dep_id)
+            if (
+                dep is None
+                or dep.get("status") in ("applied", "noop")
+                or dep.get("outcome") == contract.APPLIED
+            ):
+                continue
+            waits.append(
+                {
+                    "title": dep.get("title"),
+                    "status": dep.get("status"),
+                    "wave": dep.get("wave"),
+                }
+            )
+        return waits[:10]
+
+    def view(self, data: Dict[str, Any]) -> None:
+        """Show another page of a list, or filter or search it."""
+
+        name = data.get("view")
+        if name not in VIEWS:
+            return
+        params = dict(self._view_params[name])
+        for key in ("query", "actor", "scope", "wave", "disposition"):
+            if key in data:
+                params[key] = str(data.get(key) or "")
+                params["offset"] = 0
+        if "offset" in data:
+            params["offset"] = int(data.get("offset") or 0)
+        self._view_params[name] = params
+        self._publish_view(name)
+
     def _publish(self) -> None:
         """Push the session's current state to the widget."""
 
@@ -1281,8 +1509,12 @@ class MigrationController:
         coverage = session.coverage() if snapshot else None
         if coverage:
             coverage = dict(coverage)
-            coverage["assets"] = coverage["assets"][:MAX_UI_OBJECTS]
+            self._lists["assets"] = coverage.pop("assets")
+            coverage["assets_total"] = len(self._lists["assets"])
+        else:
+            self._lists["assets"] = []
         self.widget.coverage = coverage or {}
+        self._publish_view("assets")
         self.widget.snapshots = _snapshot_summaries(state)
         self.widget.events = _event_rows(state)
         from sempy_labs.migration._purview_to_fabric._report import operation_summary
@@ -1324,6 +1556,15 @@ class MigrationController:
             "device_sign_in": self.device_sign_in,
         }
         handler = handlers.get(action)
+        if action == "view":
+            # Paging is instant and never locks the controls.
+            try:
+                self.view(data)
+            except Exception as exc:
+                self._status(
+                    f"{type(exc).__name__}: {safe_detail(str(exc), 500)}", "error"
+                )
+            return
         if handler is None:
             return
         self._busy_depth += 1
@@ -1515,54 +1756,73 @@ class MigrationController:
 
     def _publish_plan(self, plan: Optional[Dict[str, Any]] = None) -> None:
         session = self._require_session()
-        plan = plan or session.plan()
+        if plan is None:
+
+            def stage(text: str) -> None:
+                self._status(f"Building the plan: {text}\u2026 Nothing is changed.")
+
+            plan = session.plan(progress=stage)
+        self._status(
+            f"Preparing the plan for display ({len(plan['operations']):,} operations)\u2026"
+        )
         operations = _operation_rows(
             plan["operations"],
             plan.get("tasks") or {},
             plan.get("approved") or {},
             plan.get("approved_now") or {},
         )
-        matches = [
-            m for m in plan.get("matches") or [] if m["status"] != "not_applicable"
+        self._lists["matches"] = [
+            {
+                k: m.get(k)
+                for k in (
+                    "source_key",
+                    "name",
+                    "qualified_name",
+                    "source",
+                    "status",
+                    "candidates",
+                    "basis",
+                    "detail",
+                    "item_level",
+                )
+            }
+            | {
+                "item": (
+                    {
+                        k: (m.get("item") or {}).get(k)
+                        for k in ("id", "displayName", "type", "workspaceId")
+                    }
+                    if m.get("item")
+                    else None
+                )
+            }
+            for m in plan.get("matches") or []
+            if m["status"] != "not_applicable"
         ]
+        self._publish_tasks(plan, operations)
+        self.rows = operations
         self.widget.plan = {
             "plan_id": plan["plan_id"],
             "revision": plan["revision"],
-            "operations": operations,
+            "stats": plan_stats(operations),
+            "ready_digest": selection_digest(r for r in operations if is_ready(r)),
             "deferred": plan.get("deferred") or [],
-            "matches": [
-                {
-                    k: m.get(k)
-                    for k in (
-                        "source_key",
-                        "name",
-                        "qualified_name",
-                        "source",
-                        "status",
-                        "candidates",
-                        "basis",
-                        "detail",
-                        "item_level",
-                    )
-                }
-                | {
-                    "item": (
-                        {
-                            k: (m.get("item") or {}).get(k)
-                            for k in ("id", "displayName", "type", "workspaceId")
-                        }
-                        if m.get("item")
-                        else None
-                    )
-                }
-                for m in matches[:MAX_UI_OBJECTS]
-            ],
+            "matches_total": len(self._lists["matches"]),
             "not_applicable": sum(
                 1 for m in plan.get("matches") or [] if m["status"] == "not_applicable"
             ),
             "source_freshness": plan.get("source_freshness"),
         }
-        self._publish_tasks(plan, operations)
+        for name in (
+            "definitions",
+            "associations",
+            "data",
+            "matches",
+            "ready",
+            "outcomes",
+            "tasks",
+        ):
+            self._publish_view(name)
         from sempy_labs.migration._purview_to_fabric._report import operation_summary
 
         self.widget.operations = operation_summary(session.state)
@@ -1574,7 +1834,11 @@ class MigrationController:
         if session is None or session.state is None:
             return
         undoable = [t["task_id"] for t in session.undo_candidates()]
-        self.widget.history = _history(session.state, undoable)
+        history = _history(session.state, undoable)
+        self._lists["history"] = history.pop("operations")
+        history["operations_total"] = len(self._lists["history"])
+        self.widget.history = history
+        self._publish_view("history")
 
     def _scope_name(self, scope: Optional[str]) -> Optional[str]:
         if not scope or scope == TENANT_SCOPE:
@@ -1625,35 +1889,81 @@ class MigrationController:
                 {(r["scope"], r["scope_name"]) for r in operations},
                 key=lambda x: (x[0] != TENANT_SCOPE, str(x[1]).lower()),
             ),
-            "waves": wave_summaries(plan, plan.get("approved_now") or {}),
+            "waves": self._wave_rows(plan, operations),
             "notice": VISIBILITY_NOTICE,
             "source_freshness": plan.get("source_freshness"),
             "read_only": session.persistence_error,
         }
+
+    @staticmethod
+    def _wave_rows(
+        plan: Dict[str, Any], operations: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Wave summaries without per-operation lists; 'Approve N' covers the
+        wave's ready operations, identified by ``ready_digest``."""
+
+        ready: Dict[Optional[str], List[Dict[str, Any]]] = {}
+        for row in operations:
+            if is_ready(row):
+                ready.setdefault(row.get("wave"), []).append(row)
+        waves = []
+        for wave in wave_summaries(plan, plan.get("approved_now") or {}):
+            wave = dict(wave)
+            wave.pop("operations", None)
+            rows = ready.get(wave["wave"], [])
+            wave["ready"] = len(rows)
+            wave["ready_digest"] = selection_digest(rows)
+            external = wave.get("external_prerequisites") or []
+            wave["external_total"] = len(external)
+            wave["external_prerequisites"] = external[:20]
+            waves.append(wave)
+        return waves
 
     def _publish_readiness(self) -> None:
         session = self._require_session()
         readiness = session.retirement_readiness()
         for row in readiness["outstanding"]:
             row["scope_name"] = self._scope_name(row["scope"])
-        self.widget.readiness = readiness
         self.widget.readiness_md = render_readiness(readiness, session.purview_account)
+        readiness = dict(readiness)
+        readiness["outstanding_total"] = len(readiness["outstanding"])
+        readiness["outstanding"] = readiness["outstanding"][:LIST_CAP]
+        self.widget.readiness = readiness
 
     def _publish_undo(self, plan: Optional[Dict[str, Any]] = None) -> None:
         session = self._require_session()
         plan = plan or session.plan_undo()
+        rows = _operation_rows(
+            plan["operations"],
+            plan.get("tasks") or {},
+            session.approved_operations(),
+            session.approved_operations(current_session=True),
+        )
+        self._lists["undo"] = rows
+        reversible = [
+            r
+            for r in rows
+            if r.get("status") == "ready" and r.get("outcome") != contract.APPLIED
+        ]
+        counts: Dict[str, int] = {}
+        for row in rows:
+            counts[row["status"]] = counts.get(row["status"], 0) + 1
         self.widget.undo = {
             "plan_id": plan["plan_id"],
             "revision": plan["revision"],
             "selection": plan.get("selection") or [],
-            "operations": _operation_rows(
-                plan["operations"],
-                plan.get("tasks") or {},
-                session.approved_operations(),
-                session.approved_operations(current_session=True),
+            "counts": counts,
+            "reversible": len(reversible),
+            "reversible_digest": selection_digest(reversible),
+            "approved": sum(
+                1
+                for r in rows
+                if r.get("approval") == "approved"
+                and r.get("outcome") != contract.APPLIED
             ),
             "not_reversed": plan.get("not_reversed") or [],
         }
+        self._publish_view("undo")
         self._publish_history()
 
     # -- reassessment, history and undo (Phase 3) --------------------------------------
@@ -1709,6 +2019,17 @@ class MigrationController:
     def undo_approve(self, data: Dict[str, Any]) -> None:
         session = self._require_session()
         fingerprints = data.get("fingerprints")
+        if not isinstance(fingerprints, dict) and "digest" in data:
+            shown = [
+                r
+                for r in self._lists["undo"]
+                if r.get("status") == "ready" and r.get("outcome") != contract.APPLIED
+            ]
+            fingerprints = self._shown_fingerprints(shown, data.get("digest"))
+            if fingerprints is None:
+                self._publish_undo()
+                self._status(self._CHANGED_SINCE_SHOWN, "error")
+                return
         approval = session.approve_undo(
             fingerprints=(
                 {str(k): str(v) for k, v in fingerprints.items()}
@@ -1751,6 +2072,28 @@ class MigrationController:
 
     def plan(self, data: Dict[str, Any]) -> None:
         self._publish_plan()
+        stats = self.widget.plan.get("stats") or {}
+        self._status(
+            f"Plan revision {self.widget.plan.get('revision')}: {stats.get('total', 0):,} "
+            f"operation(s), {stats.get('ready', 0):,} ready to approve. Nothing has been changed."
+        )
+
+    _CHANGED_SINCE_SHOWN = (
+        "The operations changed since they were shown, so nothing was approved. "
+        "Review the updated list and approve again."
+    )
+
+    @staticmethod
+    def _shown_fingerprints(
+        rows: List[Dict[str, Any]], digest: Any
+    ) -> Optional[Dict[str, str]]:
+        """``{op_id: fingerprint}`` of the rows a summary stood for, or None when the
+        browser's summary no longer matches them (FR-11: approve only what was shown).
+        """
+
+        if digest != selection_digest(rows):
+            return None
+        return {r["op_id"]: r["fingerprint"] for r in rows}
 
     def decide(self, data: Dict[str, Any]) -> None:
         session = self._require_session()
@@ -1767,6 +2110,14 @@ class MigrationController:
     def approve(self, data: Dict[str, Any]) -> None:
         session = self._require_session()
         fingerprints = data.get("fingerprints")
+        if not isinstance(fingerprints, dict) and "ready_digest" in data:
+            fingerprints = self._shown_fingerprints(
+                [r for r in self.rows if is_ready(r)], data.get("ready_digest")
+            )
+            if fingerprints is None:
+                self._publish_plan()
+                self._status(self._CHANGED_SINCE_SHOWN, "error")
+                return
         approval = session.approve(
             data.get("op_ids"),
             fingerprints=(
@@ -1839,6 +2190,19 @@ class MigrationController:
 
         session = self._require_session()
         op_ids = [str(x) for x in data.get("op_ids") or []]
+        matching = data.get("all_matching")
+        if isinstance(matching, dict):
+            # "Select all N matching": resolved here, where every operation is known.
+            rows = task_filter(self.rows, matching)
+            if len(rows) != int(matching.get("count") or -1):
+                self._publish_plan()
+                self._status(
+                    "The operations matching the filter changed since they were shown, so "
+                    "nothing was recorded. Check the list and try again.",
+                    "error",
+                )
+                return
+            op_ids = [r["op_id"] for r in rows]
         if not op_ids:
             self._status("Select the operations to organize first.", "error")
             return
@@ -1894,6 +2258,15 @@ class MigrationController:
         session = self._require_session()
         wave = data.get("wave") or None
         fingerprints = data.get("fingerprints")
+        if not isinstance(fingerprints, dict) and "ready_digest" in data:
+            fingerprints = self._shown_fingerprints(
+                [r for r in self.rows if is_ready(r) and r.get("wave") == wave],
+                data.get("ready_digest"),
+            )
+            if fingerprints is None:
+                self._publish_plan()
+                self._status(self._CHANGED_SINCE_SHOWN, "error")
+                return
         approval = session.approve(
             fingerprints=(
                 {str(k): str(v) for k, v in fingerprints.items()}
@@ -1996,7 +2369,14 @@ def _widget_class():
             pending_action = traitlets.Dict(default_value={}).tag(sync=True)
             run = traitlets.Int(0).tag(sync=True)
 
-        _WIDGET_CLASS = _PurviewToFabricWidget
+        _WIDGET_CLASS = type(
+            "_PurviewToFabricWidget",
+            (_PurviewToFabricWidget,),
+            {
+                f"view_{name}": traitlets.Dict(default_value={}).tag(sync=True)
+                for name in VIEWS
+            },
+        )
     return _WIDGET_CLASS
 
 

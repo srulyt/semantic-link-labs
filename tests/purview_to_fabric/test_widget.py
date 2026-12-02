@@ -101,8 +101,8 @@ def test_controller_plans_approves_and_executes_in_batches():
     )
     controller.handle({"action": "inventory"})
     controller.handle({"action": "plan"})
-    assert widget.plan["revision"] == 1 and widget.plan["operations"]
-    assert any(m["status"] == "ambiguous" for m in widget.plan["matches"])
+    assert widget.plan["revision"] == 1 and controller.rows
+    assert any(m["status"] == "ambiguous" for m in controller._lists["matches"])
     assert fabric.writes == []
 
     controller.handle(
@@ -111,14 +111,14 @@ def test_controller_plans_approves_and_executes_in_batches():
     assert widget.plan["revision"] == 2
     shown = {
         op["op_id"]: op["fingerprint"]
-        for op in widget.plan["operations"]
+        for op in controller.rows
         if op["status"] == "ready" and op["included"]
     }
     stale = dict(shown, **{next(iter(shown)): "seen-before-a-change"})
     controller.handle({"action": "approve", "fingerprints": stale})
     assert "changed since you reviewed" in widget.status["message"]
     controller.handle({"action": "approve", "fingerprints": shown})
-    assert any(op["approval"] == "approved" for op in widget.plan["operations"])
+    assert any(op["approval"] == "approved" for op in controller.rows)
     assert fabric.writes == []
 
     controller.handle({"action": "execute"})
@@ -128,7 +128,7 @@ def test_controller_plans_approves_and_executes_in_batches():
         controller.handle({"action": "execute_continue"})
         batches += 1
     assert widget.execution["applied"] or batches > 1
-    applied = [op for op in widget.plan["operations"] if op["outcome"] == "applied"]
+    applied = [op for op in controller.rows if op["outcome"] == "applied"]
     assert applied and all(op["approval"] is None for op in applied)
     assert not any(w[0] == "create_tag" and w[1] == "pii" for w in fabric.writes)
 
@@ -158,7 +158,7 @@ def test_tasks_tab_organizes_waves_and_runs_only_the_selected_wave():
     controller.handle({"action": "plan"})
     domains = [
         op["op_id"]
-        for op in widget.plan["operations"]
+        for op in controller.rows
         if op["kind"] == "create_domain" and op["status"] == "ready"
     ]
     assert "not access control" in widget.tasks["notice"]
@@ -182,7 +182,7 @@ def test_tasks_tab_organizes_waves_and_runs_only_the_selected_wave():
             "rationale": "Finance",
         }
     )
-    rows = {op["op_id"]: op for op in widget.plan["operations"]}
+    rows = {op["op_id"]: op for op in controller.rows}
     # Typed as an email of someone in the people list: picked by identity.
     assert rows[domains[0]]["assigned_actor"] == "Ren (ren@contoso.com)"
     assert rows[domains[0]]["assigned_principal"]["object_id"] == "oid-ren"
@@ -197,7 +197,7 @@ def test_tasks_tab_organizes_waves_and_runs_only_the_selected_wave():
         {"action": "approve_wave", "wave": "Wave 1", "fingerprints": fingerprints}
     )
     assert {
-        op["op_id"] for op in widget.plan["operations"] if op["approval"] == "approved"
+        op["op_id"] for op in controller.rows if op["approval"] == "approved"
     } == set(domains)
     controller.handle({"action": "execute_wave", "wave": "Wave 1"})
     while widget.execution.get("running"):
@@ -240,9 +240,7 @@ def test_history_tab_shows_provenance_and_runs_an_approved_undo():
     controller.handle({"action": "inventory"})
     controller.handle({"action": "plan"})
     workspace_op = next(
-        op
-        for op in widget.plan["operations"]
-        if op["kind"] == "assign_workspace_domain"
+        op for op in controller.rows if op["kind"] == "assign_workspace_domain"
     )
     assert "'Sales EMEA'" in workspace_op["title"]  # names, not IDs
     controller.handle({"action": "approve"})
@@ -250,13 +248,13 @@ def test_history_tab_shows_provenance_and_runs_an_approved_undo():
     while widget.execution.get("running"):
         controller.handle({"action": "execute_continue"})
 
-    rows = {r["task_id"]: r for r in widget.history["operations"]}
+    rows = {r["task_id"]: r for r in controller._lists["history"]}
     description = f"item_description|{fakes.WS_SALES}/{fakes.ITEM_LH}"
     assert (
         rows[description]["provenance"] == "original" and rows[description]["undoable"]
     )
     controller.handle({"action": "undo_plan", "task_ids": [description]})
-    undo_op = widget.undo["operations"][0]
+    undo_op = controller._lists["undo"][0]
     assert undo_op["status"] == "ready" and undo_op["reverses"] == description
     writes = len(fabric.writes)
     controller.handle({"action": "undo_execute"})
@@ -269,7 +267,7 @@ def test_history_tab_shows_provenance_and_runs_an_approved_undo():
     )
     controller.handle({"action": "undo_execute"})
     assert "1 reversed" in widget.status["message"]
-    rows = {r["task_id"]: r for r in widget.history["operations"]}
+    rows = {r["task_id"]: r for r in controller._lists["history"]}
     assert rows[description]["status"] == "reversed"
     assert rows[description]["reversed_by"] == f"undo|{description}"
     assert rows[f"undo|{description}"]["provenance"] == "undo"
@@ -307,9 +305,9 @@ def test_data_tab_records_guided_setup_and_reports_landing_readiness():
         controller.handle(
             {"action": "decide", "subject": shortcut, "aspect": aspect, "value": value}
         )
-    op = next(o for o in widget.plan["operations"] if o["op_id"] == shortcut)
+    op = next(o for o in controller.rows if o["op_id"] == shortcut)
     assert op["status"] == "ready" and op["disclosures"] and op["inputs"]
-    mirror = next(o for o in widget.plan["operations"] if o["kind"] == "create_mirror")
+    mirror = next(o for o in controller.rows if o["kind"] == "create_mirror")
     assert mirror["checklist"] and not mirror["checklist"][0]["done"]
     controller.handle(
         {
@@ -319,7 +317,7 @@ def test_data_tab_records_guided_setup_and_reports_landing_readiness():
             "value": True,
         }
     )
-    mirror = next(o for o in widget.plan["operations"] if o["op_id"] == mirror["op_id"])
+    mirror = next(o for o in controller.rows if o["op_id"] == mirror["op_id"])
     assert mirror["checklist"][0]["done"]
     controller.handle(
         {"action": "approve", "fingerprints": {shortcut: op["fingerprint"]}}
@@ -664,3 +662,121 @@ def test_the_status_says_when_the_notebook_has_not_picked_up_a_click():
         }
     )
     assert "No update from the notebook for 4:00" in silent and "data-unlock" in silent
+
+
+class _SizeRecorder(SimpleNamespace):
+    """A widget stand-in that records the JSON size of every synced value sent."""
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name != "sent":
+            self.sent.append((name, len(json.dumps(value, default=str))))
+
+
+def test_large_plans_and_inventories_reach_the_browser_in_small_pages():
+    """Seen in Fabric: a 20 MB plan (8,758 operations) and a 2.6 MB coverage of
+    131k objects never reached the browser, so Build plan seemed to do nothing."""
+
+    import copy
+    import time
+
+    widget = _SizeRecorder(**vars(_stand_in()), sent=[])
+    session, _ = fakes.make_session(fabric=fakes.FakeFabric(), fabric_assets=True)
+    controller = _widget.MigrationController(
+        widget, lambda form: session, lambda: [], lambda ws: []
+    )
+    controller.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    controller.handle({"action": "inventory"})
+    small = session.plan()
+    ops = []
+    while len(ops) < 10_000:
+        n = len(ops) // len(small["operations"])
+        for op in small["operations"]:
+            op = copy.deepcopy(op)
+            op["op_id"] = f"{op['op_id']}#{n}"
+            op["fingerprint"] = f"{op['fingerprint']}#{n}"
+            op["depends_on"] = [f"{d}#{n}" for d in op.get("depends_on") or []]
+            op["wave"] = f"Wave {n % 3}" if n % 4 else None
+            ops.append(op)
+    ops = ops[:10_000]
+    coverage = session.coverage()
+    assets = [
+        dict(a, object_key=f"{a['object_key']}#{i}", name=f"{a['name']} {i}")
+        for i in range(130_000 // len(coverage["assets"]) + 1)
+        for a in coverage["assets"]
+    ][:130_000]
+    session.coverage = lambda *a, **k: dict(coverage, assets=assets)
+
+    def big_plan(progress=None):
+        return dict(
+            small,
+            operations=ops,
+            tasks={},
+            approved=session.approved_operations(),
+            approved_now=session.approved_operations(current_session=True),
+        )
+
+    session.plan = big_plan
+
+    widget.sent.clear()
+    started = time.perf_counter()
+    controller.handle({"action": "inventory"})
+    controller.handle({"action": "plan"})
+    assert time.perf_counter() - started < 60
+    biggest = max(widget.sent, key=lambda s: s[1])
+    assert biggest[1] < 1_000_000, biggest
+    assert sum(n for _, n in widget.sent) < 5_000_000
+
+    stats = widget.plan["stats"]
+    assert stats["total"] == 10_000 and stats["ready"] > 0
+    assert widget.view_assets["total"] == 130_000
+    assert len(widget.view_assets["rows"]) <= _widget.PAGE_ROWS
+    for phase, count in stats["by_phase"].items():
+        page = getattr(widget, f"view_{phase}")
+        assert page["total"] == count and len(page["rows"]) <= _widget.PAGE_ROWS
+    controller.handle({"action": "view", "view": "assets", "query": "4242"})
+    assert widget.view_assets["total"] and all(
+        "4242" in a["name"] for a in widget.view_assets["rows"]
+    )
+
+    # 'Approve N' approves exactly the N summarized operations, and nothing when
+    # the browser's summary is out of date (FR-11).
+    controller.handle({"action": "approve", "ready_digest": "seen-before-a-change"})
+    assert "nothing was approved" in widget.status["message"]
+    assert not session.approved_operations(current_session=True)
+    controller.handle(
+        {"action": "approve", "ready_digest": widget.plan["ready_digest"]}
+    )
+    assert widget.status["message"].startswith(
+        f"Approved {stats['ready']} operation(s)"
+    )
+    assert len(session.approved_operations(current_session=True)) == stats["ready"]
+
+    # A selection of every operation matching a filter is resolved in the notebook.
+    controller.handle({"action": "view", "view": "tasks", "wave": "Wave 1"})
+    matching = dict(widget.view_tasks["params"], count=widget.view_tasks["total"])
+    controller.handle(
+        {
+            "action": "organize",
+            "field": "wave",
+            "wave": "Wave 2",
+            "all_matching": dict(matching, count=1),
+        }
+    )
+    assert "nothing was recorded" in widget.status["message"]
+    assigned = []
+    session.set_wave = lambda op_ids, wave: assigned.extend(op_ids) or big_plan()
+    controller.handle(
+        {
+            "action": "organize",
+            "field": "wave",
+            "wave": "Wave 2",
+            "all_matching": matching,
+        }
+    )
+    assert len(assigned) == matching["count"] > _widget.PAGE_ROWS

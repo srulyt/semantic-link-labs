@@ -67,7 +67,7 @@ def _prepare_landings(controller, widget):
 def _organize(controller, widget):
     """Organize the plan the way a planner would: waves, an assignment, a priority."""
 
-    rows = widget.plan["operations"]
+    rows = controller.rows
     definitions = [o["op_id"] for o in rows if o["phase"] == "definitions"]
     associations = [o["op_id"] for o in rows if o["phase"] == "associations"]
     controller.handle(
@@ -196,9 +196,9 @@ def build_preview(
     fabric._item(fakes.WS_SALES, fakes.ITEM_LH)["description"] = "Edited in Fabric"
     controller.handle({"action": "reassess"})
     actions["reassess"] = _state_of(widget)
-    selection = [o["task_id"] for o in widget.history["operations"] if o["undoable"]]
+    selection = [o["task_id"] for o in controller._lists["history"] if o["undoable"]]
     controller.handle({"action": "undo_plan", "task_ids": selection})
-    for op in widget.undo["operations"]:
+    for op in controller._lists["undo"]:
         if any("record the review" in b for b in op["blockers"]):
             controller.handle(
                 {
