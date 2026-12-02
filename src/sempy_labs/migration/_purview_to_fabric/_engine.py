@@ -1225,6 +1225,12 @@ class MigrationSession:
         except Exception:
             pass
         known = Decisions(state)
+        identity = self._actor_identity()
+        actor_id = (
+            {"tenant_id": identity["tenant_id"], "object_id": identity["object_id"]}
+            if identity.get("object_id")
+            else None
+        )
         for index, (subject, aspect, value) in enumerate(decisions):
             previous = known.record(subject, aspect)
             decision = contract.make_decision(
@@ -1237,6 +1243,9 @@ class MigrationSession:
                 reason=reason,
             )
             decision["based_on"] = (previous or {}).get("decision_id")
+            if actor_id:
+                # Who decided, by tenant and object ID: names change, people do not.
+                decision["provenance"]["actor_id"] = actor_id
             if self.provenance:
                 decision["provenance"]["via"] = self.provenance
             if suggested and index < len(suggested) and suggested[index]:

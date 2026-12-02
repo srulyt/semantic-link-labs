@@ -729,7 +729,7 @@ def test_large_plans_and_inventories_reach_the_browser_in_small_pages():
     controller.handle({"action": "plan"})
     assert time.perf_counter() - started < 60
     biggest = max(widget.sent, key=lambda s: s[1])
-    assert biggest[1] < 1_000_000, biggest
+    assert biggest[1] <= _widget.PAGE_BYTES, biggest
     assert sum(n for _, n in widget.sent) < 5_000_000
 
     stats = widget.plan["stats"]

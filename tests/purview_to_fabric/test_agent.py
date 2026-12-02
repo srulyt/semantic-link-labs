@@ -432,7 +432,7 @@ def test_widget_inbox_pages_large_proposals():
         first["proposal_id"]
     }
     assert all(
-        len(json.dumps(getattr(widget, n))) < 1_000_000
+        len(json.dumps(getattr(widget, n))) <= _widget.PAGE_BYTES
         for n in ("suggestions", "view_suggestions")
     )
 

@@ -276,7 +276,7 @@ def test_large_estates_reach_the_browser_in_small_messages():
         )
     controller.handle({"action": "detail", "op_id": ops[0]["op_id"]})
     biggest = max(widget.sent, key=lambda s: s[1])
-    assert biggest[1] < 1_000_000, biggest
+    assert biggest[1] <= _widget.PAGE_BYTES, biggest
     assert len(widget.view_groups["rows"]) <= 20
     assert all(len(g["subs"]) <= 25 for g in widget.view_groups["rows"])
 
@@ -578,3 +578,134 @@ def test_explore_drills_down_from_source_to_account():
     controller.handle({"action": "explore", "path": [source["name"]]})
     assert widget.explore["path"] == [source["name"]]
     assert sum(r["count"] for r in widget.explore["rows"]) == source["count"]
+
+
+def test_drill_down_and_blocker_links_open_exactly_what_they_count():
+    controller, widget, *_ = _controller()
+    # Two accounts of one source, one named like the start of the other.
+    rows = [
+        r
+        for r in controller.rows
+        if r.get("account") == "contoso" and r["source"] == "Azure SQL Database"
+    ]
+    assert len(rows) >= 2
+    rows[1]["account"] = "contoso2"
+    controller.handle({"action": "explore", "path": []})
+    narrowed = False
+    for source in list(widget.explore["rows"]):
+        controller.handle({"action": "explore", "path": [source["name"]]})
+        entries = list(widget.explore["rows"])
+        narrowed = narrowed or len(entries) > 1
+        for entry in entries:
+            assert entry["sub"]
+            for queue, count in entry["queues"].items():
+                page = _queue(
+                    controller,
+                    widget,
+                    queue,
+                    source=source["name"],
+                    query="",
+                    sub=entry["sub"],
+                    sub_label=entry["name"],
+                )
+                assert page["rows_total"] == count, (source["name"], entry["name"])
+    assert narrowed
+    assert widget.decide["params"]["sub_label"]
+    home = widget.home
+    assert home["blockers"]
+    for blocker in home["blockers"]:
+        page = _queue(
+            controller,
+            widget,
+            blocker["queue"],
+            kind=blocker["kind"] or "",
+            reason=blocker["reason"],
+            reason_label=blocker["text"],
+            query="",
+        )
+        assert page["rows_total"] == blocker["count"], blocker
+    # Another queue starts without the exact scope.
+    assert _queue(controller, widget, "needs")["params"].get("reason") is None
+
+
+def test_all_matching_is_checked_by_membership_not_only_the_count():
+    controller, widget, *_ = _controller()
+    page = _queue(controller, widget, "needs")
+    group = page["rows"][0]
+    assert group["digest"] and all(s["digest"] for s in group["subs"])
+    swapped = {
+        "all": {
+            "group": group["key"],
+            "sub": "",
+            "count": group["count"],
+            "digest": "a-different-set-of-the-same-size",
+        }
+    }
+    controller.handle(
+        {"action": "bulk", "op": "wave", "wave": "W1", "selection": swapped}
+    )
+    assert "changed (now" in widget.status["message"]
+    assert not any(r.get("wave") == "W1" for r in controller.rows)
+    total = widget.decide["rows_total"]
+    everything = {
+        "all": {"count": total, "digest": widget.decide["rows_digest"]},
+    }
+    controller.handle(
+        {"action": "bulk", "op": "wave", "wave": "W1", "selection": everything}
+    )
+    assert sum(1 for r in controller.rows if r.get("wave") == "W1") == total
+
+
+def _change_sources(session, controller, op_id, value):
+    state = session.state
+    snapshot = state.latest_snapshot()
+    for key in controller._ctx.ops[op_id]["source_keys"]:
+        record = state.get("source_objects", f"{snapshot['snapshot_id']}|{key}")
+        state.update("source_objects", record["record_id"], payload_hash=value)
+
+
+def test_since_last_visit_compares_people_by_id_and_counts_new_resurfacing_only():
+    controller, widget, session, _ = _controller()
+    ready = [r["op_id"] for r in controller.rows if r["queue"] == "ready"][:2]
+    assert len(ready) == 2
+    controller.handle({"action": "bulk", "op": "defer", "selection": {"op_ids": ready}})
+    # The first resurfaces before the visit; that is not news afterwards.
+    _change_sources(session, controller, ready[0], "changed-before-the-visit")
+    controller.handle({"action": "plan"})
+    controller.handle({"action": "mark_seen"})
+    assert widget.home["since"]["resurfaced"] == 0
+    controller.handle({"action": "inventory"})
+    _change_sources(session, controller, ready[0], "changed-before-the-visit")
+    _change_sources(session, controller, ready[1], "changed-after-the-visit")
+    controller.handle({"action": "plan"})
+    assert sum(1 for r in controller.rows if r.get("resurfaced")) == 2
+    assert widget.home["since"]["resurfaced"] == 1
+
+    # A renamed person is still the same person; a namesake is someone else.
+    actor = dict(session.connection["actor"])
+    session.connection["actor"] = dict(actor, name="Adi (renamed)")
+    session.decide_many([("test|renamed", "note", "mine")], replan=False)
+    assert controller._since_last_visit()["decisions_by_others"] == 0
+    session.connection["actor"] = dict(actor, object_id="oid-namesake")
+    session.decide_many([("test|namesake", "note", "theirs")], replan=False)
+    session.connection["actor"] = actor
+    assert controller._since_last_visit()["decisions_by_others"] == 1
+
+
+def test_undo_reopens_exactly_what_a_defer_of_all_matching_hid():
+    controller, widget, *_ = _controller()
+    _queue(controller, widget, "ready")
+    total = widget.decide["rows_total"]
+    shown = {"all": {"count": total, "digest": widget.decide["rows_digest"]}}
+    controller.handle(
+        {"action": "bulk", "op": "defer", "undo_key": "u1", "selection": shown}
+    )
+    assert _queue(controller, widget, "ready")["rows_total"] == 0
+    controller.handle(
+        {"action": "bulk", "op": "reopen", "selection": {"undo_key": "u1"}}
+    )
+    assert _queue(controller, widget, "ready")["rows_total"] == total
+    controller.handle(
+        {"action": "bulk", "op": "reopen", "selection": {"undo_key": "unknown"}}
+    )
+    assert "can no longer be undone" in widget.status["message"]

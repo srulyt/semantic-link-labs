@@ -223,6 +223,11 @@ def matching(
                 ok = str(_facet_value(row, facet) or "") == str(wanted)
             if not ok:
                 break
+        # Exact scopes from a drill-down or a blocker link (not a text search).
+        if ok and params.get("sub") and sub_key(row) != params["sub"]:
+            ok = False
+        if ok and params.get("reason") and row.get("reason") != params["reason"]:
+            ok = False
         if ok and params.get("suggested") and not row.get("suggested"):
             ok = False
         if ok and params.get("resurfaced") and not row.get("resurfaced"):
@@ -328,6 +333,14 @@ def _summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def digest(rows: Iterable[Dict[str, Any]]) -> str:
+    """Identifies exactly which operations, in which form, a selection stands for."""
+
+    return contract.payload_hash(
+        sorted([r["op_id"], r.get("fingerprint")] for r in rows)
+    )
+
+
 def group_key(row: Dict[str, Any]) -> str:
     return contract.payload_hash([row.get("kind"), row.get("reason")])[:16]
 
@@ -373,12 +386,14 @@ def groups(rows: List[Dict[str, Any]], sort: str = "impact") -> List[Dict[str, A
                 "kind": first.get("kind"),
                 "reason": reason_label(reason_text) if first.get("reason") else "",
                 **_summary(members),
+                "digest": digest(members),
                 "decisions": common_decisions(members, reason_text),
                 "subs": [
                     {
                         "key": sub_key(s[0]),
                         "label": sub_label(s[0]),
                         **_summary(s),
+                        "digest": digest(s),
                         "decisions": common_decisions(s, reason_text),
                     }
                     for s in sub_rows[:SUB_CAP]
