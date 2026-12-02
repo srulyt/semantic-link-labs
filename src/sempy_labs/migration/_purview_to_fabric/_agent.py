@@ -19,6 +19,7 @@ from uuid import UUID
 from sempy._utils._log import log
 from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric import _proposals as proposals
+from sempy_labs.migration._purview_to_fabric import _queues as queues
 from sempy_labs.migration._purview_to_fabric._delegation import (
     TENANT_SCOPE,
     assignment_of,
@@ -585,6 +586,11 @@ class PurviewToFabricSession:
         for _, change in proposals.open_changes(self._session.state):
             if change.get("op_id"):
                 open_by_op[change["op_id"]] = open_by_op.get(change["op_id"], 0) + 1
+        assets = {
+            a["object_key"]: a
+            for a in (self._session.coverage() or {}).get("assets") or []
+        }
+        queues.enrich(rows, ctx.ops, ctx.decisions, assets, open_by_op)
         for row in rows:
             row["comments"] = len(comments.get(row["op_id"]) or [])
             row["open_suggestions"] = open_by_op.get(row["op_id"], 0)
@@ -999,6 +1005,10 @@ class PurviewToFabricSession:
         * ``{"intent": "priority", "op_id" | "source_key": ..., "value": {"level", "rationale", "evidence", "evidence_source"} | null}``
         * ``{"intent": "assign", "op_id": ..., "value": {"object_id" | "upn" | "name", "scope"} | null}``
         * ``{"intent": "note", "op_id": ..., "value": "<text>"}`` (a comment once accepted)
+        * ``{"intent": "review", "op_id": ..., "value": {"status": "deferred" | "excluded" | "acknowledged", "reason", "until"} | null}``
+          (hide, or reopen with null; excluding needs a reason)
+        * ``{"intent": "rule", "value": {"name", "criteria": {...}, "action": {"intent", "aspect", "value"}}}``
+          (proposals only: a person applies a rule after its preview)
 
         A change may carry its own ``rationale``. :meth:`explain` lists what each
         operation allows. Invalid changes raise :class:`ProposalError` with the

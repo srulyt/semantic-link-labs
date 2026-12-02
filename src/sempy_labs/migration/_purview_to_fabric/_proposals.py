@@ -134,7 +134,8 @@ def allowed_intents(op: Dict[str, Any], ctx: PlanContext) -> Dict[str, Any]:
         "assign": "{'object_id' | 'upn' | 'name', 'scope'} or null",
         "note": "text added as a comment when accepted",
         "review": {
-            "status": ["acknowledged", None]
+            "status": ([] if op.get("status") == "ready" else ["acknowledged"])
+            + [None]
             + ([] if ctx.locked(op) else ["deferred", "excluded"]),
             "reason": "required for 'excluded'",
             "until": "optional wave or date for 'deferred'",
@@ -362,6 +363,16 @@ def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
     if intent == "include":
         if not isinstance(value, bool):
             raise _Invalid("'include' takes true or false.")
+        hidden = ctx.decisions.get(_base(op), "review")
+        if (
+            value
+            and isinstance(hidden, dict)
+            and hidden.get("status") in ("deferred", "excluded")
+        ):
+            raise _Invalid(
+                f"Operation {op['op_id']!r} is {hidden['status']}; reopen it (intent "
+                "'review' with null) instead of including it."
+            )
         result.update(
             subject=subject,
             aspect="include",
@@ -592,6 +603,17 @@ def apply_direct(
 
     ctx = ctx or PlanContext(session, session.plan())
     valid, reasons = check_changes(changes, ctx)
+    for index, change in enumerate(changes):
+        if isinstance(change, dict) and change.get("intent") == "rule":
+            # A rule changes many operations; a person applies it after its preview.
+            reasons.append(
+                {
+                    "index": index,
+                    "change": change,
+                    "reason": "Rules are applied by a person after a preview; use propose().",
+                }
+            )
+    valid = [c for c in valid if c["aspect"] != "rule"]
     if reasons:
         raise ProposalError(
             f"{len(reasons)} of {len(reasons) + len(valid)} change(s) are not valid; "
@@ -599,7 +621,6 @@ def apply_direct(
             reasons,
         )
     notes = [c for c in valid if c["aspect"] == "note"]
-    rules = [c for c in valid if c["aspect"] == "rule"]
     decisions = [
         d
         for c in valid
@@ -613,8 +634,6 @@ def apply_direct(
         if decisions
         else (_save(session, "The notes") or session.plan())
     )
-    for change in rules:
-        plan = _apply_rule_change(session, change["value"], None) or plan
     session._event("changes_recorded", {"changes": len(valid), "rationale": rationale})
     _save(session, "The change record")
     return {

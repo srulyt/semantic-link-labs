@@ -118,7 +118,7 @@ while offset is not None:
 | `s.connect()` | Reconnects and reopens the migration. Returns `s.connection`. |
 | `s.inventory(resume=True, refresh_read_models=False)` | Reads Purview into a new snapshot, or continues an interrupted one. Writes nothing to Purview or Fabric. Returns `status()`. Needs Purview read access. |
 | `s.status()` | `connection`; `snapshot` (`snapshot_id`, `status`, `started_at`, `completed_at`, `actor`, `counts`) or `null`; `scopes` (`experience`, `entity`, `status`, `row_count`, `detail`); `coverage` (`total_objects`, `by_disposition`, `percentages`, `visibility`); `plan` (`plan_id`, `revision`) or `null`; `open_suggestions`; `open_review_requests`. |
-| `s.coverage()` | The Coverage tab's data without the per-asset list (`assets_total` replaces it). Use `query("assets")` for the assets. |
+| `s.coverage()` | The coverage data (shown in the widget's **Explore** tab) without the per-asset list (`assets_total` replaces it). Use `query("assets")` for the assets. |
 | `s.people()` | `{"people": [{object_id, tenant_id, type, name, upn, role, can_update_state}], "problem": str or null}`: who has a role on the migration workspace, and so can be assigned work. |
 
 ### Plan and explanations
@@ -185,12 +185,14 @@ Asset matches that need a choice (`candidate`, `ambiguous` or `unresolved`) come
 | `s.decide(op_id, intent, value, rationale=None, **extra)` | One direct change, for example `s.decide(op_id, "wave", "Wave 1")`. For `intent="match"` the first argument is the `source_key`. Pass `aspect=` for `input`. |
 | `s.organize(op_ids, wave=..., priority=..., assignee=..., rationale=None, propose=False)` | Sets the wave, priority and/or assignee of many operations: directly, or as a proposal with `propose=True`. Omitted values are left alone, and `None` clears a value. Raises `ValueError` if no value is given. |
 
+`propose`, `change`, `decide` and `organize` validate against the plan this session **last built** (after adopting decisions others saved since), not a fresh plan: building the plan takes minutes on large estates. Call `s.plan()` to rebuild it after a new inventory or when the person has changed the plan. A person accepting your suggestion checks it against the current plan again.
+
 ### Comments and review requests
 
 | Member | What it does |
 |---|---|
 | `s.comment(subject, text)` | Comments on an operation (`op_id`), a source object (`object_key`), a proposal (`proposal_id`) or the whole migration (`"migration"`). Returns the comment. |
-| `s.request_review(message, proposal_id=None)` | Asks a person to review, either a proposal or the migration. The request shows on the widget's **Suggestions** tab until someone selects **Mark as seen**. |
+| `s.request_review(message, proposal_id=None)` | Asks a person to review, either a proposal or the migration. The request shows in the widget's **Decide** tab, **Agent suggestions** queue, until someone selects **Mark as seen**. |
 
 ### Read models
 
@@ -288,7 +290,7 @@ Spark: `spark.sql("SELECT * FROM purview_migration_v_operations WHERE migration_
 
 ## 5. Intents: the change format
 
-`propose`, `change`, `decide` and `organize` all take changes as **intents**. Each intent is checked against the current plan. Each change can carry its own `"rationale"`. `explain(op_id)["allowed"]` shows what an operation accepts and the valid values.
+`propose`, `change`, `decide` and `organize` all take changes as **intents**. Each intent is checked against the plan this session last built (call `s.plan()` to refresh it). Each change can carry its own `"rationale"`. `explain(op_id)["allowed"]` shows what an operation accepts and the valid values.
 
 | Intent | Target | Value |
 |---|---|---|
@@ -302,6 +304,27 @@ Spark: `spark.sql("SELECT * FROM purview_migration_v_operations WHERE migration_
 | `priority` | `op_id` or `source_key` | `{"level": "critical"\|"high"\|"medium"\|"low", "rationale", "evidence", "evidence_source"}`, a bare level string, or `null` |
 | `assign` | `op_id` | `{"object_id" \| "upn" \| "name", "scope"}` or `null` to withdraw |
 | `note` | `op_id` | Text. It becomes a comment when accepted (or at once in direct mode). |
+| `review` | `op_id` | `{"status": "deferred"\|"excluded"\|"acknowledged", "reason", "until"}` (or a bare status string), or `null` to reopen. See below. |
+| `rule` | none (the rule's `criteria` select the operations) | `{"name", "criteria", "action"}`. See below. |
+
+**`review`** hides an operation from the person's default views, reversibly:
+
+- `deferred` (not now; `until` is an optional wave or date, kept to 100 characters) and `excluded` (will not migrate) also set `include` to `false`, so the operation leaves the plan and can't be approved or executed while hidden. `excluded` needs a `reason`.
+- `acknowledged` marks reviewed work that stays as it is (typically guided work, a gap or preserved metadata). It isn't allowed on a `ready` operation: that is approved, deferred or excluded.
+- `null` reopens: the review status is cleared and, if the operation was included before, it is included again. Reopening an operation that has no review status is rejected.
+- If a hidden operation's source changes in a later inventory, it comes back in the person's *Needs decision* queue, flagged, but stays out of the plan until someone reopens it.
+
+**`rule`** records one decision for every operation that matches its criteria, for example "every shortcut from storage account X uses connection Y":
+
+- `criteria`: at least one of these, all of which must match exactly:
+  - `kind`, `status`, `disposition`: as in `query("operations")`; `workspace`: the operation's `scope` column.
+  - `source`: the Purview source of the operation's asset (the `source` column of `query("assets")`).
+  - `account`: the account or server in the asset's qualified name, for example `p2fsadls` for `https://p2fsadls.dfs.core.windows.net/...`.
+  - `reason`: the operation's first blocker up to its first quote, with digits replaced by `N` (prefer the other criteria).
+  - `query`: text searched (case-insensitively) in titles, source and destination labels, qualified names and operation IDs.
+- `action`: `{"intent": "choice"|"input"|"include"|"review"|"wave"|"priority"|"value", "aspect", "value"}`, checked per operation like the intent it names. Operations that don't accept it are skipped.
+- When a person accepts it, it's applied to all matching operations in one plan revision; each decision records the rule and your suggestion. Operations that already have their own decision on that aspect are **exceptions** and keep it. Operations that match later are listed as pending until a person applies the rule again. Removing a rule keeps the decisions it made.
+- Propose rules; don't record them directly. Count the operations the criteria cover first (for example `query("operations", filters={"kind": ..., "scope": ...})["total"]`) and say so in the rationale.
 
 One example per intent (the IDs come from `query`/`explain`):
 
@@ -316,6 +339,12 @@ One example per intent (the IDs come from `query`/`explain`):
 {"intent": "priority", "op_id": "<op_id>", "value": {"level": "high", "rationale": "Month-end close", "evidence": "Used by 40 reports", "evidence_source": "Fabric usage metrics"}}
 {"intent": "assign", "op_id": "<op_id>", "value": {"upn": "ren@contoso.com", "scope": "Sales workspace"}}
 {"intent": "note", "op_id": "<op_id>", "value": "The CFO team owns Finance."}
+{"intent": "review", "op_id": "<op_id>", "value": {"status": "deferred", "reason": "Owner unavailable until Q3.", "until": "Wave 3"}}
+{"intent": "review", "op_id": "<op_id>", "value": {"status": "excluded", "reason": "Sandbox data; not migrated."}}
+{"intent": "review", "op_id": "<op_id>", "value": {"status": "acknowledged", "reason": "Gap accepted by the data owner."}}
+{"intent": "review", "op_id": "<op_id>", "value": null}
+{"intent": "rule", "value": {"name": "Account p2fsadls uses connection X", "criteria": {"kind": "create_shortcut", "account": "p2fsadls"}, "action": {"intent": "input", "aspect": "connection", "value": "<connection id>"}}}
+{"intent": "rule", "value": {"name": "Ready sales work in Wave 1", "criteria": {"status": "ready", "workspace": "<workspace_id>"}, "action": {"intent": "wave", "value": "Wave 1"}}}
 ```
 
 ### Validation rules
@@ -324,7 +353,9 @@ A change is rejected, with a reason, when:
 
 - The intent is unknown. `approve`, `execute`, `attest` and similar are **not** intents.
 - The `op_id` isn't in the current plan revision, or the `source_key` isn't in the current asset matching (for `match`) or plan (for `priority`).
-- The operation is already applied (or is a no-op). Only `wave`, `priority`, `assign` and `note` remain allowed.
+- The operation is already applied (or is a no-op). Only `wave`, `priority`, `assign`, `note` and `review` with `acknowledged` (or `null`) remain allowed.
+- A `review` status isn't `deferred`, `excluded` or `acknowledged`; `excluded` has no reason; `acknowledged` targets a ready operation; or `null` targets an operation without a review status.
+- A `rule` has no name, no or unknown `criteria`, or an `action` intent outside `choice`, `input`, `include`, `review`, `wave`, `priority` and `value`.
 - `include` isn't a boolean; a `choice` isn't one of the offered values, or the operation offers no choice; `value` is used on a non-editable operation; `description` is used on a non-domain operation; or `input` names an input the operation doesn't take.
 - A `match` names an item that isn't one of the asset's candidates. **Matches are never made by name alone.**
 - A priority level isn't `critical`, `high`, `medium` or `low`.
@@ -342,12 +373,13 @@ A change is rejected, with a reason, when:
 |---|---|---|
 | Plan changes | Only when a person accepts it in the widget | At once |
 | Recorded as | The accepting person's decision, with `suggested` (who suggested it, and their declared provenance) | A decision by the signed-in person, with `via` (this session's provenance) |
-| Visible in | **Suggestions** tab (inbox), operation comments, History | Operation decisions (`explain`), History (`<person> via <agent>`) |
+| Visible in | **Decide** tab, **Agent suggestions** queue (and a count on **Home**), operation details and comments, History | Operation decisions (`explain`), History (`<person> via <agent>`) |
 | Approvals | Accepting voids the approvals it affects | Voids the approvals it affects |
 
 **Use proposals** (the default for agents) for anything the person should see before the plan changes:
 
-- inclusion and exclusion
+- inclusion and exclusion, including `review` (deferring, excluding, acknowledging)
+- rules (`rule`)
 - choices
 - names and descriptions written to Fabric
 - matches
@@ -366,7 +398,7 @@ In both modes, any change voids the affected approvals. The person then re-appro
 - `s.comment(object_key, "...")`: notes on a source object.
 - `s.comment(proposal_id, "...")`: a follow-up on a proposal.
 - `s.comment("migration", "...")`: migration-wide notes.
-- `s.request_review("Please review the domain suggestions.", proposal_id)`: shows a **Review requested** banner on the Suggestions tab until someone selects **Mark as seen**. `status()["open_review_requests"]` counts the unseen requests.
+- `s.request_review("Please review the domain suggestions.", proposal_id)`: shows a **Review requested** banner in the Decide tab's **Agent suggestions** queue until someone selects **Mark as seen**. `status()["open_review_requests"]` counts the unseen requests.
 
 The subject isn't validated, so use real `op_id`, `object_key` or `proposal_id` values. Comments are limited to 4000 characters. Recognizable secrets are redacted from comment text and from proposal titles, rationales and evidence, but not from change values or per-change rationales. Never paste secrets.
 
@@ -380,7 +412,7 @@ The subject isn't validated, so use real `op_id`, `object_key` or `proposal_id` 
 4. **Explain before proposing.** For each operation you want to change, call `s.explain(op_id)`. Use `allowed` for the valid values. Check `decisions` (don't silently reverse a person's decision), `comments`, `open_suggestions` and `source_objects`. For matches, use `s.query("matches", filters={"source_key": key})["rows"][0]["candidates"]`.
 5. **Propose with rationale and evidence.** Group related changes into one proposal with a clear `title`. Give a factual `rationale` and `evidence` that cite what you read: object names, qualified names, counts, existing Fabric items, prior decisions or comments. Give each change its own `rationale` when the reasons differ.
 6. **Request review.** Call `s.request_review("<what to look at and why>", proposal["proposal_id"])`.
-7. **The person decides in the widget.** On the **Suggestions** tab they see each change as *now → suggested*, with your rationale and *from <person> via <agent> (<model>)*. They accept or reject changes one at a time, by selection or by proposal. Changes that no longer apply, conflict with another suggestion or already match the plan are flagged. Accepted changes become the person's decisions. Then they approve and execute.
+7. **The person decides in the widget.** Suggestions are a queue in the **Decide** tab (**Agent suggestions**), not a separate tab; Home shows how many wait, and the operations' groups and details show *suggested* badges. There they see each change as *now → suggested*, with your rationale and *from <person> via <agent> (<model>)*. They accept or reject changes one at a time, by selection or by proposal. Changes that no longer apply, conflict with another suggestion or already match the plan are flagged. Accepted changes become the person's decisions. Then they approve and execute.
 8. **Follow up.** Call `s.proposals(status=None)` to see `by_status`, then `s.plan()` to see the outcome. Read rejected changes' `decision_note` with `s.query("proposals", filters={"status": "rejected"})`. Don't re-propose a rejected change unless you have new evidence.
 
 ```python
@@ -411,7 +443,7 @@ s.request_review("Please review the domain suggestions.", proposal["proposal_id"
 7. **Batch large proposals**, under 5000 changes each (aim for reviewable sizes, such as one workspace or one decision type per proposal), with a clear title.
 8. **Prefer proposals** for anything the person should see first. Use direct mode only when asked, and only for low-risk organization.
 9. **Don't override people.** If `explain` shows a person's decision or a conflict, propose (don't decide) and explain why.
-10. **Refresh before acting** (`s.plan()`), and treat read-model tables as possibly stale.
+10. **Refresh before acting** (`s.plan()`): changes are validated against the plan this session last built. Treat read-model tables as possibly stale.
 11. **Re-read and propose again** if your proposal fails validation. Don't loop: report persistent errors to the person.
 
 ---
