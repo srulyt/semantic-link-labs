@@ -77,13 +77,115 @@ def op_scope(op: Dict[str, Any]) -> str:
     return str(workspace) if isinstance(workspace, str) and workspace else TENANT_SCOPE
 
 
-def assignment_of(op: Dict[str, Any]) -> Dict[str, Optional[str]]:
+def assignment_of(op: Dict[str, Any]) -> Dict[str, Any]:
+    """The assignee label, scope and, when known, the assignee's identity.
+
+    ``principal`` is ``{"tenant_id", "object_id", "type", "name", "upn"}``: recorded
+    with the assignment when the assignee was picked from the people list, or bound
+    later when a name-only assignee connected (``op["assignee_binding"]``). The label
+    is for display only; matching uses the identity whenever there is one.
+    """
+
     value = op.get("assignment")
     if isinstance(value, dict):
-        return {"actor": value.get("actor"), "scope": value.get("scope")}
+        principal = value.get("principal")
+        if not (isinstance(principal, dict) and principal.get("object_id")):
+            principal = op.get("assignee_binding")
+        return {
+            "actor": value.get("actor"),
+            "scope": value.get("scope"),
+            "principal": principal or None,
+        }
     if isinstance(value, str) and value:
-        return {"actor": value, "scope": None}
-    return {"actor": None, "scope": None}
+        return {
+            "actor": value,
+            "scope": None,
+            "principal": op.get("assignee_binding") or None,
+        }
+    return {"actor": None, "scope": None, "principal": None}
+
+
+def friendly_upn(upn: Optional[str]) -> Optional[str]:
+    """A guest's home address instead of its ``#EXT#`` user principal name."""
+
+    if not upn or "#EXT#" not in upn:
+        return upn
+    local = upn.split("#EXT#", 1)[0]
+    head, sep, domain = local.rpartition("_")
+    return f"{head}@{domain}" if sep and head else upn
+
+
+def principal_label(principal: Dict[str, Any]) -> str:
+    """Display text of an assignee: its name and user principal name (or kind)."""
+
+    name = principal.get("name") or ""
+    upn = friendly_upn(principal.get("upn"))
+    kind = principal.get("type") or "User"
+    detail = (
+        upn
+        if kind == "User"
+        else {"Group": "group", "ServicePrincipal": "service principal"}.get(
+            kind, str(kind)
+        )
+    )
+    if name and detail and name.casefold() != str(detail).casefold():
+        return f"{name} ({detail})"
+    return name or str(upn or principal.get("object_id") or "")
+
+
+def principal_key(principal: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not principal or not principal.get("object_id"):
+        return None
+    return f"{str(principal.get('tenant_id') or '').lower()}/{str(principal['object_id']).lower()}"
+
+
+def assignee_key(assignment: Dict[str, Any]) -> Optional[str]:
+    """A stable key of the assignee: its identity, else its name (case-insensitive)."""
+
+    key = principal_key(assignment.get("principal"))
+    if key:
+        return f"id:{key}"
+    return (
+        f"name:{str(assignment['actor']).casefold()}"
+        if assignment.get("actor")
+        else None
+    )
+
+
+def same_identity(
+    principal: Optional[Dict[str, Any]], identity: Optional[Dict[str, Any]]
+) -> bool:
+    """The same Entra object: equal object IDs, and equal tenants when both are known."""
+
+    if not principal or not identity:
+        return False
+    oid, other = principal.get("object_id"), identity.get("object_id")
+    if not oid or not other or str(oid).lower() != str(other).lower():
+        return False
+    tid, other_tid = principal.get("tenant_id"), identity.get("tenant_id")
+    return not (tid and other_tid and str(tid).lower() != str(other_tid).lower())
+
+
+def assigned_to(op: Dict[str, Any], identity: Dict[str, Any]) -> bool:
+    """Whether an operation is assigned to this person (by identity, else by name).
+
+    A group assignee never counts as "me": group membership is not resolved, so the
+    tool cannot tell who belongs to it.
+    """
+
+    assignment = assignment_of(op)
+    return assignment_matches(assignment, identity)
+
+
+def assignment_matches(assignment: Dict[str, Any], identity: Dict[str, Any]) -> bool:
+    """See :func:`assigned_to`; ``assignment`` as returned by :func:`assignment_of`."""
+
+    principal = assignment["principal"]
+    if principal:
+        return (principal.get("type") or "User") != "Group" and same_identity(
+            principal, identity
+        )
+    return _same(assignment["actor"], identity.get("name"))
 
 
 def _same(a: Optional[str], b: Optional[str]) -> bool:
@@ -92,15 +194,32 @@ def _same(a: Optional[str], b: Optional[str]) -> bool:
 
 def selected(
     op: Dict[str, Any],
-    actor: Optional[str] = None,
+    actor: Optional[Any] = None,
     scope: Optional[str] = None,
     wave: Optional[str] = None,
 ) -> bool:
-    """Whether an operation belongs to the selected actor, scope and wave."""
+    """Whether an operation belongs to the selected actor, scope and wave.
+
+    ``actor`` is a name or user principal name, an object ID, or an identity
+    ``{"tenant_id", "object_id", "name"}`` (the current actor, matched by identity).
+    """
 
     assignment = assignment_of(op)
-    if actor is not None and not _same(assignment["actor"], actor):
-        return False
+    if isinstance(actor, dict):
+        if not assigned_to(op, actor):
+            return False
+    elif actor is not None:
+        principal = assignment["principal"] or {}
+        if not any(
+            _same(value, actor)
+            for value in (
+                assignment["actor"],
+                principal.get("upn"),
+                principal.get("name"),
+                principal.get("object_id"),
+            )
+        ):
+            return False
     if scope is not None and not (
         _same(op_scope(op), scope) or _same(assignment["scope"], scope)
     ):
@@ -132,6 +251,7 @@ def work_row(op: Dict[str, Any], tasks: Dict[str, Dict[str, Any]]) -> Dict[str, 
         "scope": op_scope(op),
         "destination": op.get("destination_label"),
         "assigned_actor": assignment["actor"],
+        "assigned_principal": assignment["principal"],
         "assigned_scope": assignment["scope"],
         "unassigned": not (assignment["actor"] or assignment["scope"]),
         "wave": op.get("wave"),
@@ -150,7 +270,7 @@ def work_row(op: Dict[str, Any], tasks: Dict[str, Dict[str, Any]]) -> Dict[str, 
 
 def work_view(
     plan: Dict[str, Any],
-    actor: Optional[str] = None,
+    actor: Optional[Any] = None,
     scope: Optional[str] = None,
     wave: Optional[str] = None,
     source_freshness: Optional[Dict[str, Any]] = None,

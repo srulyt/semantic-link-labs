@@ -19,6 +19,7 @@ from sempy_labs.migration._purview_to_fabric._delegation import (
     CONTINUITY_CHECKS,
     CONTINUITY_STATUSES,
     continuity_subject,
+    principal_label,
     readiness_markdown as render_readiness,
     retirement_readiness as build_readiness,
     wave_summaries,
@@ -58,6 +59,7 @@ from sempy_labs.migration._purview_to_fabric._planning import (
     READY,
     Decisions,
     Planner,
+    assignee_subject,
     canonical_assets,
     latest_applied,
     split_generation,
@@ -363,6 +365,8 @@ class MigrationSession:
             )
             if not self._try_save("The connection record"):
                 self.connection["read_only"] = self.persistence_error
+            else:
+                self._bind_assignee_names(self.state)
         return self.connection
 
     def use_purview_token_provider(self, provider: Callable[..., str]) -> None:
@@ -1046,18 +1050,163 @@ class MigrationSession:
         actor: Optional[str] = None,
         scope: Optional[str] = None,
         reason: Optional[str] = None,
+        principal: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Assign operations to an actor and/or scope; both ``None`` withdraws it.
 
         An assignment organizes work; it grants no access and is not an approval
         (AC-44.4). Changing it keeps the earlier assignments in its history and
         makes affected approvals stale (AC-44.3).
+
+        Parameters
+        ----------
+        op_ids : typing.Iterable[str]
+            The operations to assign.
+        actor : str, default=None
+            A name for a person who is not in the people list; it is matched by
+            name until that person connects, and then bound to their identity.
+        scope : str, default=None
+            A workspace ID the work belongs to.
+        reason : str, default=None
+            Why the assignment was made.
+        principal : dict, default=None
+            The assignee picked from :meth:`people`: ``{"object_id", "tenant_id",
+            "type", "name", "upn"}``. The identity (tenant and object ID) is what
+            is matched; the name and user principal name are kept for display.
         """
 
-        value = {"actor": actor, "scope": scope} if (actor or scope) else None
+        identity = None
+        if principal:
+            if not principal.get("object_id"):
+                raise ValueError("A picked assignee needs its object ID.")
+            identity = {
+                "tenant_id": principal.get("tenant_id")
+                or self.connection.get("tenant_id"),
+                "object_id": str(principal["object_id"]),
+                "type": principal.get("type") or "User",
+                "name": principal.get("name"),
+                "upn": principal.get("upn"),
+            }
+            actor = actor or principal_label(identity)
+        value = (
+            {
+                k: v
+                for k, v in {
+                    "actor": actor,
+                    "scope": scope,
+                    "principal": identity,
+                }.items()
+                if v or k != "principal"
+            }
+            if (actor or scope)
+            else None
+        )
         return self.decide_many(
             [(base, "assign", value) for base in self._bases(op_ids)], reason=reason
         )
+
+    def people(self) -> Dict[str, Any]:
+        """People who can be assigned work: the role holders of the migration-state
+        workspace (a delegate must be able to read the migration state).
+
+        Returns ``{"people": [...], "problem": str | None}``. Each entry has
+        ``object_id``, ``tenant_id``, ``type`` (User, Group, ServicePrincipal...),
+        ``name``, ``upn``, ``role`` and ``can_update_state``. Listing people grants
+        nothing; Fabric and the state storage still decide what each can do.
+        """
+
+        connection = self.connection or {}
+        workspace_id = connection.get("workspace_id")
+        if not workspace_id:
+            return {"people": [], "problem": "Connect first."}
+        try:
+            rows = self.fabric.list_workspace_principals(workspace_id)
+        except Exception as exc:
+            return {
+                "people": [],
+                "problem": "The people with access to the migration workspace cannot be "
+                f"listed with your access ({safe_detail(str(exc), 200)}). Type the "
+                "person's user principal name instead; it is bound to their identity "
+                "when they connect.",
+            }
+        tenant = connection.get("tenant_id")
+        people = [
+            dict(
+                row,
+                tenant_id=tenant,
+                can_update_state=row.get("role") in ("Admin", "Member", "Contributor"),
+            )
+            for row in rows
+            if row.get("object_id")
+        ]
+        people.sort(
+            key=lambda p: (p.get("type") != "User", principal_label(p).casefold())
+        )
+        return {"people": people, "problem": None}
+
+    def _actor_identity(self) -> Dict[str, Any]:
+        actor = self.connection.get("actor") or {}
+        return {
+            "tenant_id": actor.get("tenant_id") or self.connection.get("tenant_id"),
+            "object_id": actor.get("object_id"),
+            "name": actor.get("name"),
+        }
+
+    def _bind_assignee_names(self, state: contract.MigrationState) -> None:
+        """Bind name-only assignments of this actor's name to the actor's identity.
+
+        Earlier and typed-in assignments only have a name. When the person with that
+        name connects, the name is bound to their tenant and object ID (recorded as
+        a decision and an event), so a later rename does not lose their work. The
+        assignments themselves are unchanged, so no approval is affected.
+        """
+
+        identity = self._actor_identity()
+        name = identity.get("name")
+        if not name or not identity.get("object_id"):
+            return
+        known = Decisions(state)
+        subject = assignee_subject(name)
+        if known.record(subject, "bind") is not None:
+            return
+        named = False
+        for value in known.subjects("assign").values():
+            if isinstance(value, dict):
+                principal = value.get("principal")
+                if isinstance(principal, dict) and principal.get("object_id"):
+                    continue
+                value = value.get("actor")
+            if isinstance(value, str) and value.strip().casefold() == name.casefold():
+                named = True
+                break
+        if not named:
+            return
+        binding = {
+            "tenant_id": identity["tenant_id"],
+            "object_id": identity["object_id"],
+            "type": "User",
+            "name": name,
+        }
+        decision = contract.make_decision(
+            state.migration["migration_id"],
+            None,
+            subject,
+            "bind",
+            {"value": binding},
+            name,
+            reason="The assignee connected; the assigned name is bound to their identity.",
+        )
+        decision["based_on"] = None
+        state.put("decisions", decision)
+        self._event(
+            "assignee_bound",
+            {
+                "name": name,
+                "tenant_id": binding["tenant_id"],
+                "object_id": binding["object_id"],
+            },
+        )
+        self._try_save("The assignee binding")
 
     def set_wave(
         self, op_ids: Iterable[str], wave: Optional[str], reason: Optional[str] = None
@@ -1157,7 +1306,7 @@ class MigrationSession:
         plan = self.plan()
         return build_work_view(
             plan,
-            actor=self._actor_name() if mine else actor,
+            actor=self._actor_identity() if mine else actor,
             scope=scope,
             wave=wave,
             source_freshness=plan.get("source_freshness"),

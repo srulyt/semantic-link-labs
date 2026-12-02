@@ -154,6 +154,27 @@ class FakeFabric(FabricAdapter):
             ]
         )
         self._actor = actor
+        # The actor's Entra object ID; by default derived from the actor's name.
+        self.object_id = None
+        # Workspace role assignments, as workspace_principal() rows.
+        self.principals = {
+            WORKSPACE_ID: [
+                {
+                    "object_id": "oid-adi",
+                    "type": "User",
+                    "name": "Adi",
+                    "upn": "adi@contoso.com",
+                    "role": "Admin",
+                },
+                {
+                    "object_id": "oid-ren",
+                    "type": "User",
+                    "name": "Ren",
+                    "upn": "ren@contoso.com",
+                    "role": "Contributor",
+                },
+            ]
+        }
         self.service_principal = False
         self.domains = [
             {
@@ -286,7 +307,15 @@ class FakeFabric(FabricAdapter):
         return self._tenant
 
     def actor(self):
-        return {"tenant_id": self._tenant, "object_id": "oid-adi", "name": self._actor}
+        return {
+            "tenant_id": self._tenant,
+            "object_id": self.object_id or f"oid-{str(self._actor).split('@')[0]}",
+            "name": self._actor,
+        }
+
+    def list_workspace_principals(self, workspace_id):
+        self._maybe_fail("list_workspace_principals")
+        return [dict(p) for p in self.principals.get(workspace_id, [])]
 
     def resolve_workspace(self, workspace=None):
         return "Governance Migration", WORKSPACE_ID

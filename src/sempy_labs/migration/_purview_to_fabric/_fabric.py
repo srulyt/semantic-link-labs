@@ -272,6 +272,25 @@ _WRITE_PREFIXES = (
 )
 
 
+def workspace_principal(assignment: Dict[str, Any]) -> Dict[str, Any]:
+    """One Workspaces - List Workspace Role Assignments entry as an assignee row.
+
+    ``object_id`` is the principal's object in the Fabric tenant (for a B2B guest,
+    the guest object), which is the ``oid`` of that person's Fabric token.
+    """
+
+    principal = assignment.get("principal") or {}
+    kind = principal.get("type") or "User"
+    upn = (principal.get("userDetails") or {}).get("userPrincipalName")
+    return {
+        "object_id": str(principal.get("id") or assignment.get("id") or ""),
+        "type": kind,
+        "name": principal.get("displayName") or upn or principal.get("id"),
+        "upn": upn,
+        "role": assignment.get("role"),
+    }
+
+
 class FabricAdapter:
     """Interface of the Fabric side; replaced by a fake in tests and previews."""
 
@@ -288,6 +307,11 @@ class FabricAdapter:
 
     def list_workspaces(self) -> List[Dict[str, str]]:
         """Workspaces the current identity can access."""
+
+        raise NotImplementedError
+
+    def list_workspace_principals(self, workspace_id: str) -> List[Dict[str, Any]]:
+        """Principals with a role on a workspace (see :func:`workspace_principal`)."""
 
         raise NotImplementedError
 
@@ -550,6 +574,22 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             for response in responses
             for v in response.get("value", [])
             if v.get("id")
+        ]
+
+    def list_workspace_principals(self, workspace_id):
+        from sempy_labs._helper_functions import _base_api
+
+        responses = self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/roleAssignments",
+                uses_pagination=True,
+                client="fabric_sp",
+            )
+        )
+        return [
+            workspace_principal(v)
+            for response in responses
+            for v in response.get("value", [])
         ]
 
     def probe_admin_domains(self) -> None:

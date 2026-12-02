@@ -28,8 +28,12 @@ from sempy_labs.migration._purview_to_fabric._delegation import (
     CONTINUITY_STATUSES,
     TENANT_SCOPE,
     VISIBILITY_NOTICE,
+    assignee_key,
+    assignment_matches,
     assignment_of,
+    friendly_upn,
     op_scope,
+    principal_label,
     readiness_markdown as render_readiness,
     wave_summaries,
 )
@@ -553,11 +557,10 @@ function render({ model, el }) {
         const f = s.taskFilter;
         const all = planOps();
         const byId = Object.fromEntries(all.map((o) => [o.op_id, o]));
-        const same = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
         const visible = all.filter((o) => {
-            if (f.actor === "__mine" && !same(o.assigned_actor, t.me)) return false;
+            if (f.actor === "__mine" && !o.assigned_to_me) return false;
             if (f.actor === "__none" && (o.assigned_actor || o.assigned_scope)) return false;
-            if (f.actor && !f.actor.startsWith("__") && !same(o.assigned_actor, f.actor)) return false;
+            if (f.actor && !f.actor.startsWith("__") && o.assignee_key !== f.actor) return false;
             if (f.scope && o.scope !== f.scope && o.assigned_scope !== f.scope) return false;
             if (f.wave === "__none" ? !!o.wave : f.wave && o.wave !== f.wave) return false;
             return true;
@@ -570,18 +573,23 @@ function render({ model, el }) {
             (fresh.snapshot_id && !fresh.verified ? banner("", I.alert, `<strong>Source freshness unverified.</strong> Saved inventory from ${esc(fresh.inventoried_at)} by ${esc(fresh.inventoried_by)}. ${esc(fresh.detail)}`) : "") +
             (t.read_only ? banner("error", I.alert, esc(t.read_only)) : "");
         const filters = `<div class="slls-p2f-toolbar">
-            <select class="slls-p2f-input" style="width:auto" data-task-filter="actor" aria-label="Filter by assignee">${option("", "Everyone", f.actor)}${option("__mine", "Assigned to me", f.actor)}${option("__none", "Unassigned", f.actor)}${(t.actors || []).map((a) => option(a, a, f.actor)).join("")}</select>
+            <select class="slls-p2f-input" style="width:auto" data-task-filter="actor" aria-label="Filter by assignee">${option("", "Everyone", f.actor)}${option("__mine", "Assigned to me", f.actor)}${option("__none", "Unassigned", f.actor)}${(t.actors || []).map(([key, text]) => option(key, text, f.actor)).join("")}</select>
             <select class="slls-p2f-input" style="width:auto" data-task-filter="scope" aria-label="Filter by scope">${option("", "All scopes", f.scope)}${scopes.map(([id, name]) => option(id, name || id, f.scope)).join("")}</select>
             <select class="slls-p2f-input" style="width:auto" data-task-filter="wave" aria-label="Filter by wave">${option("", "All waves", f.wave)}${option("__none", "No wave", f.wave)}${waves.map((w) => option(w.wave, w.wave, f.wave)).join("")}</select>
             <label class="slls-p2f-check"><input type="checkbox" data-task-select-all ${visible.length && selected.length === visible.length ? "checked" : ""} ${busyAttr()}><span>Select all shown</span></label>
             <span class="slls-p2f-muted">${esc(visible.length)} of ${esc(all.length)} operation(s), ${esc(selected.length)} selected</span></div>`;
         const dis = selected.length ? busyAttr() : "disabled";
+        const people = t.people || [];
+        const personNote = (p) => p.type === "Group" ? "group: membership is not checked" : p.type && p.type !== "User" ? String(p.type).toLowerCase() : !p.can_update_state ? `${p.role || "no role"}: can read, cannot approve or run` : p.role || "";
+        const picked = people.find((p) => [p.value, p.upn, p.object_id].some((v) => v && String(v).toLowerCase() === String(s.org.actor || "").trim().toLowerCase()));
+        const pickHint = !String(s.org.actor || "").trim() ? "" : picked ? `<span class="slls-p2f-muted">${esc(personNote(picked))}</span>` : `<span class="slls-p2f-muted">Not in the people list: matched by name until that person connects.</span>`;
         const org = `<div class="slls-p2f-toolbar">
-            <input class="slls-p2f-input" style="width:14em" data-org="actor" placeholder="Assignee (e.g. ren@contoso.com)" aria-label="Assignee" value="${esc(s.org.actor)}">
+            <input class="slls-p2f-input" style="width:18em" data-org="actor" list="slls-p2f-people" placeholder="Assignee: type a name or email" aria-label="Assignee" autocomplete="off" value="${esc(s.org.actor)}"><datalist id="slls-p2f-people">${people.map((p) => `<option value="${esc(p.value)}" label="${esc(personNote(p))}">`).join("")}</datalist>
             <select class="slls-p2f-input" style="width:auto" data-org="scope" aria-label="Assigned scope">${option("", "No scope", s.org.scope || "")}${scopes.map(([id, name]) => option(id, name || id, s.org.scope || "")).join("")}</select>
             <button class="slls-p2f-btn" data-org-assign ${dis}>${I.users}<span>Assign</span></button>
             <input class="slls-p2f-input" style="width:9em" data-org="wave" list="slls-p2f-waves" placeholder="Wave name" aria-label="Wave" value="${esc(s.org.wave)}"><datalist id="slls-p2f-waves">${waves.map((w) => `<option value="${esc(w.wave)}">`).join("")}</datalist>
             <button class="slls-p2f-btn" data-org-wave ${dis}><span>Set wave</span></button></div>
+            ${pickHint || t.people_problem ? `<div class="slls-p2f-toolbar">${pickHint}${t.people_problem ? `<span class="slls-p2f-muted">${esc(t.people_problem)}</span>` : ""}</div>` : ""}
             <div class="slls-p2f-toolbar">
             <select class="slls-p2f-input" style="width:auto" data-org="level" aria-label="Priority">${option("", "Clear priority", s.org.level || "")}${["critical", "high", "medium", "low"].map((l) => option(l, l, s.org.level || "")).join("")}</select>
             <input class="slls-p2f-input" style="width:12em" data-org="rationale" placeholder="Rationale" aria-label="Rationale" value="${esc(s.org.rationale)}">
@@ -591,7 +599,7 @@ function render({ model, el }) {
         const rows = visible.map((o) => {
             const waits = (o.depends_on || []).map((d) => byId[d]).filter((d) => d && !["applied", "noop"].includes(d.status) && d.outcome !== "applied")
                 .map((d) => `<div class="slls-p2f-note warn">${esc(d.title)} (${esc(label(d.status))}${d.wave ? `, ${esc(d.wave)}` : ""})</div>`).join("");
-            const assigned = o.assigned_actor || o.assigned_scope ? `${esc(o.assigned_actor || "")}${o.assigned_scope ? `<div class="slls-p2f-muted">${esc(o.assigned_scope_name || o.assigned_scope)}</div>` : ""}` : pill("unassigned");
+            const assigned = o.assigned_actor || o.assigned_scope ? `${o.assigned_actor ? `<span title="${esc(o.assigned_upn || (o.assigned_principal ? "" : "Name only: bound to an identity when this person connects"))}">${esc(o.assigned_actor)}</span>` : ""}${o.assigned_scope ? `<div class="slls-p2f-muted">${esc(o.assigned_scope_name || o.assigned_scope)}</div>` : ""}` : pill("unassigned");
             return `<tr><td><input type="checkbox" data-task-select="${esc(o.op_id)}" ${s.taskSelect[o.op_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)}"></td>
                 <td><strong>${esc(KIND_LABEL[o.kind] || label(o.kind))}</strong><div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${esc(o.scope_name || o.scope)}</td><td>${assigned}</td>
                 <td style="white-space:nowrap">${o.wave ? esc(o.wave) : '<span class="slls-p2f-muted">&ndash;</span>'}</td><td>${pill(o.priority || "unknown", PRIORITY_CLASS[o.priority] || "")}${o.priority_note ? `<div class="slls-p2f-muted">${esc(o.priority_note)}</div>` : ""}</td>
@@ -847,7 +855,10 @@ function render({ model, el }) {
             return;
         }
         if (event.target.matches("[data-task-filter]")) { s.taskFilter[event.target.dataset.taskFilter] = event.target.value; drawTasks(); return; }
-        if (event.target.matches("select[data-org]")) { s.org = s.org || {}; s.org[event.target.dataset.org] = event.target.value; return; }        if (event.target.matches("[data-undo-select]")) {
+        if (event.target.matches("select[data-org]")) { s.org = s.org || {}; s.org[event.target.dataset.org] = event.target.value; return; }
+        // Show who was picked (role, group, or not in the list) once a value is chosen.
+        if (event.target.matches('input[data-org="actor"]')) { s.org = s.org || {}; s.org.actor = event.target.value; drawTasks(); return; }
+        if (event.target.matches("[data-undo-select]")) {
             s.undoSelect = s.undoSelect || {};
             s.undoSelect[event.target.dataset.undoSelect] = event.target.checked;
             drawHistory();
@@ -1031,6 +1042,11 @@ def _operation_rows(
                 "approval": approval,
                 "scope": op_scope(op),
                 "assigned_actor": assignment["actor"],
+                "assigned_principal": assignment["principal"],
+                "assignee_key": assignee_key(assignment),
+                "assigned_upn": friendly_upn(
+                    (assignment["principal"] or {}).get("upn")
+                ),
                 "assigned_scope": assignment["scope"],
                 "priority": (op.get("priority") or {}).get("level"),
                 "priority_note": "; ".join(
@@ -1160,8 +1176,36 @@ class MigrationController:
         self.execution_wave: Optional[str] = None
         self._scope_names: Dict[str, Optional[str]] = {}
         self._busy_depth = 0
+        self._people_cache: Optional[Dict[str, Any]] = None
 
     # -- helpers ------------------------------------------------------------
+    def _people(self) -> Dict[str, Any]:
+        """The assignable people of the migration workspace, read once per connection."""
+
+        if self._people_cache is None and self.session is not None:
+            self._people_cache = self.session.people()
+        return self._people_cache or {"people": [], "problem": None}
+
+    def _resolve_assignee(self, text: str) -> Optional[Dict[str, Any]]:
+        """The picked person for the text in the assignee box, if it names one."""
+
+        wanted = text.strip().casefold()
+        if not wanted:
+            return None
+        people = self._people()["people"]
+        for person in people:
+            values = (
+                principal_label(person),
+                person.get("upn"),
+                friendly_upn(person.get("upn")),
+                person.get("object_id"),
+            )
+            if any(v and str(v).casefold() == wanted for v in values):
+                return person
+        # A display name alone picks a person only when it is unambiguous.
+        named = [p for p in people if str(p.get("name") or "").casefold() == wanted]
+        return named[0] if len(named) == 1 else None
+
     def _status(self, message: str, kind: str = "info") -> None:
         self.widget.status = {"message": message, "kind": kind}
 
@@ -1290,6 +1334,7 @@ class MigrationController:
         if self.purview_provider is None and form.get("auth_mode") != "device_code":
             self.widget.device_code = {}
         self.session = None
+        self._people_cache = None
         self.session = self.session_factory(form)
         if form.get("auth_mode") in (None, "", "default", "device_code"):
             if self.purview_provider is not None:
@@ -1457,15 +1502,35 @@ class MigrationController:
         """Assignment, waves and priorities (FR-44, FR-52, FR-53)."""
 
         session = self._require_session()
+        identity = session._actor_identity()
+        actors: Dict[str, str] = {}
         for row in operations:
             row["scope_name"] = self._scope_name(row["scope"])
             row["assigned_scope_name"] = self._scope_name(row["assigned_scope"])
-        actors = sorted(
-            {r["assigned_actor"] for r in operations if r.get("assigned_actor")}
-        )
+            assignment = {
+                "actor": row.get("assigned_actor"),
+                "scope": row.get("assigned_scope"),
+                "principal": row.get("assigned_principal"),
+            }
+            row["assigned_to_me"] = assignment_matches(assignment, identity)
+            if row.get("assignee_key"):
+                actors.setdefault(row["assignee_key"], row["assigned_actor"] or "")
+        people = self._people()
         self.widget.tasks = {
             "me": session._actor_name(),
-            "actors": actors,
+            "actors": sorted(actors.items(), key=lambda kv: kv[1].casefold()),
+            "people": [
+                {
+                    "value": principal_label(p),
+                    "object_id": p["object_id"],
+                    "type": p.get("type"),
+                    "upn": friendly_upn(p.get("upn")),
+                    "role": p.get("role"),
+                    "can_update_state": p.get("can_update_state"),
+                }
+                for p in people["people"]
+            ],
+            "people_problem": people["problem"],
             "scopes": sorted(
                 {(r["scope"], r["scope_name"]) for r in operations},
                 key=lambda x: (x[0] != TENANT_SCOPE, str(x[1]).lower()),
@@ -1689,15 +1754,34 @@ class MigrationController:
             return
         field = data.get("field")
         if field == "assign":
+            text = (data.get("actor") or "").strip()
+            person = self._resolve_assignee(text)
             plan = session.assign(
                 op_ids,
-                actor=(data.get("actor") or "").strip() or None,
+                actor=None if person else (text or None),
                 scope=(data.get("scope") or "").strip() or None,
+                principal=person,
             )
-            done = "Assignment recorded"
+            done, note = "Assignment recorded", ""
+            if person and person.get("type") == "Group":
+                note = (
+                    " Group membership is not checked, so the work does not appear "
+                    "under 'Assigned to me' for its members."
+                )
+            elif person and not person.get("can_update_state"):
+                note = (
+                    f" {principal_label(person)} has the {person.get('role') or 'no'} role "
+                    "on the migration workspace: they can read the migration state but not "
+                    "save approvals or run the work."
+                )
+            elif text and person is None:
+                note = (
+                    f" '{text}' is not in the people list; it is matched by name until "
+                    "that person connects and is then bound to their identity."
+                )
         elif field == "wave":
             plan = session.set_wave(op_ids, (data.get("wave") or "").strip() or None)
-            done = "Wave recorded"
+            done, note = "Wave recorded", ""
         elif field == "priority":
             plan = session.set_priority(
                 op_ids,
@@ -1706,13 +1790,13 @@ class MigrationController:
                 evidence=(data.get("evidence") or "").strip() or None,
                 evidence_source=(data.get("evidence_source") or "").strip() or None,
             )
-            done = "Priority recorded"
+            done, note = "Priority recorded", ""
         else:
             return
         self._publish_plan(plan)
         self._status(
             f"{done} for {len(op_ids)} operation(s). It grants no access or approval; "
-            "affected approvals must be renewed.",
+            "affected approvals must be renewed." + note,
             "success",
         )
 
@@ -1938,7 +2022,11 @@ def purview_to_fabric(
 
     Work can be assigned to people or workspace scopes, grouped into
     separately approved waves and prioritized with the customer's rationale
-    and usage evidence. A colleague without Purview access can open the saved
+    and usage evidence. Assignees are picked from the people with a role on the
+    migration workspace and recorded by their Microsoft Entra tenant and object
+    ID, so a rename or a B2B guest address does not lose their work; a typed
+    name is bound to the person's identity when they connect. A colleague without
+    Purview access can open the saved
     migration, see their work and complete it; each person approves their own
     work in their own session, because a recorded approval or assignment never
     authorizes a change by itself. A retirement-readiness checklist lists

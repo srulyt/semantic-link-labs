@@ -1093,3 +1093,76 @@ def test_quiet_output_restores_stdout_when_threads_overlap():
         thread.join()
     # Overlapping exits in the other order than the entries still restore stdout.
     assert sys.stdout is original
+
+
+# People picker: Workspaces - List Workspace Role Assignments -------------------------------------
+def test_workspace_role_assignments_become_assignable_people(monkeypatch):
+    # Shapes as returned live (synthetic IDs); the guest's UPN is its #EXT# form.
+    adapter = _fabric_api(
+        monkeypatch,
+        {
+            f"/v1/workspaces/{WS}/roleAssignments": {
+                "value": [
+                    {
+                        "id": "aaaaaaaa-5555-0000-0000-000000000001",
+                        "principal": {
+                            "id": "aaaaaaaa-5555-0000-0000-000000000001",
+                            "displayName": "admin2",
+                            "type": "User",
+                            "userDetails": {
+                                "userPrincipalName": "admin2@contoso.onmicrosoft.com"
+                            },
+                        },
+                        "role": "Admin",
+                    },
+                    {
+                        "id": "aaaaaaaa-5555-0000-0000-000000000002",
+                        "principal": {
+                            "id": "aaaaaaaa-5555-0000-0000-000000000002",
+                            "displayName": "Sruly T",
+                            "type": "User",
+                            "userDetails": {
+                                "userPrincipalName": "sruly_fabrikam.com#EXT#@contoso.onmicrosoft.com"
+                            },
+                        },
+                        "role": "Contributor",
+                    },
+                    {
+                        "id": "aaaaaaaa-5555-0000-0000-000000000003",
+                        "principal": {
+                            "id": "aaaaaaaa-5555-0000-0000-000000000003",
+                            "displayName": "Migration team",
+                            "type": "Group",
+                            "groupDetails": {"groupType": "SecurityGroup"},
+                        },
+                        "role": "Member",
+                    },
+                    {
+                        "id": "aaaaaaaa-5555-0000-0000-000000000004",
+                        "principal": {
+                            "id": "aaaaaaaa-5555-0000-0000-000000000004",
+                            "displayName": "p2f-automation",
+                            "type": "ServicePrincipal",
+                            "servicePrincipalDetails": {"aadAppId": "app-1"},
+                        },
+                        "role": "Viewer",
+                    },
+                ]
+            }
+        },
+    )
+    from sempy_labs.migration._purview_to_fabric._delegation import principal_label
+
+    people = adapter.list_workspace_principals(WS)
+    assert [(p["object_id"][-1], p["type"], p["role"]) for p in people] == [
+        ("1", "User", "Admin"),
+        ("2", "User", "Contributor"),
+        ("3", "Group", "Member"),
+        ("4", "ServicePrincipal", "Viewer"),
+    ]
+    assert [principal_label(p) for p in people] == [
+        "admin2 (admin2@contoso.onmicrosoft.com)",
+        "Sruly T (sruly@fabrikam.com)",
+        "Migration team (group)",
+        "p2f-automation (service principal)",
+    ]

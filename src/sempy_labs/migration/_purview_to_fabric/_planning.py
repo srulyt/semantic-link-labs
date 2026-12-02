@@ -214,6 +214,12 @@ _GENERATION = re.compile(r"^gen(\d+)\|(.+)$")
 PRIORITY_LEVELS = ("critical", "high", "medium", "low")
 
 
+def assignee_subject(name: str) -> str:
+    """Decision subject that binds a name-only assignee to an Entra identity."""
+
+    return f"assignee|{name.strip().casefold()}"
+
+
 def organization_of(op: Dict[str, Any]) -> Dict[str, Any]:
     """The organizational facts an approval also covers (empty when none are set)."""
 
@@ -1554,6 +1560,20 @@ class Planner:
             return None
         return record
 
+    def _assignee_binding(self, assignment: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(assignment, dict):
+            principal = assignment.get("principal")
+            if isinstance(principal, dict) and principal.get("object_id"):
+                return None
+            name = assignment.get("actor")
+        else:
+            name = assignment
+        if not isinstance(name, str) or not name.strip():
+            return None
+        record = self.decisions.record(assignee_subject(name), "bind")
+        value = ((record or {}).get("destination") or {}).get("value")
+        return value if isinstance(value, dict) and value.get("object_id") else None
+
     def _apply_organization(self) -> None:
         """Attach the recorded assignment, wave and customer priority to each operation.
 
@@ -1568,6 +1588,12 @@ class Planner:
             op["assignment"] = (
                 assign["destination"]["value"] if assign else None
             ) or None
+            # A name-only assignee is matched by the identity it was bound to once
+            # that person connected; the binding is not part of the assignment, so
+            # it never voids an approval.
+            binding = self._assignee_binding(op["assignment"])
+            if binding:
+                op["assignee_binding"] = binding
             op["assignment_history"] = [
                 {
                     "value": (r.get("destination") or {}).get("value"),

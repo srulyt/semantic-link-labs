@@ -182,7 +182,9 @@ def test_tasks_tab_organizes_waves_and_runs_only_the_selected_wave():
         }
     )
     rows = {op["op_id"]: op for op in widget.plan["operations"]}
-    assert rows[domains[0]]["assigned_actor"] == "ren@contoso.com"
+    # Typed as an email of someone in the people list: picked by identity.
+    assert rows[domains[0]]["assigned_actor"] == "Ren (ren@contoso.com)"
+    assert rows[domains[0]]["assigned_principal"]["object_id"] == "oid-ren"
     assert rows[domains[0]]["priority"] == "critical"
     assert rows[domains[0]]["priority_note"] == "Finance"
     assert rows[domains[0]]["scope_name"] == "Tenant"
