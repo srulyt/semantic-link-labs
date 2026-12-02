@@ -3049,8 +3049,8 @@ function sllsKit(root, opt) {
   K.legend = (items) => `<div class="ui-legend">${items.map(([tone, label]) => `<span data-tone="${esc(K.tone(tone))}"><i></i>${esc(label)}</span>`).join("")}</div>`;
 
   K.countUp = (scope) => {
-    (scope || root).querySelectorAll("[data-count]").forEach((el) => {
-      const to = Number(el.dataset.count), key = (el.dataset.countKey || "") + ":" + to;
+    (scope || root).querySelectorAll("[data-count-up]").forEach((el) => {
+      const to = Number(el.dataset.countUp), key = (el.dataset.countKey || "") + ":" + to;
       if (!isFinite(to)) return;
       el.textContent = num(to);
       if (K.seen[key] || reduce() || to < 2 || typeof requestAnimationFrame !== "function") { K.seen[key] = 1; return; }

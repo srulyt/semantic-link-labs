@@ -125,6 +125,7 @@ def targets(
     (operations with their own decision), those already set and those skipped."""
 
     changes: List[Dict[str, Any]] = []
+    changed: List[str] = []
     exceptions, already, skipped = [], [], []
     action = rule["action"]
     for row in rows:
@@ -148,14 +149,22 @@ def targets(
             already.append(row["op_id"])
             continue
         changes.append(change)
+        changed.append(row["op_id"])
     return {
         "changes": changes,
         "count": len(changes),
+        # Exactly which operations it would change, so applying it can be refused when
+        # they are no longer those previewed, even with the same count.
+        "digest": change_digest(changed),
         "exceptions": len(exceptions),
         "already": len(already),
         "skipped": skipped[:20],
         "skipped_total": len(skipped),
     }
+
+
+def change_digest(op_ids: List[str]) -> str:
+    return contract.payload_hash(sorted(op_ids))
 
 
 def preview(rows, rule, ctx) -> Dict[str, Any]:
@@ -172,10 +181,12 @@ def apply_rule(
     expected: Optional[int] = None,
     record_rule: bool = True,
     suggested: Optional[Dict[str, Any]] = None,
+    expected_digest: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Record the rule (unless it exists) and its decisions in one plan revision.
 
-    Raises ``ValueError`` when ``expected`` (the previewed count) differs from what
+    Raises ``ValueError`` when ``expected`` (the previewed count) or
+    ``expected_digest`` (exactly which operations were previewed) differs from what
     it would change now, so a person always applies exactly what they saw.
     """
 
@@ -184,6 +195,11 @@ def apply_rule(
         raise ValueError(
             f"The rule now changes {found['count']:,} operation(s), not the "
             f"{int(expected):,} previewed; nothing was recorded. Preview it again."
+        )
+    if expected_digest is not None and expected_digest != found["digest"]:
+        raise ValueError(
+            "The rule now changes other operations than those previewed (the same "
+            "number, different operations); nothing was recorded. Preview it again."
         )
     decisions: List[Tuple[str, str, Any]] = []
     if record_rule:
@@ -250,9 +266,10 @@ def covered_by(
 ) -> Dict[str, Dict[str, int]]:
     """Mark rows set by an active rule (``row["rule"]``) and count each rule's reach."""
 
-    stats: Dict[str, Dict[str, int]] = {}
+    stats: Dict[str, Dict[str, Any]] = {}
     for rule in rules:
-        covers = exceptions = pending = 0
+        covers = exceptions = 0
+        pending: List[str] = []
         action = rule["action"]
         for row in rows:
             if not criteria_match(row, rule["criteria"]):
@@ -263,17 +280,24 @@ def covered_by(
                 continue
             record = ctx.decisions.record(change["subject"], change["aspect"])
             by_rule = ((record or {}).get("provenance") or {}).get("rule") or {}
-            if record is None:
-                pending += 1
-            elif by_rule.get("id") == rule["id"]:
+            if record is not None and by_rule.get("id") != rule["id"]:
+                exceptions += 1
+                continue
+            if record is not None:
                 covers += 1
                 row["rule"] = rule["name"]
-            else:
-                exceptions += 1
+                current = (record.get("destination") or {}).get("value")
+                if contract.canonical_json(current) == contract.canonical_json(
+                    change["value"]
+                ):
+                    continue
+            # As targets() would change it when the rule is applied again.
+            pending.append(row["op_id"])
         stats[rule["id"]] = {
             "covers": covers,
             "exceptions": exceptions,
-            "pending": pending,
+            "pending": len(pending),
+            "pending_digest": change_digest(pending),
         }
     return stats
 

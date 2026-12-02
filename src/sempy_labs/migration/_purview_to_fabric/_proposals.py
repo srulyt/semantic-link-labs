@@ -647,21 +647,6 @@ def apply_direct(
     }
 
 
-def _apply_rule_change(
-    session: Any, rule: Dict[str, Any], suggested: Optional[Dict[str, Any]]
-) -> Optional[Dict[str, Any]]:
-    """Record a rule and the decisions it makes on the current plan."""
-
-    from sempy_labs.migration._purview_to_fabric import _rules
-
-    plan = session.plan()
-    ctx = PlanContext(session, plan)
-    result = _rules.apply_rule(
-        session, _rules.rows_for(session, plan, ctx), rule, ctx, suggested=suggested
-    )
-    return result.get("plan")
-
-
 def propose(
     session: Any,
     changes: List[Any],
@@ -893,7 +878,7 @@ def accept_changes(
     decisions: List[Tuple[str, str, Any]] = []
     suggested: List[Dict[str, Any]] = []
     notes: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-    rule_changes: List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
+    rule_changes: List[Dict[str, Any]] = []
     accepted: Dict[str, Dict[str, Dict[str, Any]]] = {}
     keys: Dict[Tuple[str, str], int] = {}
     for _, change in found:
@@ -918,10 +903,20 @@ def accept_changes(
                 }
             )
             continue
+        if now["aspect"] == "rule":
+            # A rule is applied only after the person confirms its preview on the
+            # current plan (AC-73.7); it stays open until then.
+            rule_changes.append(
+                {
+                    "proposal_id": proposal["proposal_id"],
+                    "change_id": change["change_id"],
+                    "rule": now["value"],
+                    "suggested": _suggested_by(proposal, change, actor),
+                }
+            )
+            continue
         if now["aspect"] == "note":
             notes.append((proposal, now))
-        elif now["aspect"] == "rule":
-            rule_changes.append((proposal, change, now))
         else:
             for decision in _decisions_of(now):
                 decisions.append(decision)
@@ -957,21 +952,6 @@ def accept_changes(
             reason=note or "Accepted a suggested change.",
             suggested=suggested,
         )
-    for proposal, change, now in rule_changes:
-        plan = (
-            _apply_rule_change(
-                session,
-                now["value"],
-                {
-                    "proposal_id": proposal["proposal_id"],
-                    "change_id": change["change_id"],
-                    "author": proposal.get("author"),
-                    "provenance": proposal.get("provenance"),
-                    "accepted_by": actor,
-                },
-            )
-            or plan
-        )
     if accepted:
         _close_changes(session, accepted)
         session._event(
@@ -985,10 +965,56 @@ def accept_changes(
     return {
         "accepted": sum(len(v) for v in accepted.values()),
         "not_accepted": not_accepted,
+        # Suggested rules, still open: each is previewed and applied on confirmation.
+        "rules": rule_changes,
         "plan_revision": (plan or {}).get("revision"),
         # The revised plan, for the tool to show without planning again.
         "plan": plan,
     }
+
+
+def _suggested_by(
+    proposal: Dict[str, Any], change: Dict[str, Any], actor: Optional[str]
+) -> Dict[str, Any]:
+    return {
+        "proposal_id": proposal["proposal_id"],
+        "change_id": change["change_id"],
+        "author": proposal.get("author"),
+        "author_identity": proposal.get("author_identity"),
+        "provenance": proposal.get("provenance"),
+        "accepted_by": actor,
+    }
+
+
+def open_rule_change(session: Any, proposal_id: str, change_id: str) -> None:
+    """Raise ``ValueError`` unless the suggested rule still waits for review."""
+
+    _, missing = _selection(_refresh(session), [(proposal_id, change_id)])
+    if missing:
+        raise ValueError(f"The suggested rule was not applied: {missing[0]['reason']}")
+
+
+def close_accepted_rule(
+    session: Any, proposal_id: str, change_id: str, note: Optional[str] = None
+) -> None:
+    """Record that a suggested rule was accepted, after its preview was applied."""
+
+    actor, _ = _author(session)
+    _close_changes(
+        session,
+        {
+            proposal_id: {
+                change_id: {
+                    "status": contract.CHANGE_ACCEPTED,
+                    "decided_by": actor,
+                    "decided_at": contract.utc_now(),
+                    "decision_note": note,
+                }
+            }
+        },
+    )
+    session._event("suggestions_accepted", {"changes": 1, "proposals": [proposal_id]})
+    _save(session, "The review of the suggestions")
 
 
 def reject_changes(

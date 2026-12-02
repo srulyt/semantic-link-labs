@@ -2,6 +2,7 @@
 """Interactive Purview to Fabric migration tool (anywidget)."""
 
 import json
+import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 from uuid import UUID
@@ -510,7 +511,7 @@ function render({ model, el }) {
         const share = prog.of ? prog.done / prog.of : prog.total ? prog.current / prog.total : 0;
         const progress = busy && (prog.total || prog.phase) ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * Math.min(1, share))}%"></div></div><div class="slls-p2f-progress-label">${esc(prog.phase || "Reading")}${prog.phase && prog.phase !== "Reading" ? "" : where}${counter}${stepText} \u00b7 <span data-elapsed>${clock(Date.now() - (s.busySince || Date.now()))}</span></div></div>` : "";
         const conn = model.get("connection") || {};
-        const timeoutHint = conn.session_timeout_minutes ? ` This notebook's Spark session stops after ${esc(conn.session_timeout_minutes)} idle minutes between steps (change it from the session status at the bottom left of the notebook, or in Workspace settings \u2192 Data Engineering/Science \u2192 Spark settings \u2192 Jobs); an interrupted inventory continues where it stopped.` : " An interrupted inventory continues where it stopped.";
+        const timeoutHint = conn.session_timeout_minutes ? ` This notebook's Spark session stops after ${esc(conn.session_timeout_minutes)} idle minutes between steps (change it from the session status at the bottom left of the notebook, or in Workspace settings \u2192 Data Engineering/Science \u2192 Spark settings \u2192 Jobs); an interrupted inventory continues where it stopped.` : " A long inventory can outlast the notebook's Spark session idle timeout (change it from the session status at the bottom left of the notebook, or in Workspace settings \u2192 Data Engineering/Science \u2192 Spark settings \u2192 Jobs); an interrupted inventory continues where it stopped.";
         const agentNote = `<p class="slls-p2f-hint">${I.sync} ${AGENT_NOTE}</p>`;
         const cov = coverage();
         const vis = cov.visibility || {};
@@ -712,8 +713,8 @@ function render({ model, el }) {
     }
     function rulesHtml(dv) {
         const preview = dv.rule_preview;
-        const pv = preview ? banner("", I.workflow, `<strong>Rule '${esc(preview.rule.name)}'</strong> would record <strong>${esc(num(preview.count))}</strong> decision(s): ${esc(fmt(preview.rule.action))}, for operations matching ${esc(fmt(preview.rule.criteria))}. ${esc(num(preview.exceptions))} keep their own decision, ${esc(num(preview.already))} already have it${preview.skipped_total ? `, ${esc(num(preview.skipped_total))} do not accept it (${esc((preview.skipped[0] || {}).reason)})` : ""}. <button class="slls-p2f-btn primary" data-rule-save data-count="${esc(preview.count)}" ${busyAttr()}>Save the rule and record ${esc(num(preview.count))}</button> <button class="slls-p2f-btn" data-rule-cancel>Cancel</button>`) : "";
-        const list = (dv.rules || []).map((r) => `<span class="slls-p2f-rule" title="${esc(fmt(r.criteria))} → ${esc(fmt(r.action))}"><strong>${esc(r.name)}</strong> · covers ${esc(num(r.covers))}${r.exceptions ? ` · ${esc(num(r.exceptions))} exception(s)` : ""}${r.pending ? ` · <button class="slls-p2f-link" data-rule-apply="${esc(r.id)}" data-count="${esc(r.pending)}">apply to ${esc(num(r.pending))} new</button>` : ""} <button class="slls-p2f-caret" data-rule-remove="${esc(r.id)}" aria-label="Remove the rule ${esc(r.name)}" title="Remove the rule (its decisions stay)">×</button></span>`).join("");
+        const pv = preview ? banner("", I.workflow, `${preview.suggested ? `Suggested by ${esc(preview.suggested.author || "someone")}${((preview.suggested.provenance || {}).agent) ? ` via ${esc(preview.suggested.provenance.agent)}` : ""}. ` : ""}<strong>Rule '${esc(preview.rule.name)}'</strong> would record <strong>${esc(num(preview.count))}</strong> decision(s): ${esc(fmt(preview.rule.action))}, for operations matching ${esc(fmt(preview.rule.criteria))}. ${esc(num(preview.exceptions))} keep their own decision, ${esc(num(preview.already))} already have it${preview.skipped_total ? `, ${esc(num(preview.skipped_total))} do not accept it (${esc((preview.skipped[0] || {}).reason)})` : ""}. <button class="slls-p2f-btn primary" data-rule-save data-count="${esc(preview.count)}" data-digest="${esc(preview.digest)}" ${busyAttr()}>${preview.suggested ? "Accept the suggested rule and record" : "Save the rule and record"} ${esc(num(preview.count))}</button> <button class="slls-p2f-btn" data-rule-cancel>Cancel</button>`) : "";
+        const list = (dv.rules || []).map((r) => `<span class="slls-p2f-rule" title="${esc(fmt(r.criteria))} → ${esc(fmt(r.action))}"><strong>${esc(r.name)}</strong> · covers ${esc(num(r.covers))}${r.exceptions ? ` · ${esc(num(r.exceptions))} exception(s)` : ""}${r.pending ? ` · <button class="slls-p2f-link" data-rule-apply="${esc(r.id)}" data-count="${esc(r.pending)}" data-digest="${esc(r.pending_digest || "")}">apply to ${esc(num(r.pending))} new</button>` : ""} <button class="slls-p2f-caret" data-rule-remove="${esc(r.id)}" aria-label="Remove the rule ${esc(r.name)}" title="Remove the rule (its decisions stay)">×</button></span>`).join("");
         return pv + (list ? `<div class="slls-p2f-rules"><span class="slls-p2f-muted">Rules:</span>${list}</div>` : "");
     }
     function facetBar(dv) {
@@ -842,7 +843,8 @@ function render({ model, el }) {
         const dv = decideView();
         const q = (dv.params || {}).queue || "needs";
         let main;
-        if (q === "suggestions") main = suggestionsHtml();
+        // A suggested rule being accepted is previewed above the suggestions (AC-73.7).
+        if (q === "suggestions") main = (dv.rule_preview ? rulesHtml({ rule_preview: dv.rule_preview }) : "") + suggestionsHtml();
         else if (q === "matching") main = matchingHtml();
         else {
             const confirm = s.confirm ? banner("", I.alert, `${esc(s.confirm.text)} <button class="slls-p2f-btn primary" data-confirm ${busyAttr()}>Confirm</button> <button class="slls-p2f-btn" data-confirm-cancel>Cancel</button>`) : "";
@@ -1258,10 +1260,10 @@ function render({ model, el }) {
             return;
         }
         const ruleSave = event.target.closest("[data-rule-save]");
-        if (ruleSave) { dispatch("rule_save", { count: Number(ruleSave.dataset.count) }); return; }
+        if (ruleSave) { dispatch("rule_save", { count: Number(ruleSave.dataset.count), digest: ruleSave.dataset.digest }); return; }
         if (event.target.closest("[data-rule-cancel]")) { dispatch("rule_preview", {}); return; }
         const ruleApply = event.target.closest("[data-rule-apply]");
-        if (ruleApply) { dispatch("rule_save", { rule_id: ruleApply.dataset.ruleApply, count: Number(ruleApply.dataset.count) }); return; }
+        if (ruleApply) { dispatch("rule_save", { rule_id: ruleApply.dataset.ruleApply, count: Number(ruleApply.dataset.count), digest: ruleApply.dataset.digest }); return; }
         const ruleRemove = event.target.closest("[data-rule-remove]");
         if (ruleRemove) { dispatch("rule_remove", { rule_id: ruleRemove.dataset.ruleRemove }); return; }
         const viewOpen = event.target.closest("[data-view-open]");
@@ -1870,6 +1872,7 @@ _SEARCHED["suggestions"] = ("title", "rationale", "agent", "author", "proposal_t
 _OP_VIEWS = ("items", "ready", "tasks")
 MATCH_ATTENTION = ("candidate", "ambiguous", "unresolved")
 # Characters of CSV per synced message when a view is exported.
+# Export chunk budget, in bytes of the escaped JSON sent to the browser.
 EXPORT_CHUNK = 200_000
 # Bulk review changes whose operations Undo can still reopen.
 UNDO_KEPT = 20
@@ -1911,6 +1914,49 @@ def _decided_by(decision: Dict[str, Any], identity: Dict[str, Any]) -> bool:
         bool(name)
         and str(name).casefold() == str(identity.get("name") or "").casefold()
     )
+
+
+# Sign-in errors that mean Conditional Access blocks the device code flow (AC-01.7).
+_CONDITIONAL_ACCESS = re.compile(
+    r"AADSTS(5300\d|50005|530\d{3})|conditional access", re.IGNORECASE
+)
+
+
+def _export_chunks(text: str, budget: int) -> List[str]:
+    """Split CSV text into pieces whose JSON encoding stays within ``budget`` bytes.
+
+    The budget is measured as sent (escaped JSON; ``\\uXXXX`` is never smaller than
+    UTF-8), so non-ASCII names cannot push a chunk over the message limit (FR-78).
+    """
+
+    chunks: List[str] = []
+    current: List[str] = []
+    size = 0
+
+    def cost(piece: str) -> int:
+        return len(json.dumps(piece)) - 2
+
+    for line in text.splitlines(keepends=True):
+        pieces = [line]
+        if cost(line) > budget:
+            pieces, piece, used = [], "", 0
+            for char in line:
+                c = cost(char)
+                if used + c > budget:
+                    pieces.append(piece)
+                    piece, used = "", 0
+                piece, used = piece + char, used + c
+            pieces.append(piece)
+        for piece in pieces:
+            c = cost(piece)
+            if current and size + c > budget:
+                chunks.append("".join(current))
+                current, size = [], 0
+            current.append(piece)
+            size += c
+    if current:
+        chunks.append("".join(current))
+    return chunks or [""]
 
 
 def selection_digest(rows: Iterable[Dict[str, Any]]) -> str:
@@ -2267,6 +2313,9 @@ class MigrationController:
         result = accept_changes(session, items)
         self._publish_plan(result.get("plan"))
         refused = result["not_accepted"]
+        if result.get("rules"):
+            self._preview_suggested_rule(result, refused)
+            return
         self._status(
             f"Accepted {result['accepted']} suggestion(s) as your decisions"
             + (
@@ -2274,6 +2323,41 @@ class MigrationController:
                 if refused
                 else ". Affected approvals must be renewed; nothing has been changed in Fabric."
             ),
+            "error" if refused else "success",
+        )
+
+    def _preview_suggested_rule(
+        self, result: Dict[str, Any], refused: List[Dict[str, Any]]
+    ) -> None:
+        """Show a suggested rule as a preview on the current plan; it is applied only
+        when the person confirms that preview (AC-73.7)."""
+
+        from sempy_labs.migration._purview_to_fabric import _rules as rules
+
+        first = result["rules"][0]
+        self._rule_preview = {
+            "rule": first["rule"],
+            **rules.preview(self.rows, first["rule"], self._ctx),
+            "suggested": first["suggested"],
+        }
+        self._republish_annotations()
+        self._publish_view("groups")
+        more = len(result["rules"]) - 1
+        self._status(
+            (
+                f"Accepted {result['accepted']} suggestion(s) as your decisions. "
+                if result["accepted"]
+                else ""
+            )
+            + f"Check the preview of the suggested rule '{first['rule']['name']}' and "
+            "confirm it to apply it"
+            + (f"; {more} more suggested rule(s) stay open" if more else "")
+            + (
+                f"; {len(refused)} not accepted: {refused[0]['reason']}"
+                if refused
+                else ""
+            )
+            + ". Nothing has been changed in Fabric.",
             "error" if refused else "success",
         )
 
@@ -2644,7 +2728,14 @@ class MigrationController:
         self._publish_view("groups")
 
     def rule_save(self, data: Dict[str, Any]) -> None:
+        """Record exactly the previewed rule decisions (count and digest), or apply an
+        existing rule to its pending matches; a suggested rule is accepted here."""
+
         from sempy_labs.migration._purview_to_fabric import _rules as rules
+        from sempy_labs.migration._purview_to_fabric._proposals import (
+            close_accepted_rule,
+            open_rule_change,
+        )
 
         session = self._require_session()
         preview = getattr(self, "_rule_preview", None)
@@ -2656,7 +2747,12 @@ class MigrationController:
         if rule is None:
             self._status("Preview the rule first.", "error")
             return
+        suggested = None if existing else (preview or {}).get("suggested")
         try:
+            if suggested:
+                open_rule_change(
+                    session, suggested["proposal_id"], suggested["change_id"]
+                )
             result = rules.apply_rule(
                 session,
                 self.rows,
@@ -2664,12 +2760,19 @@ class MigrationController:
                 self._ctx,
                 expected=data.get("count"),
                 record_rule=existing is None,
+                suggested=suggested,
+                expected_digest=data.get("digest"),
             )
         except ValueError as exc:
             self._rule_preview = None
             self._publish_view("groups")
             self._status(str(exc), "error")
             return
+        if suggested:
+            close_accepted_rule(
+                session, suggested["proposal_id"], suggested["change_id"]
+            )
+            self._republish_annotations()
         self._rule_preview = None
         self._publish_plan(result.get("plan"))
         self._status(
@@ -3009,13 +3112,8 @@ class MigrationController:
             writer.writerow(
                 ["" if values.get(c) is None else values.get(c) for c in columns]
             )
-        text = buffer.getvalue()
         export_id = contract.new_id()
-        chunks = [
-            text[i : i + EXPORT_CHUNK] for i in range(0, len(text), EXPORT_CHUNK)
-        ] or [
-            ""
-        ]  # noqa: E203
+        chunks = _export_chunks(buffer.getvalue(), EXPORT_CHUNK)
         for index, chunk in enumerate(chunks):
             self.widget.export = {
                 "id": export_id,
@@ -3290,7 +3388,18 @@ class MigrationController:
                 "state": "failed",
                 "message": safe_detail(str(exc), 400),
             }
-            self._status("Purview sign-in did not complete.", "error")
+            self._status(
+                (
+                    (
+                        "Your organization blocks device code sign-in (Conditional Access). "
+                        "Use a service principal instead: choose 'Service principal (Key Vault)' "
+                        "and give the Key Vault and secret names."
+                    )
+                    if _CONDITIONAL_ACCESS.search(str(exc))
+                    else "Purview sign-in did not complete."
+                ),
+                "error",
+            )
             return
         self.purview_provider = provider
         # The code is no longer needed once used; only the state remains on screen.

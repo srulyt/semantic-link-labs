@@ -275,6 +275,11 @@ def test_large_estates_reach_the_browser_in_small_messages():
             }
         )
     controller.handle({"action": "detail", "op_id": ops[0]["op_id"]})
+    controller.handle({"action": "explore", "path": []})
+    controller.handle(
+        {"action": "explore", "path": [widget.explore["rows"][0]["name"]]}
+    )
+    controller.handle({"action": "mark_seen"})
     biggest = max(widget.sent, key=lambda s: s[1])
     assert biggest[1] <= _widget.PAGE_BYTES, biggest
     assert len(widget.view_groups["rows"]) <= 20
@@ -333,7 +338,24 @@ def test_a_rule_records_exactly_what_its_preview_showed_and_keeps_exceptions():
         }
     )
     preview = widget.decide["rule_preview"]
-    controller.handle({"action": "rule_save", "count": preview["count"]})
+    # Same count, other operations: refused by identity (AC-73.2, AC-79.4).
+    controller.handle(
+        {"action": "rule_save", "count": preview["count"], "digest": "other-ops"}
+    )
+    assert "different operations" in widget.status["message"]
+    assert widget.decide["rules"] == []
+    controller.handle(
+        {
+            "action": "rule_preview",
+            "scope": scope,
+            "name": "Mirrors use rule-conn",
+            "rule_action": action,
+        }
+    )
+    preview = widget.decide["rule_preview"]
+    controller.handle(
+        {"action": "rule_save", "count": preview["count"], "digest": preview["digest"]}
+    )
     assert f"recorded {preview['count']} decision(s)" in widget.status["message"]
     rule = widget.decide["rules"][0]
     assert rule["covers"] == preview["count"] and rule["pending"] == 0
@@ -388,8 +410,19 @@ def test_an_agent_can_propose_a_rule_that_a_person_accepts():
             "items": [f"{row['proposal_id']}|{row['change_id']}"],
         }
     )
+    # Accepting shows the rule's preview on the current plan; nothing applies yet (AC-73.7).
     waved = [r for r in controller.rows if r["kind"] == kind]
-    assert waved and all(r["wave"] == "Wave 1" for r in waved)
+    assert waved and not any(r.get("wave") == "Wave 1" for r in waved)
+    preview = widget.decide["rule_preview"]
+    assert preview["suggested"]["proposal_id"] == row["proposal_id"]
+    assert preview["count"] == len(waved)
+    assert widget.suggestions["open_total"] == 1
+    controller.handle(
+        {"action": "rule_save", "count": preview["count"], "digest": preview["digest"]}
+    )
+    waved = [r for r in controller.rows if r["kind"] == kind]
+    assert all(r["wave"] == "Wave 1" for r in waved)
+    assert widget.suggestions["open_total"] == 0
     rule_decision = next(
         d
         for d in session.state.records("decisions")
@@ -709,3 +742,31 @@ def test_undo_reopens_exactly_what_a_defer_of_all_matching_hid():
         {"action": "bulk", "op": "reopen", "selection": {"undo_key": "unknown"}}
     )
     assert "can no longer be undone" in widget.status["message"]
+
+
+def test_export_chunks_stay_within_the_message_budget_with_non_ascii_names():
+    text = "op_id,title\n" + "".join(
+        f"op{i},Données für Ünïcode ✓ {'é' * (i % 300)}\n" for i in range(2000)
+    )
+    text += "long," + "ü" * 5000 + "\n"
+    chunks = _widget._export_chunks(text, 4000)
+    assert "".join(chunks) == text and len(chunks) > 1
+    assert all(len(json.dumps(c)) <= 4000 + 2 for c in chunks)
+
+
+def test_a_conditional_access_block_points_to_the_service_principal():
+    controller, widget, *_ = _controller()
+
+    def blocked(tenant, prompt):
+        def provider():
+            raise RuntimeError(
+                "AADSTS53003: Access has been blocked by Conditional Access policies."
+            )
+
+        return provider
+
+    controller.device_code_provider = blocked
+    controller.handle({"action": "device_sign_in", "form": {}})
+    assert widget.device_code["state"] == "failed"
+    assert "Conditional Access" in widget.status["message"]
+    assert "service principal" in widget.status["message"]
