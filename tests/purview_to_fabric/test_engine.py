@@ -292,6 +292,110 @@ def test_interrupted_inventory_reopens_as_in_progress_with_completed_scopes():
     assert "interrupted" in coverage["visibility"]["statement"]
 
 
+def _keys_and_relationships(session, snapshot):
+    sid = snapshot["snapshot_id"]
+    return (
+        sorted(
+            o["object_key"]
+            for o in session.state.records("source_objects", snapshot_id=sid)
+        ),
+        sorted(
+            (r["from_key"], r["relation"], r["to_key"])
+            for r in session.state.records("relationships", snapshot_id=sid)
+        ),
+    )
+
+
+def _one_asset_per_read(session):
+    session.source.entity_batch_size = 1
+    session.source.read_workers = 1
+
+
+def test_an_interrupted_inventory_resumes_without_reading_saved_details_again():
+    """A notebook session stopped mid-inventory loses at most the last unsaved step."""
+
+    clean, _ = fakes.make_session()
+    clean.connect()
+    expected = _keys_and_relationships(clean, clean.inventory())
+    assets = len(fakes.datamap_entities()["entities"])
+
+    store = MemoryStateStore()
+    session, http = fakes.make_session(store=store)
+    _one_asset_per_read(session)
+    session.source.checkpoint_rows = 1  # save after every asset
+    session.connect()
+    reads = []
+    original = http.request
+
+    def stopped_after_three(method, url, **kwargs):
+        if "/entity/bulk" in url:
+            reads.append(url)
+            if len(reads) > 3:
+                raise KeyboardInterrupt  # the session stops here
+        return original(method, url, **kwargs)
+
+    http.request = stopped_after_three
+    with pytest.raises(KeyboardInterrupt):
+        session.inventory()
+    first = session.state.latest_snapshot()
+
+    resumed, resumed_http = fakes.make_session(store=store)
+    _one_asset_per_read(resumed)
+    resumed.connect()
+    waiting = resumed.interrupted_inventory()
+    assert waiting["snapshot_id"] == first["snapshot_id"]
+    assert (waiting["details_done"], waiting["details_total"]) == (3, assets)
+    snapshot = resumed.inventory()
+    assert snapshot["snapshot_id"] == first["snapshot_id"]
+    assert snapshot["status"] == contract.SNAPSHOT_COMPLETE
+    bulk = [c for c in resumed_http.calls if "/entity/bulk" in c["url"]]
+    assert len(bulk) == assets - 3  # saved details are not read again
+    assert _keys_and_relationships(resumed, snapshot) == expected
+    extraction = resumed.state.get(
+        "extractions", f"{snapshot['snapshot_id']}|data_map_assets"
+    )
+    assert extraction["status"] == contract.EXTRACTED
+    assert (
+        extraction["row_count"]
+        == clean.state.get(
+            "extractions",
+            f"{clean.state.latest_snapshot()['snapshot_id']}|data_map_assets",
+        )["row_count"]
+    )
+    assert [r["actor"] for r in snapshot["resumed"]] == ["adi@contoso.com"]
+    assert resumed.interrupted_inventory() is None
+
+
+def test_small_scopes_are_saved_together_and_progress_is_reported():
+    class CountingStore(MemoryStateStore):
+        saves = 0
+
+        def save(self, state):
+            CountingStore.saves += 1
+            super().save(state)
+
+    session, _ = fakes.make_session(store=CountingStore())
+    session.connect()
+    CountingStore.saves = 0
+    activity = []
+    session.inventory(activity=activity.append)
+    # The new snapshot and the finished inventory; the fast scopes in between are
+    # saved with them instead of one Delta write each.
+    assert CountingStore.saves == 2
+    phases = {(a.get("phase"), a.get("scope")) for a in activity}
+    assert ("Listing Data Map assets", "data_map_assets") in phases
+    assert ("Reading asset details", "data_map_assets") in phases
+    assert ("Listing glossary terms", "glossary_terms") in phases
+    details = [a for a in activity if a.get("phase") == "Reading asset details"]
+    assert details[-1]["done"] == details[-1]["total"] > 0
+    assert all(a["steps"] == 12 for a in activity if "steps" in a)
+
+    session.inventory_save_seconds = 0
+    CountingStore.saves = 0
+    session.inventory(resume=False)
+    assert CountingStore.saves == 2 + 12
+
+
 def test_asset_details_are_read_in_batches_without_losing_any():
     session, http = fakes.make_session()
     session.source.entity_batch_size = 4

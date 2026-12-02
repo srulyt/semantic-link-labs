@@ -1031,19 +1031,23 @@ def test_asset_types_are_not_shadowed_by_other_products_names(
 
 
 # Notebook output (demo finding: one status line per state write pushed the widget away)
-def test_state_writes_and_fabric_calls_print_nothing(monkeypatch, capsys):
+def test_state_writes_and_fabric_calls_print_nothing(monkeypatch, capsys, tmp_path):
+    """State rows are appended straight to each table path, resolved once per store
+    (seen live: resolving the lakehouse on every write cost 4-17 s per save)."""
+
     import sempy_labs._helper_functions as helpers
+    from deltalake import DeltaTable
     from sempy_labs.migration._purview_to_fabric import _contract as contract
     from sempy_labs.migration._purview_to_fabric._state import LakehouseStateStore
 
-    def noisy_save(**kwargs):
-        print(
-            f"The dataframe has been saved as the '{kwargs['delta_table_name']}' table"
-        )
+    def resolve(*_args, **_kwargs):
+        raise AssertionError("a state write must not resolve the lakehouse again")
 
-    monkeypatch.setattr(helpers, "save_as_delta_table", noisy_save)
+    monkeypatch.setattr(helpers, "resolve_workspace_name_and_id", resolve)
+    monkeypatch.setattr(helpers, "resolve_lakehouse_name_and_id", resolve)
+    monkeypatch.setattr(helpers, "_pure_python_notebook", lambda: True)
     store = object.__new__(LakehouseStateStore)
-    store.lakehouse_id, store.workspace_id = "lh", "ws"
+    store._path = lambda collection: str(tmp_path / f"purview_migration_{collection}")
     state = contract.MigrationState()
     state.put(
         "migration",
@@ -1056,6 +1060,14 @@ def test_state_writes_and_fabric_calls_print_nothing(monkeypatch, capsys):
         ),
     )
     store.save(state)
+    store.save(state)  # nothing pending: nothing written
+    table = DeltaTable(str(tmp_path / "purview_migration_migration"))
+    assert table.version() == 0
+    rows = table.to_pyarrow_table().to_pylist()
+    assert [r["record_id"] for r in rows] == [state.migration["record_id"]]
+    assert rows[0]["revision"] == 1 and str(table.schema().fields[2].type) == (
+        'PrimitiveType("long")'
+    )
 
     def noisy_call():
         print("Tags applied to the item")

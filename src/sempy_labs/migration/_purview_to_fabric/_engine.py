@@ -169,6 +169,9 @@ class MigrationSession:
         self.label_calls: List[float] = []
         self.persistence_error: Optional[str] = None
         self.source_available = True
+        # During an inventory, small scopes are saved together at most this often.
+        self.inventory_save_seconds = 30.0
+        self._last_inventory_save = 0.0
         # approval_id -> {op_id: fingerprint} of approvals given in this session.
         self._own_approvals: Dict[str, Dict[str, str]] = {}
 
@@ -443,47 +446,107 @@ class MigrationSession:
     # ------------------------------------------------------------------
     # FR-04 / FR-05 Inventory
     # ------------------------------------------------------------------
-    def inventory(self, progress: Optional[ProgressCallback] = None) -> Dict[str, Any]:
+    def inventory(
+        self,
+        progress: Optional[ProgressCallback] = None,
+        activity: Optional[Callable[[Dict[str, Any]], None]] = None,
+        resume: bool = True,
+    ) -> Dict[str, Any]:
         """Inventory accessible Purview metadata into a new snapshot.
 
-        Progress is checkpointed after every entity, so an interrupted
+        Progress is checkpointed after every entity, and the asset details of the
+        Data Map are saved in steps while they are read, so an interrupted
         inventory reopens as an in-progress snapshot whose completed scopes are
-        distinguishable from a completed snapshot (AC-04.3).
+        distinguishable from a completed snapshot (AC-04.3). With ``resume`` (the
+        default) the next inventory continues that snapshot: completed scopes and
+        saved asset details are not read again.
+
+        ``activity(detail)`` receives what is being done right now: ``phase``,
+        ``done``, ``total`` (None while unknown), ``unit``, ``scope`` and
+        ``step``/``steps``, plus ``resumed`` (asset details already saved).
         """
 
         state = self._require_connected()
         self._require_source("An inventory")
         migration_id = state.migration["migration_id"]
         previous = state.latest_snapshot(completed_only=True)
-        snapshot = state.put(
-            "snapshots",
-            contract.make_snapshot(
-                migration_id,
-                self._actor_name(),
-                {
-                    "purview_account": self.purview_account,
-                    "experiences": {
-                        k: v.get("state") for k, v in self.source.experiences.items()
-                    },
-                },
-            ),
-        )
-        snapshot_id = snapshot["snapshot_id"]
-        self.store.save(state)
+        latest = state.latest_snapshot()
+
+        def report(**detail):
+            if activity is not None:
+                activity(detail)
 
         entities = self.source.entities()
         total = len(entities)
-        redactions = 0
-        for index, (entity, experience, extractor) in enumerate(entities):
-            if progress is not None:
-                progress(index, total, entity)
-            result = self.source.run(entity, experience, extractor)
-            redactions += result.redactions
-            self._record_extraction(state, snapshot_id, result)
-            self.store.save(state)
+        done: Dict[str, Dict[str, Any]] = {}
+        in_progress: Optional[Dict[str, Any]] = None
+        if (
+            resume
+            and latest is not None
+            and latest.get("status") == contract.SNAPSHOT_IN_PROGRESS
+        ):
+            snapshot = latest
+            snapshot_id = snapshot["snapshot_id"]
+            for record in state.records("extractions", snapshot_id=snapshot_id):
+                if record.get("status") == contract.EXTRACTION_IN_PROGRESS:
+                    in_progress = record
+                else:
+                    done[record["entity"]] = record
+            self._restore_source(state, snapshot_id, done, in_progress)
+            snapshot = state.update(
+                "snapshots",
+                snapshot_id,
+                resumed=list(snapshot.get("resumed") or [])
+                + [{"at": contract.utc_now(), "actor": self._actor_name()}],
+            )
+            self._event(
+                "inventory_resumed",
+                {
+                    "snapshot_id": snapshot_id,
+                    "scopes_done": sorted(done),
+                    "saved_details": len(self.source.resume_ids),
+                },
+            )
+        else:
+            snapshot = state.put(
+                "snapshots",
+                contract.make_snapshot(
+                    migration_id,
+                    self._actor_name(),
+                    {
+                        "purview_account": self.purview_account,
+                        "experiences": {
+                            k: v.get("state")
+                            for k, v in self.source.experiences.items()
+                        },
+                    },
+                ),
+            )
+            snapshot_id = snapshot["snapshot_id"]
+        report(
+            phase="Saving the new snapshot",
+            scope=None,
+            step=len(done),
+            steps=total,
+            resumed=len(self.source.resume_ids),
+            scopes_done=len(done),
+        )
+        self.store.save(state)
+        self._last_inventory_save = time.monotonic()
+
+        try:
+            self._read_scopes(state, snapshot_id, entities, done, progress, report)
+        except BaseException:
+            # Interrupted or failed: keep what was read, so the next inventory resumes.
+            try:
+                self.store.save(state)
+            except Exception:
+                pass
+            raise
         for result in self.source.not_extracted():
             self._record_extraction(state, snapshot_id, result)
 
+        report(phase="Summarizing", scope=None, step=total, steps=total)
         extractions = state.records("extractions", snapshot_id=snapshot_id)
         objects = state.records("source_objects", snapshot_id=snapshot_id)
         complete = all(
@@ -506,7 +569,7 @@ class MigrationSession:
             relationship_count=len(
                 state.records("relationships", snapshot_id=snapshot_id)
             ),
-            redactions=redactions,
+            redactions=sum(int(e.get("redactions") or 0) for e in extractions),
             source_revision=contract.payload_hash(
                 sorted((o["object_key"], o["payload_hash"]) for o in objects)
             ),
@@ -521,8 +584,126 @@ class MigrationSession:
             progress(total, total, "done")
         return snapshot
 
+    def _read_scopes(self, state, snapshot_id, entities, done, progress, report):
+        total = len(entities)
+        for index, (entity, experience, extractor) in enumerate(entities):
+            if entity in done:
+                continue
+            if progress is not None:
+                progress(index, total, entity)
+            report(phase="Reading", scope=entity, step=index, steps=total)
+
+            def scope_activity(detail, entity=entity, index=index):
+                report(scope=entity, step=index, steps=total, **detail)
+
+            self.source.activity = scope_activity
+            self.source.checkpoint = lambda batch, n, of: self._checkpoint(
+                state, snapshot_id, batch, n, of
+            )
+            try:
+                result = self.source.run(entity, experience, extractor)
+            finally:
+                self.source.activity = None
+                self.source.checkpoint = None
+            self._record_extraction(state, snapshot_id, result)
+            # Scopes are saved as they finish, small ones together: each Delta write
+            # costs seconds, while a small scope reads in well under one (seen live).
+            if (
+                result.saved
+                or time.monotonic() - self._last_inventory_save
+                >= self.inventory_save_seconds
+            ):
+                report(phase="Saving", scope=entity, step=index + 1, steps=total)
+                self.store.save(state)
+                self._last_inventory_save = time.monotonic()
+
+    def interrupted_inventory(self) -> Optional[Dict[str, Any]]:
+        """The in-progress snapshot an inventory would resume, with what it has saved."""
+
+        state = self._require_connected()
+        latest = state.latest_snapshot()
+        if latest is None or latest.get("status") != contract.SNAPSHOT_IN_PROGRESS:
+            return None
+        sid = latest["snapshot_id"]
+        extractions = state.records("extractions", snapshot_id=sid)
+        partial = [
+            e for e in extractions if e.get("status") == contract.EXTRACTION_IN_PROGRESS
+        ]
+        return {
+            "snapshot_id": sid,
+            "started_at": latest.get("started_at"),
+            "actor": latest.get("actor"),
+            "scopes_done": sum(
+                1
+                for e in extractions
+                if e.get("status") != contract.EXTRACTION_IN_PROGRESS
+            ),
+            "scopes": len(self.source.entities()),
+            "details_done": (
+                (partial[0].get("progress") or {}).get("done") if partial else None
+            ),
+            "details_total": (
+                (partial[0].get("progress") or {}).get("total") if partial else None
+            ),
+        }
+
+    def _restore_source(self, state, snapshot_id, done, in_progress) -> None:
+        """Give the source what an interrupted inventory already read."""
+
+        objects = state.records("source_objects", snapshot_id=snapshot_id)
+        data_assets = None
+        if "data_assets" in done:
+            data_assets = [
+                o["source_id"] for o in objects if o["object_type"] == "data_asset"
+            ]
+        used = {
+            r["to_key"].split(":", 2)[-1]
+            for r in state.records("relationships", snapshot_id=snapshot_id)
+            if r.get("relation") == "classified_as"
+        }
+        resume_ids: List[str] = []
+        if in_progress is not None:
+            resume_ids = [
+                str(o["source_id"])
+                for o in objects
+                if o.get("experience") == in_progress.get("experience")
+            ]
+        self.source.restore(
+            {entity: record.get("status") for entity, record in done.items()},
+            data_assets,
+            used,
+            resume_ids,
+        )
+
+    def _checkpoint(
+        self, state, snapshot_id: str, batch: ExtractionResult, n: int, of: int
+    ) -> None:
+        """Save details read so far, marking their scope as in progress."""
+
+        self._record_rows(state, snapshot_id, batch)
+        record_id = f"{snapshot_id}|{batch.entity}"
+        current = state.get("extractions", record_id) or {}
+        saved = int(current.get("row_count") or 0) + len(batch.objects)
+        state.put(
+            "extractions",
+            dict(
+                contract.make_extraction(
+                    snapshot_id,
+                    batch.entity,
+                    batch.experience,
+                    contract.EXTRACTION_IN_PROGRESS,
+                    row_count=saved,
+                    detail=f"In progress: {n} of {of} asset details read.",
+                ),
+                progress={"done": n, "total": of},
+                redactions=int(current.get("redactions") or 0) + batch.redactions,
+            ),
+        )
+        self.store.save(state)
+        self._last_inventory_save = time.monotonic()
+
     @staticmethod
-    def _record_extraction(
+    def _record_rows(
         state: contract.MigrationState, snapshot_id: str, result: ExtractionResult
     ) -> None:
         for obj in result.objects:
@@ -562,17 +743,31 @@ class MigrationSession:
                     rel.properties,
                 ),
             )
+
+    @classmethod
+    def _record_extraction(
+        cls,
+        state: contract.MigrationState,
+        snapshot_id: str,
+        result: ExtractionResult,
+    ) -> None:
+        cls._record_rows(state, snapshot_id, result)
+        current = state.get("extractions", f"{snapshot_id}|{result.entity}") or {}
         state.put(
             "extractions",
-            contract.make_extraction(
-                snapshot_id,
-                result.entity,
-                result.experience,
-                result.status,
-                row_count=len(result.objects) or len(result.relationships),
-                pages=result.pages,
-                error_class=result.error_class,
-                detail=result.detail,
+            dict(
+                contract.make_extraction(
+                    snapshot_id,
+                    result.entity,
+                    result.experience,
+                    result.status,
+                    row_count=(len(result.objects) + result.saved)
+                    or (len(result.relationships) + result.saved_relationships),
+                    pages=result.pages,
+                    error_class=result.error_class,
+                    detail=result.detail,
+                ),
+                redactions=int(current.get("redactions") or 0) + result.redactions,
             ),
         )
 

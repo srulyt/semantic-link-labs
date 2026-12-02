@@ -8,8 +8,9 @@ Payloads are preserved as received, minus secret values (FR-05, FR-36).
 """
 
 import re
+import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from sempy_labs.migration._purview_to_fabric._contract import (
     DENIED,
@@ -111,6 +112,10 @@ class ExtractionResult:
     error_class: Optional[str] = None
     detail: Optional[str] = None
     redactions: int = 0
+    # Objects and relationships already handed to ``PurviewSource.checkpoint`` (or
+    # saved by an interrupted inventory); they are no longer in the lists above.
+    saved: int = 0
+    saved_relationships: int = 0
 
 
 def _status_for(items: list, problems: List[str], page: Optional[PageResult]) -> str:
@@ -318,6 +323,17 @@ class PurviewSource:
         self.statuses: Dict[str, str] = {}
         # Classification names used by the inventoried assets and columns.
         self._used_classifications: set = set()
+        # ``activity(detail)`` receives progress while a scope is read: ``phase``,
+        # ``done`` and ``total`` (None while unknown) and ``unit``.
+        self.activity: Optional[Callable[[Dict[str, Any]], None]] = None
+        # ``checkpoint(batch, done, total)`` receives the asset details read so far
+        # (already redacted) so they can be saved before the scope finishes; an
+        # interrupted inventory then resumes instead of starting again.
+        self.checkpoint: Optional[Callable[["ExtractionResult", int, int], None]] = None
+        self.checkpoint_seconds = 120.0
+        self.checkpoint_rows = 25000
+        # Asset and column IDs already saved by an interrupted inventory.
+        self.resume_ids: set = set()
 
     # -- endpoints ----------------------------------------------------------
     def _dm(self, path: str) -> str:
@@ -403,6 +419,7 @@ class PurviewSource:
         self.statuses = {}
         self._uc_data_asset_ids = None
         self._used_classifications = set()
+        self.resume_ids = set()
         return [
             ("data_map_assets", DATA_MAP, self.extract_datamap_assets),
             ("data_map_glossary", DATA_MAP, self.extract_datamap_glossary),
@@ -422,6 +439,32 @@ class PurviewSource:
             ("objectives", UNIFIED_CATALOG, self.extract_objectives),
         ]
 
+    def restore(
+        self,
+        statuses: Dict[str, str],
+        data_asset_ids: Optional[List[str]],
+        used_classifications: Iterable[str],
+        resume_ids: Iterable[str],
+    ) -> None:
+        """Continue an interrupted inventory: what earlier scopes already read.
+
+        Call after :meth:`entities`. Later scopes depend on earlier ones (the
+        relationships of the data assets, the classifications the assets use).
+        """
+
+        self.statuses.update(statuses)
+        if data_asset_ids is not None:
+            self._uc_data_asset_ids = list(data_asset_ids)
+        self._used_classifications.update(used_classifications)
+        self.resume_ids = set(resume_ids)
+
+    def _report(self, phase: str, done: int, total: Optional[int], unit: str) -> None:
+        if self.activity is not None:
+            self.activity({"phase": phase, "done": done, "total": total, "unit": unit})
+
+    def _pages(self, phase: str) -> Callable[[int, int], None]:
+        return lambda pages, items: self._report(phase, items, None, "results")
+
     def run(
         self, entity: str, experience: str, extractor: Callable
     ) -> ExtractionResult:
@@ -429,7 +472,7 @@ class PurviewSource:
 
         result = self._run(entity, experience, extractor)
         self.statuses[entity] = result.status
-        result.redactions = _redact_result(result)
+        result.redactions += _redact_result(result)
         return result
 
     def _run(
@@ -463,16 +506,27 @@ class PurviewSource:
 
     # -- Data Map -------------------------------------------------------------
     def extract_datamap_assets(self) -> ExtractionResult:
-        """Search + batched ``/entity/bulk`` hydration, keeping referenced columns."""
+        """Search + batched ``/entity/bulk`` hydration, keeping referenced columns.
+
+        Details are handed to :attr:`checkpoint` every :attr:`checkpoint_seconds`
+        or :attr:`checkpoint_rows` objects, and assets in :attr:`resume_ids` (saved
+        by an interrupted inventory) are not read again.
+        """
 
         entity, experience = "data_map_assets", DATA_MAP
         page = paginate_search_datamap(
-            self.client, self._dm("/search/query"), DATAMAP_API_VERSION, self.page_size
+            self.client,
+            self._dm("/search/query"),
+            DATAMAP_API_VERSION,
+            self.page_size,
+            on_page=self._pages("Listing Data Map assets"),
         )
         hits, problems = validated_items(page.items, ("id",), "search hit")
         # Glossary terms are also search results; they are inventoried (with their
         # glossary and categories) by the glossary scope, so they are counted once.
-        guids = [hit["id"] for hit in hits if not _is_glossary_hit(hit)]
+        listed = [hit["id"] for hit in hits if not _is_glossary_hit(hit)]
+        done_before = self.resume_ids & set(listed)
+        guids = [guid for guid in listed if guid not in done_before]
         size, total = self.entity_batch_size, len(guids)
         chunks = [
             guids[start:end]
@@ -494,9 +548,14 @@ class PurviewSource:
             return entities, referred
 
         result = ExtractionResult(entity, experience, EXTRACTED, pages=page.pages)
-        seen: set = set()
+        result.saved = len(self.resume_ids)
+        seen: set = set(self.resume_ids)
         failures: List[Exception] = []
-        for _, ok, value in parallel_map(hydrate, chunks, self.read_workers):
+        done, overall = len(done_before), len(listed)
+        last = time.monotonic()
+        self._report("Reading asset details", done, overall, "assets")
+        for chunk, ok, value in parallel_map(hydrate, chunks, self.read_workers):
+            done += len(chunk)
             if not ok:
                 if isinstance(value, (ApiError, ContractError)):
                     failures.append(value)
@@ -505,14 +564,43 @@ class PurviewSource:
             entities, referred = value
             for item in entities:
                 self._add_atlas_entity(result, item, referred, seen)
-        if failures and not result.objects:
+            if self.checkpoint is not None and (
+                len(result.objects) >= self.checkpoint_rows
+                or time.monotonic() - last >= self.checkpoint_seconds
+            ):
+                self._flush(result, done, overall)
+                last = time.monotonic()
+            self._report("Reading asset details", done, overall, "assets")
+        if failures and not (result.objects or result.saved):
             return _failure(entity, experience, failures[0])
         if failures:
             problems.append(f"{len(failures)} of {len(chunks)} detail batch(es) failed")
             result.error_class = getattr(failures[0], "error_class", "CONTRACT")
-        result.status = _status_for(result.objects, problems, page)
+        result.status = _status_for(
+            result.objects or ([None] if result.saved else []), problems, page
+        )
         result.detail = "; ".join(problems) or None
         return result
+
+    def _flush(self, result: ExtractionResult, done: int, total: int) -> None:
+        """Hand the objects read so far to :attr:`checkpoint` (redacted first)."""
+
+        if not (result.objects or result.relationships):
+            return
+        batch = ExtractionResult(
+            result.entity,
+            result.experience,
+            result.status,
+            objects=result.objects,
+            relationships=result.relationships,
+        )
+        batch.redactions = _redact_result(batch)
+        self._report("Saving progress", done, total, "assets")
+        self.checkpoint(batch, done, total)
+        result.redactions += batch.redactions
+        result.saved += len(batch.objects)
+        result.saved_relationships += len(batch.relationships)
+        result.objects, result.relationships = [], []
 
     def _add_atlas_entity(self, result, item, referred, seen) -> None:
         guid = item.get("guid")
@@ -794,6 +882,7 @@ class PurviewSource:
             page_size=100,
             extra_params=extra_params,
             family=family,
+            on_page=self._pages(f"Listing {entity.replace('_', ' ')}"),
         )
         items, problems = validated_items(page.items, ("id",), object_type)
         result = ExtractionResult(entity, UNIFIED_CATALOG, EXTRACTED, pages=page.pages)
@@ -919,7 +1008,7 @@ class PurviewSource:
         }
         jobs = [(asset_id, kind) for asset_id in asset_ids for kind in kinds]
 
-        def read(job):
+        def read_one(job):
             asset_id, kind = job
             url = self._uc(f"/dataAssets/{asset_id}/relationships")
             payload = self.client.get(
@@ -937,7 +1026,15 @@ class PurviewSource:
 
         result = ExtractionResult(entity, UNIFIED_CATALOG, EXTRACTED, pages=len(jobs))
         failures: List[Exception] = []
-        for (asset_id, kind), ok, value in parallel_map(read, jobs, self.read_workers):
+        read = 0
+        for (asset_id, kind), ok, value in parallel_map(
+            read_one, jobs, self.read_workers
+        ):
+            read += 1
+            if read % 50 == 0 or read == len(jobs):
+                self._report(
+                    "Reading data asset relationships", read, len(jobs), "reads"
+                )
             if not ok:
                 if isinstance(value, ApiError) and value.status == 404:
                     continue  # the asset is gone since the list was read

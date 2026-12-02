@@ -448,6 +448,7 @@ def paginate_skip_top(
     page_size: int = 100,
     extra_params: Optional[Dict[str, Any]] = None,
     family: str = "uc_list",
+    on_page: Optional[Callable[[int, int], None]] = None,
 ) -> PageResult:
     """Unified Catalog lists: ``skip`` + ``top``, switching to ``nextLink`` if offered."""
 
@@ -463,6 +464,8 @@ def paginate_skip_top(
         link = next_link_of(payload, url, "Unified Catalog list")
         pages += 1
         items.extend(batch)
+        if on_page is not None:
+            on_page(pages, len(items))
         if link:
             rest = paginate_next_link(client, link, family, origin=url)
             return PageResult(
@@ -531,9 +534,16 @@ def paginate_values_skip_token(
 
 
 def paginate_search_datamap(
-    client: PurviewClient, url: str, api_version: str, page_size: int = 1000
+    client: PurviewClient,
+    url: str,
+    api_version: str,
+    page_size: int = 1000,
+    on_page: Optional[Callable[[int, int], None]] = None,
 ) -> PageResult:
-    """Data Map ``search/query``: POST with ``continuationToken`` in body and response."""
+    """Data Map ``search/query``: POST with ``continuationToken`` in body and response.
+
+    ``on_page(pages, items)`` is called after every page (progress reporting).
+    """
 
     items: List[Any] = []
     pages, token, seen = 0, None, set()
@@ -550,6 +560,8 @@ def paginate_search_datamap(
         batch = collection_of(payload, "value", "Data Map search/query")
         pages += 1
         items.extend(batch)
+        if on_page is not None:
+            on_page(pages, len(items))
         token = payload.get("continuationToken") or None
         if not batch or not token:
             return PageResult(items, pages, "search_continuation")

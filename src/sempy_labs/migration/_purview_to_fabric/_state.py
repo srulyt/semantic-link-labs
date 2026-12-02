@@ -2,8 +2,9 @@
 
 All stores persist the same versioned contract (``_contract``):
 
-* :class:`LakehouseStateStore` - Delta tables in a Fabric lakehouse, written
-  with :func:`sempy_labs._helper_functions.save_as_delta_table`. Rows are only
+* :class:`LakehouseStateStore` - Delta tables in a Fabric lakehouse (Spark in a
+  PySpark notebook, ``deltalake`` in a Python notebook, as
+  :func:`sempy_labs._helper_functions.save_as_delta_table` does). Rows are only
   ever appended, so every revision of every record stays in the history.
 * :class:`JsonFileStateStore` - one JSON document per migration in a local
   folder, for running outside Fabric. Superseded revisions are kept in the
@@ -702,10 +703,51 @@ class LakehouseStateStore(StateStore):
         check_document(document)
         return MigrationState(document)
 
-    def save(self, state: MigrationState) -> None:
-        import pandas as pd
-        from sempy_labs._helper_functions import save_as_delta_table
+    def _append(self, collection: str, rows: List[Dict[str, Any]]) -> None:
+        """Append rows to a collection's Delta table.
 
+        Written straight to the table path resolved once per store: the general
+        ``save_as_delta_table`` resolves the workspace and lakehouse again on every
+        call (seen live: 4-17 s per small write, two thirds of an inventory's
+        saving time).
+        """
+
+        import pandas as pd
+        from sempy_labs._helper_functions import _pure_python_notebook
+
+        frame = pd.DataFrame(rows, columns=list(_ROW_SCHEMA))
+        path = self._path(collection)
+        if _pure_python_notebook():
+            import pyarrow as pa
+            from deltalake import write_deltalake
+
+            schema = pa.schema(
+                [
+                    (name, pa.int64() if kind == "long" else pa.string())
+                    for name, kind in _ROW_SCHEMA.items()
+                ]
+            )
+            write_deltalake(
+                path,
+                pa.Table.from_pandas(frame, schema=schema, preserve_index=False),
+                mode="append",
+            )
+            return
+        from pyspark.sql.types import LongType, StringType, StructField, StructType
+        from sempy_labs._helper_functions import _create_spark_session
+
+        schema = StructType(
+            [
+                StructField(name, LongType() if kind == "long" else StringType(), True)
+                for name, kind in _ROW_SCHEMA.items()
+            ]
+        )
+        spark = _create_spark_session()
+        spark.createDataFrame(frame, schema).write.mode("append").format("delta").save(
+            path
+        )
+
+    def save(self, state: MigrationState) -> None:
         migration = state.migration
         if migration is None:
             raise ValueError(
@@ -727,12 +769,5 @@ class LakehouseStateStore(StateStore):
                 for record in records
             ]
             with quiet_output():
-                save_as_delta_table(
-                    dataframe=pd.DataFrame(rows, columns=list(_ROW_SCHEMA)),
-                    delta_table_name=table_name(collection),
-                    write_mode="append",
-                    schema=_ROW_SCHEMA,
-                    lakehouse=self.lakehouse_id,
-                    workspace=self.workspace_id,
-                )
+                self._append(collection, rows)
         state.mark_saved()

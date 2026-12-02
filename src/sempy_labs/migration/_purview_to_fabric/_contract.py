@@ -75,6 +75,8 @@ EXTRACTION_FAILED = "failed"
 NOT_PRESENT = "not_present"
 NOT_EXTRACTED = "not_extracted"
 SKIPPED = "skipped"
+# A scope whose details are being saved in steps; an interrupted inventory resumes it.
+EXTRACTION_IN_PROGRESS = "in_progress"
 EXTRACTION_STATES = (
     EXTRACTED,
     EXTRACTED_EMPTY,
@@ -84,6 +86,7 @@ EXTRACTION_STATES = (
     NOT_PRESENT,
     NOT_EXTRACTED,
     SKIPPED,
+    EXTRACTION_IN_PROGRESS,
 )
 # Outcomes after which the entity is fully known (empty included, AC-04.2).
 COMPLETE_EXTRACTION_STATES = (EXTRACTED, EXTRACTED_EMPTY, NOT_PRESENT)
