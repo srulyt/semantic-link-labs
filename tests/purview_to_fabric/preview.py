@@ -174,10 +174,10 @@ def build_preview(
     actions["inventory"] = _state_of(widget)
     controller.handle({"action": "plan"})
     actions["plan"] = _state_of(widget)
-    actions["plan"]["tab"] = "definitions"
+    actions["plan"]["tab"] = "decide"
     landing = _prepare_landings(controller, widget) if scenario == "full" else None
     if landing:
-        actions["data"] = dict(_state_of(widget), tab="data")
+        actions["data"] = dict(_state_of(widget), tab="execute")
         landing()
     _organize(controller, widget)
     actions["organize"] = dict(_state_of(widget), tab="tasks")
@@ -188,7 +188,7 @@ def build_preview(
         controller.handle({"action": "execute_continue"})
     actions["execute"] = actions["execute_continue"] = _state_of(widget)
     controller.handle({"action": "landing_readiness"})
-    actions["landing_readiness"] = dict(_state_of(widget), tab="data")
+    actions["landing_readiness"] = dict(_state_of(widget), tab="execute")
     controller.handle({"action": "pause"})
     actions["pause"] = _state_of(widget)
     executed = actions["execute"]
@@ -268,7 +268,7 @@ def build_preview(
     elif start in ("undo", "undone"):
         initial = actions["undo_plan" if start == "undo" else "undo_execute"]
     elif start == "data":
-        initial = actions.get("data") or dict(actions["plan"], tab="data")
+        initial = actions.get("data") or dict(actions["plan"], tab="execute")
     elif start == "landed":
         initial = actions["landing_readiness"]
     elif start == "tasks":

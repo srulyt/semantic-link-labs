@@ -770,3 +770,46 @@ def test_a_conditional_access_block_points_to_the_service_principal():
     assert widget.device_code["state"] == "failed"
     assert "Conditional Access" in widget.status["message"]
     assert "service principal" in widget.status["message"]
+
+
+def test_saving_a_view_with_an_existing_name_updates_it():
+    controller, widget, *_ = _controller()
+    _queue(controller, widget, "needs")
+    controller.handle({"action": "view_save", "name": "P1 view"})
+    first = widget.decide["views"][0]
+    _queue(controller, widget, "ready")
+    controller.handle({"action": "view_save", "name": " p1 VIEW "})
+    assert "Updated the view" in widget.status["message"]
+    views = widget.decide["views"]
+    assert len(views) == 1 and views[0]["id"] == first["id"]
+    assert views[0]["params"]["queue"] == "ready"
+    controller.handle({"action": "view_save", "name": "FinalCheck view"})
+    assert sorted(v["name"] for v in widget.decide["views"]) == [
+        "FinalCheck view",
+        "p1 VIEW",
+    ]
+
+
+def test_deferring_says_which_waiting_work_is_held_and_undo_brings_it_back():
+    controller, widget, *_ = _controller()
+    mirror = next(r for r in controller.rows if r["kind"] == "create_mirror")
+    hidden = widget.decide["queues"]["hidden"]
+    controller.handle(
+        {"action": "bulk", "op": "defer", "selection": {"op_ids": [mirror["op_id"]]}}
+    )
+    assert "1 that wait for them are held with them" in widget.status["message"]
+    assert widget.decide["queues"]["hidden"] == hidden + 2
+    controller.handle(
+        {"action": "bulk", "op": "reopen", "selection": {"op_ids": [mirror["op_id"]]}}
+    )
+    assert widget.decide["queues"]["hidden"] == hidden
+    assert "that wait for them are back" in widget.status["message"]
+
+
+def test_the_detail_panel_leaves_out_what_it_never_shows():
+    controller, widget, *_ = _controller()
+    mirror = next(r for r in controller.rows if r["kind"] == "create_mirror")
+    controller.handle({"action": "detail", "op_id": mirror["op_id"]})
+    op = widget.detail["operation"]
+    assert op["op_id"] == mirror["op_id"] and op.get("fingerprint")
+    assert not {"source_hashes", "source_keys", "destination"} & set(op)

@@ -312,9 +312,24 @@ def saved_views(decisions: Any) -> List[Dict[str, Any]]:
 
 
 def view_decision(
-    name: str, params: Dict[str, Any], by: Optional[str]
+    name: str,
+    params: Dict[str, Any],
+    by: Optional[str],
+    existing: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str, Any]:
-    view_id = contract.new_id()
+    """A saved view; a view with the same name (ignoring case) in ``existing`` is
+    replaced rather than duplicated."""
+
+    same = next(
+        (
+            v
+            for v in existing or []
+            if str(v.get("name")).strip().casefold()
+            == str(name or "").strip().casefold()
+        ),
+        None,
+    )
+    view_id = same["id"] if same else contract.new_id()
     value = {
         "id": view_id,
         "name": _clean(name, "The view name", 80),

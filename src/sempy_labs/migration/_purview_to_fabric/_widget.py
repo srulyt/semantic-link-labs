@@ -336,7 +336,7 @@ function render({ model, el }) {
             <button class="sl-reload-btn" data-reload title="Reload workspaces">${I.refresh}</button>
             <button class="sl-change-btn" data-change title="Change Purview account or migration state">${I.swap}</button>
             <button class="sl-theme-btn" data-palette title="Command palette (Ctrl+K)" aria-label="Command palette">\u2318</button>
-            <button class="sl-theme-btn" data-density-toggle title="Compact or comfortable rows" aria-label="Toggle row density">\u2195</button>
+            <button class="sl-theme-btn" data-density-toggle data-testid="density-toggle" title="Compact or comfortable rows" aria-label="Toggle row density" aria-pressed="false">\u2195</button>
             <button class="sl-theme-btn" data-help title="Shortcuts and tour (?)" aria-label="Shortcuts and tour">?</button>
             <button class="sl-theme-btn" data-fullscreen title="Full screen"></button>
             <button class="sl-theme-btn" data-theme title="Toggle light/dark mode"></button>
@@ -689,7 +689,7 @@ function render({ model, el }) {
         const e = model.get("explore") || {};
         const path = e.path || [];
         const crumbs = `<div class="slls-p2f-crumbs"><button class="slls-p2f-link" data-explore-path="">All Purview sources</button>${path.map((p) => ` \u203A <span>${esc(p)}</span>`).join("")}</div>`;
-        const cell = (row, queue) => row.queues[queue] ? `<button class="slls-p2f-link" data-drill-queue="${queue}" data-drill-source="${esc(path[0] || row.name)}" data-drill-sub="${esc(row.sub || "")}" data-drill-label="${esc(path.length ? row.name : "")}">${esc(num(row.queues[queue]))}</button>` : '<span class="slls-p2f-muted">\u2013</span>';
+        const cell = (row, queue) => row.queues[queue] ? `<button class="slls-p2f-link" aria-label="${esc(`${(QUEUES.find((x) => x[0] === queue) || [0, label(queue)])[1]}: ${num(row.queues[queue])} in ${row.name}`)}" data-drill-queue="${queue}" data-drill-source="${esc(path[0] || row.name)}" data-drill-sub="${esc(row.sub || "")}" data-drill-label="${esc(path.length ? row.name : "")}">${esc(num(row.queues[queue]))}</button>` : '<span class="slls-p2f-muted">\u2013</span>';
         const rows = (e.rows || []).map((r) => `<tr><td>${path.length ? esc(r.name) : `<button class="slls-p2f-link" data-explore-path="${esc(r.name)}">${esc(r.name)}</button>`}</td><td class="num">${esc(num(r.count))}</td>${["needs", "ready", "blocked", "done", "hidden"].map((q) => `<td class="num">${cell(r, q)}</td>`).join("")}<td>${Object.entries(r.dispositions || {}).filter(([d]) => d).map(([d, n]) => `${pill(`${d} ${num(n)}`, DISPOSITION_CLASS[d])} `).join("")}</td></tr>`);
         return card(I.scan, "Drill down", `<p class="slls-p2f-hint">Operations by Purview source, then by account, server or workspace. Each count opens those operations in Decide.</p>` + crumbs +
             (e.total > (e.rows || []).length ? `<p class="slls-p2f-hint">The ${esc((e.rows || []).length)} largest of ${esc(num(e.total))} are shown; use Decide's filters for the rest.</p>` : "") + (e.rows ? table([path.length ? "Account or workspace" : "Purview source", "Operations", "Needs decision", "Ready", "Blocked", "Done", "Hidden", "Disposition"], rows, "Nothing here.") : K.skeleton(5)),
@@ -709,7 +709,7 @@ function render({ model, el }) {
         const views = (decideView().views || []).map((v) => `<div class="slls-p2f-row"><button class="slls-p2f-queue" style="flex:1" data-view-open="${esc(v.id)}" title="Saved by ${esc(v.by)}">${esc(v.name)}</button><button class="slls-p2f-caret" data-view-delete="${esc(v.id)}" aria-label="Delete the view ${esc(v.name)}" title="Delete">×</button></div>`).join("");
         return `<div class="slls-p2f-rail" role="tablist" aria-label="Work queues">${QUEUES.map(([k, t]) => `<button class="slls-p2f-queue ${q === k ? "active" : ""}" data-queue="${k}">${esc(t)}<span class="n">${esc(num(qs[k]))}</span></button>`).join("")}
             <div class="slls-p2f-railhead">Saved views</div>${views || '<div class="slls-p2f-muted" style="padding:0 10px">None yet.</div>'}
-            <div class="slls-p2f-row" style="padding:4px 0"><input class="slls-p2f-input" data-view-name placeholder="Name this view" aria-label="View name"><button class="slls-p2f-btn" data-view-save ${busyAttr()}>Save</button></div></div>`;
+            <div class="slls-p2f-row" style="padding:4px 0"><input class="slls-p2f-input" data-view-name placeholder="Name this view" aria-label="View name" value="${esc(s.viewName || "")}"><button class="slls-p2f-btn" data-view-save ${busyAttr()}>Save</button></div></div>`;
     }
     function rulesHtml(dv) {
         const preview = dv.rule_preview;
@@ -732,6 +732,14 @@ function render({ model, el }) {
             <div class="slls-p2f-toolbar">${Object.keys(FACET_LABEL).map(sel).join("")}${scopeChips(p)}
             <button class="slls-p2f-chip ${p.suggested ? "on" : ""}" data-chip="suggested">Agent-suggested</button><button class="slls-p2f-chip ${p.resurfaced ? "on" : ""}" data-chip="resurfaced">Changed since hidden</button>${dv.changed ? `<button class="slls-p2f-chip ${p.changed ? "on" : ""}" data-chip="changed">Changed since the last inventory (${esc(num(dv.changed))})</button>` : ""}
             <span class="slls-p2f-muted">${esc(num(dv.rows_total))} operation(s)</span>${dv.rows_total ? `<button class="slls-p2f-link" data-all-matching>Select all ${esc(num(dv.rows_total))} matching</button>` : ""}</div>`;
+    }
+    function saveView() {
+        const name = String(((root.querySelector("[data-view-name]") || {}).value || s.viewName || "")).trim();
+        if (!name) { model.set("status", { message: "Name the view first.", kind: "error" }); drawStatus(); return; }
+        s.viewName = "";
+        const input = root.querySelector("[data-view-name]");
+        if (input) input.value = "";
+        dispatch("view_save", { name });
     }
     function scopeChips(p) {
         const chip = (key, text) => `<button class="slls-p2f-chip on" data-clear-scope="${key}" title="Remove this filter" aria-label="Remove the filter ${esc(text)}">${esc(text)} \u00d7</button>`;
@@ -1125,11 +1133,9 @@ function render({ model, el }) {
         const ok = connected();
         $(".slls-p2f-tabs").innerHTML = TABS.map(([key, text, icon], index) => `<button class="slls-p2f-tab ${s.tab === key ? "active" : ""}" data-tab="${key}" role="tab" aria-selected="${s.tab === key}" ${key !== "connect" && !ok ? "disabled" : ""}>${icon}<span>${text}</span>${key === "decide" && pendingReviews() ? `<span class="slls-p2f-pill warn" title="Waiting for your review">${esc(pendingReviews())}</span>` : ""}<span class="slls-p2f-step">${index + 1}</span></button>`).join("");
         root.querySelectorAll("[data-pane]").forEach((p) => p.classList.toggle("active", p.dataset.pane === s.tab));
-        K.tabline($(".slls-p2f-tabs"));
         drawCrumb();
-        // Sticky bars below the sticky tab strip stop under it, not behind it.
-        const sticky = $(".slls-p2f-sticky");
-        if (sticky) root.style.setProperty("--slls-p2f-sticky-h", `${sticky.offsetHeight}px`);
+        // The tab underline and the sticky offset (sticky bars stop below the tab strip).
+        measure();
         const c = model.get("connection") || {};
         $("[data-subtitle]").textContent = c.purview_account ? `${c.purview_account} \u2192 ${c.workspace_name || "Fabric"}${c.migration_id ? ` \u00b7 migration ${c.migration_id.slice(0, 8)}` : ""}` : "Inventory, plan and migrate Microsoft Purview metadata into Fabric OneLake Catalog";
         const reload = $("[data-reload]");
@@ -1137,12 +1143,59 @@ function render({ model, el }) {
         reload.disabled = !!model.get("picker_loading");
         $("[data-connect]").disabled = !!model.get("busy");
     }
+    // Only the visible pane is drawn (another is drawn when its tab opens), so a large
+    // estate does not redraw every tab on each message from the notebook.
+    const PANE_DRAW = { connect: () => drawHome(), inventory: () => drawInventory(), decide: () => drawDecide(), tasks: () => drawTasks(), execute: () => drawExecute(), history: () => drawHistory(), readiness: () => drawReadiness() };
     function draw() {
+        s.drawQueued = false;
         if (!connected() && s.tab !== "connect") s.tab = "connect";
+        const restore = keepFocus();
         applyTheme(); drawThemeButton(); drawTabs(); drawStatus(); drawDeviceCode(); drawPickers(); drawAuth();
-        drawConnection(); drawPreflight(); drawHome(); drawInventory(); drawLater(); drawReadiness();
+        drawConnection(); drawPreflight();
+        (PANE_DRAW[s.tab] || (() => {}))();
+        // Hidden tabs keep no stale copy of their content: it is drawn again when the tab
+        // opens, and a selector then matches only what is on screen.
+        Object.keys(PANE_DRAW).forEach((key) => {
+            if (key === s.tab) return;
+            const box = key === "connect" ? $("[data-home]") : pane(key);
+            if (box && box.firstChild) box.innerHTML = "";
+        });
         K.countUp(root);
+        restore();
     }
+    // Several traits arrive in one message; they are drawn once.
+    function scheduleDraw() {
+        if (s.drawQueued) return;
+        s.drawQueued = true;
+        Promise.resolve().then(() => { if (s.drawQueued) draw(); });
+    }
+    // A redraw replaces the pane, so the field being typed in keeps its text, caret and focus.
+    function keepFocus() {
+        const a = document.activeElement;
+        if (!a || !root.contains(a) || !["INPUT", "TEXTAREA"].includes(a.tagName) || ["checkbox", "radio"].includes(a.type)) return () => {};
+        const sel = [...a.attributes].filter((x) => x.name.startsWith("data-")).map((x) => `[${x.name}="${String(x.value).replace(/["\\]/g, "\\$&")}"]`).join("");
+        if (!sel) return () => {};
+        const value = a.value, start = a.selectionStart, end = a.selectionEnd;
+        return () => {
+            if (a.isConnected) return;
+            const b = root.querySelector(sel);
+            if (!b) return;
+            b.value = value;
+            b.focus();
+            try { b.setSelectionRange(start, end); } catch (e) {}
+        };
+    }
+    function measure() {
+        K.tabline($(".slls-p2f-tabs"));
+        const sticky = $(".slls-p2f-sticky");
+        if (sticky) root.style.setProperty("--slls-p2f-sticky-h", `${sticky.offsetHeight}px`);
+    }
+    // Entering or leaving full screen (or resizing the notebook) moves the tabs.
+    if (typeof ResizeObserver === "function") {
+        let raf = 0;
+        new ResizeObserver(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(measure); }).observe(root);
+    }
+    document.addEventListener("fullscreenchange", () => requestAnimationFrame(measure));
     function drawCrumb() {
         const bar = $("[data-crumbbar]");
         if (!bar) return;
@@ -1166,6 +1219,7 @@ function render({ model, el }) {
             { label: "Toggle light/dark", hint: "Theme", run: () => { const b = $("[data-theme]"); if (b) b.click(); } },
             { label: "Toggle row density", hint: "Layout", run: () => { const b = $("[data-density-toggle]"); if (b) b.click(); } },
             { label: "Keyboard shortcuts", hint: "?", run: showSheet },
+            { label: "Take the quick tour", hint: "Help", run: () => startTour(true) },
         ]));
     }
     function showSheet() {
@@ -1175,33 +1229,45 @@ function render({ model, el }) {
         K.tour([
             { sel: ".slls-p2f-tabs", title: "Steps", text: "Work left to right: connect, inventory, decide, then run. Nothing changes in Fabric until you approve." },
             { sel: "[data-palette]", title: "Command palette", text: "Press Ctrl+K to jump anywhere. Press ? for shortcuts." },
-        ], { key: "tour", force: !!force });
+        ], { key: "tour", force: !!force, container: $(".slls-p2f-body") });
     }
     root.addEventListener("click", (event) => {
         if (event.target.closest("[data-palette]")) showPalette();
         else if (event.target.closest("[data-help]")) { showSheet(); }
-        else if (event.target.closest("[data-density-toggle]")) K.density(root.classList.contains("ui-compact") ? "comfortable" : "compact");
+        else if (event.target.closest("[data-density-toggle]")) {
+            const next = K.density() === "compact" ? "comfortable" : "compact";
+            K.density(next);
+            const b = $("[data-density-toggle]");
+            if (b) { b.setAttribute("aria-pressed", String(next === "compact")); b.title = next === "compact" ? "Comfortable rows" : "Compact rows"; }
+        }
     });
     K.keys((k) => {
-        if (k === "palette") { showPalette(); return; }
-        if (k === "?") { showSheet(); return; }
-        if (k === "/") { const i = root.querySelector("input[type=search], input[data-search], input[type=text]"); if (i) i.focus(); return; }
+        if (k === "palette") { showPalette(); return true; }
+        if (k === "?") { showSheet(); return true; }
+        if (k === "/") {
+            const i = root.querySelector(".slls-p2f-pane.active [data-decide-search], .slls-p2f-pane.active [data-view-search], .slls-p2f-pane.active input[type=search]");
+            if (!i) return false;
+            i.focus();
+            return true;
+        }
         const rows = Array.from(root.querySelectorAll(".slls-p2f-pane.active [data-detail], .active [data-detail]"));
         if ((k === "j" || k === "k") && rows.length) {
             const at = rows.indexOf(document.activeElement);
             rows[Math.max(0, Math.min(rows.length - 1, at + (k === "j" ? 1 : -1)))].focus();
-            return;
+            return true;
         }
         if (k === "a" || k === "r") {
             const row = document.activeElement && document.activeElement.closest ? document.activeElement.closest("tr, .slls-p2f-row") : null;
             const btn = row && row.querySelector(k === "a" ? "[data-sug-accept]" : "[data-sug-reject]");
-            if (btn && !btn.disabled) btn.click();
+            if (btn && !btn.disabled) { btn.click(); return true; }
         }
+        return false;
     });
 
     root.addEventListener("click", (event) => {
         const tab = event.target.closest("[data-tab]");
         if (tab && !tab.disabled) {
+            if (K.tourClose) K.tourClose();
             s.tab = tab.dataset.tab; model.set("tab", s.tab); model.save_changes(); draw();
             if (s.tab === "readiness" && !(model.get("readiness") || {}).generated_at && !model.get("busy")) dispatch("readiness");
             if (s.tab === "inventory" && plan().plan_id && !(model.get("explore") || {}).rows) dispatch("explore", { path: [] });
@@ -1270,11 +1336,7 @@ function render({ model, el }) {
         if (viewOpen) { s.pick = {}; s.allSel = null; dispatch("view_open", { id: viewOpen.dataset.viewOpen }); return; }
         const viewDelete = event.target.closest("[data-view-delete]");
         if (viewDelete) { dispatch("view_delete", { id: viewDelete.dataset.viewDelete }); return; }
-        if (event.target.closest("[data-view-save]")) {
-            const name = (root.querySelector("[data-view-name]") || {}).value || "";
-            if (name.trim()) dispatch("view_save", { name: name.trim() });
-            return;
-        }
+        if (event.target.closest("[data-view-save]")) { saveView(); return; }
         if (event.target.closest("[data-load-connections]")) { dispatch("load_connections"); return; }
         const clearScope = event.target.closest("[data-clear-scope]");
         if (clearScope) { const k = clearScope.dataset.clearScope; s.pick = {}; s.allSel = null; dispatch("view", { view: "groups", [k]: "", [`${k}_label`]: "" }); return; }
@@ -1486,6 +1548,7 @@ function render({ model, el }) {
         if (event.target.matches("[data-bulk-reason]")) { s.bulkReason = event.target.value; }
         if (event.target.matches("[data-bulk-wave]")) { s.bulkWave = event.target.value; }
         if (event.target.matches("[data-bulk-until]")) { s.bulkUntil = event.target.value; }
+        if (event.target.matches("[data-view-name]")) { s.viewName = event.target.value; }
     });
     root.addEventListener("change", (event) => {
         if (event.target.matches("[data-view-search]")) { dispatch("view", { view: event.target.dataset.viewSearch, query: event.target.value.trim() }); return; }
@@ -1596,7 +1659,7 @@ function render({ model, el }) {
         draw();
     });
     model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
-    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "connections", "home", "explore", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, draw));
+    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "connections", "home", "explore", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, scheduleDraw));
     draw();
     if (model.get("auto_connect") && !connected()) {
         model.set("auto_connect", false);
@@ -2633,10 +2696,24 @@ class MigrationController:
             ]
             while len(self._undo_sets) > UNDO_KEPT:
                 self._undo_sets.pop(next(iter(self._undo_sets)))
+        hidden_before = sum(1 for r in self.rows if r["queue"] == "hidden")
         self._publish_plan(result.get("plan"))
         what = self._BULK_DONE.get(data.get("op"), "Recorded the change for")
+        # Work that waits for a deferred or excluded operation leaves the plan with it.
+        moved = sum(1 for r in self.rows if r["queue"] == "hidden") - hidden_before
+        follow = (
+            abs(moved) - result["recorded"]
+            if data.get("op") in ("defer", "exclude", "reopen")
+            else 0
+        )
         self._status(
             f"{what} {result['recorded']:,} operation(s)"
+            + (
+                f", and {follow:,} that wait for them "
+                + ("are back" if data.get("op") == "reopen" else "are held with them")
+                if follow > 0
+                else ""
+            )
             + (
                 f"; {len(reasons):,} skipped ({reasons[0]['reason']})"
                 if reasons
@@ -2798,16 +2875,22 @@ class MigrationController:
 
         session = self._require_session()
         try:
+            existing = rules.saved_views(self._ctx.decisions) if self._ctx else []
             decision = rules.view_decision(
-                data.get("name"), self._view_params["groups"], session._actor_name()
+                data.get("name"),
+                self._view_params["groups"],
+                session._actor_name(),
+                existing,
             )
         except _Invalid as exc:
             self._status(str(exc), "error")
             return
+        replaced = any(v["id"] == decision[2]["id"] for v in existing)
         session.decide_many([decision], replan=False)
         self._refresh_decisions()
         self._status(
-            f"Saved the view '{decision[2]['name']}' for everyone on this migration.",
+            f"{'Updated' if replaced else 'Saved'} the view '{decision[2]['name']}' for "
+            "everyone on this migration.",
             "success",
         )
 
@@ -3145,6 +3228,9 @@ class MigrationController:
         detail = explain_operation(self.session, self._ctx, self._with_comments(row))
         detail["decisions"] = detail["decisions"][-30:]
         detail["comments"] = detail["comments"][-20:]
+        # The panel never shows these; on a large mirror they are most of the message.
+        for key in ("source_hashes", "source_keys", "destination", "core_fingerprint"):
+            detail["operation"].pop(key, None)
         self.widget.detail = detail
 
     def view(self, data: Dict[str, Any]) -> None:
