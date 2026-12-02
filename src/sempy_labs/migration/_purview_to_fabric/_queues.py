@@ -323,6 +323,8 @@ def _summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "resurfaced": sum(1 for r in rows if r.get("resurfaced")),
         "impact": sum(r.get("impact", 0) for r in rows),
         "statuses": dict(Counter(r.get("status") for r in rows)),
+        # Display only: lets the group card draw its disposition bar.
+        "dispositions": dict(Counter(r.get("disposition") or "" for r in rows)),
     }
 
 

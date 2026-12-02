@@ -11,6 +11,9 @@ from sempy_labs._authentication import token_provider as _service_principal_cont
 from sempy_labs._ui_components import (
     DARK_THEME_VARS as _UI_DARK_VARS,
     ICONS as _UI_ICONS,
+    KIT_JS as _UI_KIT_JS,
+    design_tokens_css as _ui_design_tokens_css,
+    kit_css as _ui_kit_css,
     LIGHT_THEME_VARS as _UI_LIGHT_VARS,
     SEARCH_SELECT_CSS as _UI_SEARCH_SELECT_CSS,
     SEARCH_SELECT_JS as _UI_SEARCH_SELECT_JS,
@@ -226,6 +229,40 @@ _WIDGET_CSS += _ui_scoped_header_css(".slls-p2f")
 _WIDGET_CSS += _ui_scoped_button_press_css(".slls-p2f")
 _WIDGET_CSS += _ui_scoped_attribution_css(".slls-p2f")
 _WIDGET_CSS += _ui_fullscreen_css(".slls-p2f", "slls-p2f-fs", bg_var="var(--ui-bg)")
+# Visual layer: shared design tokens and components, then this tool's overrides.
+_WIDGET_CSS += _ui_design_tokens_css(".slls-p2f", "slls-p2f-dark", "slls-p2f-auto")
+_WIDGET_CSS += _ui_kit_css(".slls-p2f")
+_WIDGET_CSS += """
+.slls-p2f { overflow:clip; border-radius:var(--ui-r-lg); box-shadow:var(--ui-elev-1); font-size:var(--ui-fs-md); }
+.slls-p2f.slls-p2f-fs { overflow:auto; }
+.slls-p2f-header { background:linear-gradient(180deg,var(--ui-bg-secondary),var(--ui-bg)); }
+.slls-p2f-mark { background:var(--ui-accent-soft); }
+.slls-p2f-tabs { position:relative; border-bottom:1px solid var(--ui-border); }
+.slls-p2f-tab { border-bottom:0; transition:color var(--ui-dur); }
+.slls-p2f-tab.active { border-bottom:0; }
+.slls-p2f-tabs .ui-tabline { bottom:0; }
+.slls-p2f-sticky { position:sticky; top:0; z-index:6; }
+.slls-p2f-card, .slls-p2f-stat, .slls-p2f-group, .slls-p2f-detail { border-radius:var(--ui-r-md); }
+.slls-p2f-card { background:var(--ui-bg-secondary); box-shadow:var(--ui-elev-1); }
+.slls-p2f-btn { border-radius:var(--ui-r-sm); transition:transform var(--ui-dur) var(--ui-ease), box-shadow var(--ui-dur) var(--ui-ease), background var(--ui-dur); }
+.slls-p2f-btn:hover:not(:disabled) { box-shadow:var(--ui-elev-1); }
+.slls-p2f-btn:active:not(:disabled) { transform:translateY(1px); box-shadow:inset 0 1px 3px rgba(0,0,0,.2); }
+.slls-p2f-step-card { border-radius:var(--ui-r-md); transition:transform var(--ui-dur) var(--ui-ease), box-shadow var(--ui-dur) var(--ui-ease), border-color var(--ui-dur); box-shadow:var(--ui-elev-1); }
+.slls-p2f-step-card:hover { transform:translateY(-2px); box-shadow:var(--ui-elev-2); }
+.slls-p2f-step-card:active { transform:none; box-shadow:inset 0 1px 3px rgba(0,0,0,.18); }
+.slls-p2f-group { transition:box-shadow var(--ui-dur) var(--ui-ease); }
+.slls-p2f-group:hover { box-shadow:var(--ui-elev-1); }
+.slls-p2f-gbar { margin:6px 0 0; max-width:360px; }
+.slls-p2f-sticky .ui-crumbbar { padding:6px 20px; }
+.slls-p2f-home-top { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:16px; align-items:center; margin-bottom:12px; }
+.slls-p2f-heatwrap { overflow-x:auto; margin-bottom:12px; }
+.slls-p2f-heatwrap .ui-heat { min-width:520px; width:100%; }
+.slls-p2f-tools { display:flex; gap:6px; align-items:center; }
+.slls-p2f-tools .slls-p2f-btn { min-height:28px; padding:3px 10px; font-size:var(--ui-fs-sm); }
+.slls-p2f button:focus-visible, .slls-p2f select:focus-visible, .slls-p2f summary:focus-visible, .slls-p2f [tabindex]:focus-visible { outline:2px solid var(--ui-focus); outline-offset:2px; }
+.slls-p2f-group.kbd-on, .slls-p2f-sub.kbd-on { box-shadow:0 0 0 2px var(--ui-focus); }
+@media (max-width:860px) { .slls-p2f-home-top { grid-template-columns:1fr; } .slls-p2f-body { padding:12px; } .slls-p2f-header { padding:12px; } }
+"""
 
 _WIDGET_JS = r"""
 function render({ model, el }) {
@@ -246,7 +283,11 @@ function render({ model, el }) {
     // Every value that came from Purview, Fabric or the state is untrusted: it is only ever
     // inserted through esc(), never as markup, and never followed as a link (FR-36).
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-    const pill = (text, cls) => `<span class="slls-p2f-pill ${cls || ""}">${esc(text)}</span>`;
+    const pill = (text, cls) => {
+        // One consistent color per disposition and per status, everywhere (chips, bars, charts).
+        const tone = K.tone(cls && cls.indexOf("d-") === 0 ? cls.slice(2) : String(text || "").replace(/ /g, "_"));
+        return tone ? `<span class="ui-chip" data-tone="${tone}">${esc(text)}</span>` : `<span class="slls-p2f-pill ${cls || ""}">${esc(text)}</span>`;
+    };
     const label = (value) => String(value || "").replace(/_/g, " ");
     const s = { tab: model.get("tab") || "connect", objectQuery: "", sugSelect: {}, form: Object.assign({}, model.get("form") || {}) };
     // A click is only a request: in Fabric each action runs as a notebook statement.
@@ -267,6 +308,13 @@ function render({ model, el }) {
     const root = document.createElement("div");
     root.className = "slls-p2f";
     el.appendChild(root);
+    const K = sllsKit(root, { storageKey: "sllsP2f" });
+    const REVIEW_DONE = { defer: "Defer", exclude: "Exclude", acknowledge: "Acknowledge" };
+    // Reopen is the existing inverse of every review status, so Undo only sends that action.
+    function toastReview(payload) {
+        if (!payload || !REVIEW_DONE[payload.op] || !payload.selection) return;
+        K.toast(`${REVIEW_DONE[payload.op]} sent to the notebook.`, { undo: () => dispatch("bulk", bulkPayload("reopen", payload.selection)) });
+    }
     const applyTheme = () => {
         root.classList.remove("slls-p2f-dark", "slls-p2f-auto");
         const dark = model.get("dark_mode");
@@ -281,11 +329,15 @@ function render({ model, el }) {
             <div class="slls-p2f-heading"><h2 class="slls-p2f-title">Purview to Fabric Migration</h2><div class="slls-p2f-subtitle" data-subtitle></div></div>
             <button class="sl-reload-btn" data-reload title="Reload workspaces">${I.refresh}</button>
             <button class="sl-change-btn" data-change title="Change Purview account or migration state">${I.swap}</button>
+            <button class="sl-theme-btn" data-palette title="Command palette (Ctrl+K)" aria-label="Command palette">\u2318</button>
+            <button class="sl-theme-btn" data-density-toggle title="Compact or comfortable rows" aria-label="Toggle row density">\u2195</button>
+            <button class="sl-theme-btn" data-help title="Shortcuts and tour (?)" aria-label="Shortcuts and tour">?</button>
             <button class="sl-theme-btn" data-fullscreen title="Full screen"></button>
             <button class="sl-theme-btn" data-theme title="Toggle light/dark mode"></button>
         </div>
-        <div class="slls-p2f-tabs" role="tablist"></div>
+        <div class="ui-sticky slls-p2f-sticky"><div class="slls-p2f-tabs" role="tablist" aria-label="Migration steps"></div><div class="ui-crumbbar" data-crumbbar aria-live="polite"></div></div>
         <div class="slls-p2f-body">
+            ${K.svg.defs}
             <div data-status></div>
             <div data-device-code></div>
             ${TABS.map(([key]) => `<div class="slls-p2f-pane" data-pane="${key}"></div>`).join("")}
@@ -374,7 +426,7 @@ function render({ model, el }) {
     const card = (icon, title, body, extra = "") => `<div class="slls-p2f-card"><div class="slls-p2f-card-head">${icon}<h3 class="slls-p2f-card-title">${esc(title)}</h3>${extra}</div>${body}</div>`;
     const table = (headers, rows, empty) => rows.length
         ? `<div class="slls-p2f-tablewrap"><table class="slls-p2f-table"><thead><tr>${headers.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`
-        : `<div class="slls-p2f-empty">${esc(empty)}</div>`;
+        : `<div class="slls-p2f-empty">${K.empty("inbox", empty)}</div>`;
     const banner = (kind, icon, html) => `<div class="slls-p2f-banner ${kind}">${icon}<div>${html}</div></div>`;
     const connected = () => { const c = model.get("connection") || {}; return !!c.migration_id && !c.blocked; };
     const coverage = () => model.get("coverage") || {};
@@ -587,6 +639,11 @@ function render({ model, el }) {
 
     // ---------------------------------------------------------------- Home: where the migration stands, what changed
     let wasConnected = null;
+    function groupBar(g) {
+        const src = g.dispositions && Object.keys(g.dispositions).length ? g.dispositions : g.statuses || {};
+        const parts = Object.entries(src).map(([k, n]) => ({ n, tone: k, label: label(k) })).filter((p) => p.n > 0);
+        return parts.length ? `<div class="slls-p2f-gbar">${K.svg.stack(parts, { h: 6, label: "Mix of operations in this group" })}</div>` : "";
+    }
     function drawHome() {
         const box = $("[data-home]");
         const ok = connected();
@@ -613,7 +670,13 @@ function render({ model, el }) {
         const bars = (h.progress || []).map((p) => `<tr><td><button class="slls-p2f-link" data-explore-path="${esc(p.source)}">${esc(p.source)}</button></td><td style="width:45%"><div class="slls-p2f-bar">${order.map(([cls, k]) => p[k] ? `<span class="slls-p2f-q-${cls}" style="width:${100 * p[k] / (p.total || 1)}%" title="${esc(label(k))}: ${esc(num(p[k]))}"></span>` : "").join("")}</div></td><td class="num">${esc(num(p.total))}</td></tr>`);
         const legend = `<div class="slls-p2f-legend">${[["applied", "Done"], ["ready", "Ready"], ["needs", "Needs decision"], ["blocked", "Blocked"], ["hidden", "Hidden"]].map(([c, t]) => `<span><i class="slls-p2f-q-${c}"></i>${esc(t)}</span>`).join("")}</div>`;
         const agents = `<div class="slls-p2f-agentnote">${I.sync}<span>${esc(AGENT_NOTE)}${h.suggestions ? ` <button class="slls-p2f-link" data-home-go="decide" data-home-queue="suggestions">${esc(num(h.suggestions))} suggestion(s) wait for your review.</button>` : ""}</span></div>`;
-        box.innerHTML = agents + funnel + `<div class="slls-p2f-grid"><div>${blockers}${card(I.workflow, "Progress by Purview source", legend + table(["Source", "Operations by status", "Total"], bars, "Build the plan to see progress."))}</div><div>${since}</div></div>`;
+        const parts = [["done", q.done != null ? q.done : h.applied], ["ready", q.ready], ["needs", q.needs], ["blocked", q.blocked], ["deferred", q.hidden]].map(([tone, n]) => ({ n: n || 0, tone, label: label(tone) }));
+        const top = h.suggestions ? ["suggestion(s) wait for your review", h.suggestions, "Review suggestions", "suggestions"]
+            : q.needs ? ["operation(s) need a decision", q.needs, "Start deciding", "needs"] : q.ready ? ["operation(s) are ready to approve", q.ready, "Review ready", "ready"] : null;
+        const nba = top ? K.nba(`<b>${esc(num(top[1]))}</b> ${esc(top[0])}`, top[2], `data-home-go="decide" data-home-queue="${top[3]}"`) : "";
+        const visual = `<div class="slls-p2f-home-top">${K.svg.donut(parts, { label: "Operations by status", center: num((h.operations || 0)), sub: "operations" })}<div style="flex:1;min-width:0">${K.svg.stack(parts, { h: 14, label: "Operations by status" })}${K.legend(parts.map((p) => [p.tone, p.label]))}</div></div>`;
+        box.innerHTML = agents + nba + visual + funnel + `<div class="slls-p2f-grid"><div>${blockers}${card(I.workflow, "Progress by Purview source", legend + table(["Source", "Operations by status", "Total"], bars, "Build the plan to see progress."))}</div><div>${since}</div></div>`;
+        if (!s.toured) { s.toured = true; startTour(false); }
     }
     // ---------------------------------------------------------------- Explore: drill down by source and account
     function exploreHtml() {
@@ -717,7 +780,7 @@ function render({ model, el }) {
                 return `<div class="slls-p2f-sub"><div class="slls-p2f-ghead"><button class="slls-p2f-caret" data-sub-expand="${esc(g.key)}|${esc(u.key)}" aria-label="Show operations">${expanded ? "\u25BE" : "\u25B8"}</button><div class="slls-p2f-gtitle"><div>${esc(u.label)} \u00d7 ${esc(num(u.count))}</div><div class="slls-p2f-muted">${u.suggested ? `${esc(num(u.suggested))} suggested ` : ""}${u.hidden ? `\u00b7 ${esc(num(u.hidden))} hidden` : ""}</div></div>
                     <div class="slls-p2f-gacts">${(u.decisions || []).length ? `<button class="slls-p2f-btn" data-group-decide="${esc(JSON.stringify(uscope))}" ${busyAttr()}>Decide for ${esc(num(u.count))}\u2026</button>` : ""}<button class="slls-p2f-btn" data-select-scope="${esc(JSON.stringify(uscope))}" data-label="${esc(u.label)}">Select ${esc(num(u.count))}</button></div></div>${uform}${expanded ? `<div class="slls-p2f-items">${itemRows()}</div>` : ""}</div>`;
             }).join("") + (g.subs_total > g.subs.length ? `<div class="slls-p2f-items slls-p2f-muted">The ${esc(g.subs.length)} largest of ${esc(num(g.subs_total))} sources and workspaces are shown; narrow the list with the filters.</div>` : "") : "";
-            return `<div class="slls-p2f-group"><div class="slls-p2f-ghead"><button class="slls-p2f-caret" data-group-toggle="${esc(g.key)}" aria-label="Expand">${open ? "\u25BE" : "\u25B8"}</button><div class="slls-p2f-gtitle"><div><strong>${esc(kindText(g.kind))} \u00d7 ${esc(num(g.count))}</strong> ${flags}</div><div class="slls-p2f-muted">${esc(g.reason || Object.entries(g.statuses || {}).map(([k, n]) => `${label(k)} ${num(n)}`).join(", "))}${g.subs_total > 1 ? ` \u00b7 ${esc(num(g.subs_total))} sources or workspaces` : ""}</div></div>
+            return `<div class="slls-p2f-group"><div class="slls-p2f-ghead"><button class="slls-p2f-caret" data-group-toggle="${esc(g.key)}" aria-label="Expand">${open ? "\u25BE" : "\u25B8"}</button><div class="slls-p2f-gtitle"><div><strong>${esc(kindText(g.kind))} \u00d7 ${esc(num(g.count))}</strong> ${flags}</div><div class="slls-p2f-muted">${esc(g.reason || Object.entries(g.statuses || {}).map(([k, n]) => `${label(k)} ${num(n)}`).join(", "))}${g.subs_total > 1 ? ` \u00b7 ${esc(num(g.subs_total))} sources or workspaces` : ""}</div>${groupBar(g)}</div>
                 <div class="slls-p2f-gacts">${(g.decisions || []).length ? `<button class="slls-p2f-btn primary" data-group-decide="${esc(JSON.stringify(scope))}" ${busyAttr()}>Decide for all ${esc(num(g.count))}\u2026</button>` : ""}<button class="slls-p2f-btn" data-select-scope="${esc(JSON.stringify(scope))}" data-label="${esc(kindText(g.kind))}">Select ${esc(num(g.count))}</button></div></div>${form}${subs}</div>`;
         }).join("");
         return (vg.total > (vg.rows || []).length ? pager("groups", false) : "") + (html || `<div class="slls-p2f-empty">Nothing in this queue matches.</div>`);
@@ -1046,8 +1109,10 @@ function render({ model, el }) {
     }, 1000);
     function drawTabs() {
         const ok = connected();
-        $(".slls-p2f-tabs").innerHTML = TABS.map(([key, text, icon], index) => `<button class="slls-p2f-tab ${s.tab === key ? "active" : ""}" data-tab="${key}" role="tab" ${key !== "connect" && !ok ? "disabled" : ""}>${icon}<span>${text}</span>${key === "decide" && pendingReviews() ? `<span class="slls-p2f-pill warn" title="Waiting for your review">${esc(pendingReviews())}</span>` : ""}<span class="slls-p2f-step">${index + 1}</span></button>`).join("");
+        $(".slls-p2f-tabs").innerHTML = TABS.map(([key, text, icon], index) => `<button class="slls-p2f-tab ${s.tab === key ? "active" : ""}" data-tab="${key}" role="tab" aria-selected="${s.tab === key}" ${key !== "connect" && !ok ? "disabled" : ""}>${icon}<span>${text}</span>${key === "decide" && pendingReviews() ? `<span class="slls-p2f-pill warn" title="Waiting for your review">${esc(pendingReviews())}</span>` : ""}<span class="slls-p2f-step">${index + 1}</span></button>`).join("");
         root.querySelectorAll("[data-pane]").forEach((p) => p.classList.toggle("active", p.dataset.pane === s.tab));
+        K.tabline($(".slls-p2f-tabs"));
+        drawCrumb();
         const c = model.get("connection") || {};
         $("[data-subtitle]").textContent = c.purview_account ? `${c.purview_account} \u2192 ${c.workspace_name || "Fabric"}${c.migration_id ? ` \u00b7 migration ${c.migration_id.slice(0, 8)}` : ""}` : "Inventory, plan and migrate Microsoft Purview metadata into Fabric OneLake Catalog";
         const reload = $("[data-reload]");
@@ -1059,7 +1124,58 @@ function render({ model, el }) {
         if (!connected() && s.tab !== "connect") s.tab = "connect";
         applyTheme(); drawThemeButton(); drawTabs(); drawStatus(); drawDeviceCode(); drawPickers(); drawAuth();
         drawConnection(); drawPreflight(); drawHome(); drawInventory(); drawLater(); drawReadiness();
+        K.countUp(root);
     }
+    function drawCrumb() {
+        const bar = $("[data-crumbbar]");
+        if (!bar) return;
+        const n = typeof selectionCount === "function" ? selectionCount() : 0;
+        const parts = [`<b>${esc((TABS.find((t) => t[0] === s.tab) || [0, s.tab])[1])}</b>`];
+        if (s.tab === "decide") { const dq = ((model.get("decide") || {}).params || {}).queue; if (dq) parts.push(`Queue: ${esc(label(dq))}`); }
+        if (n) parts.push(`${esc(num(n))} selected`);
+        bar.innerHTML = parts.join(" \u00b7 ");
+    }
+    function goTab(key) {
+        const tab = root.querySelector(`[data-tab="${key}"]`);
+        if (tab && !tab.disabled) tab.click();
+    }
+    function showPalette() {
+        K.palette(TABS.map(([key, text]) => ({ label: `Go to ${text}`, hint: "Tab", run: () => goTab(key) })).concat([
+            { label: "Toggle light/dark", hint: "Theme", run: () => { const b = $("[data-theme]"); if (b) b.click(); } },
+            { label: "Toggle row density", hint: "Layout", run: () => { const b = $("[data-density-toggle]"); if (b) b.click(); } },
+            { label: "Keyboard shortcuts", hint: "?", run: showSheet },
+        ]));
+    }
+    function showSheet() {
+        K.sheet([["Ctrl+K", "Command palette"], ["j / k", "Next / previous row"], ["a / r", "Accept / reject the focused suggestion"], ["/", "Focus search"], ["?", "This cheat sheet"], ["Esc", "Close dialogs"]], "Keyboard shortcuts");
+    }
+    function startTour(force) {
+        K.tour([
+            { sel: ".slls-p2f-tabs", title: "Steps", text: "Work left to right: connect, inventory, decide, then run. Nothing changes in Fabric until you approve." },
+            { sel: "[data-palette]", title: "Command palette", text: "Press Ctrl+K to jump anywhere. Press ? for shortcuts." },
+        ], { key: "tour", force: !!force });
+    }
+    root.addEventListener("click", (event) => {
+        if (event.target.closest("[data-palette]")) showPalette();
+        else if (event.target.closest("[data-help]")) { showSheet(); }
+        else if (event.target.closest("[data-density-toggle]")) K.density(root.classList.contains("ui-compact") ? "comfortable" : "compact");
+    });
+    K.keys((k) => {
+        if (k === "palette") { showPalette(); return; }
+        if (k === "?") { showSheet(); return; }
+        if (k === "/") { const i = root.querySelector("input[type=search], input[data-search], input[type=text]"); if (i) i.focus(); return; }
+        const rows = Array.from(root.querySelectorAll(".slls-p2f-pane.active [data-detail], .active [data-detail]"));
+        if ((k === "j" || k === "k") && rows.length) {
+            const at = rows.indexOf(document.activeElement);
+            rows[Math.max(0, Math.min(rows.length - 1, at + (k === "j" ? 1 : -1)))].focus();
+            return;
+        }
+        if (k === "a" || k === "r") {
+            const row = document.activeElement && document.activeElement.closest ? document.activeElement.closest("tr, .slls-p2f-row") : null;
+            const btn = row && row.querySelector(k === "a" ? "[data-sug-accept]" : "[data-sug-reject]");
+            if (btn && !btn.disabled) btn.click();
+        }
+    });
 
     root.addEventListener("click", (event) => {
         const tab = event.target.closest("[data-tab]");
@@ -1165,7 +1281,7 @@ function render({ model, el }) {
             askConfirm(`${text} ${num(n)} operation(s)? Deferred and excluded operations leave the plan until reopened; approvals of changed operations no longer apply. Nothing changes in Fabric.`, payload);
             return;
         }
-        if (event.target.closest("[data-confirm]") && s.confirm) { const payload = s.confirm.payload; s.confirm = null; s.pick = {}; s.allSel = null; dispatch("bulk", payload); return; }
+        if (event.target.closest("[data-confirm]") && s.confirm) { const payload = s.confirm.payload; s.confirm = null; s.pick = {}; s.allSel = null; dispatch("bulk", payload); toastReview(payload); return; }
         if (event.target.closest("[data-confirm-cancel]")) { s.confirm = null; drawDecide(); return; }
         const gDecide = event.target.closest("[data-group-decide]");
         if (gDecide) { s.groupForm = s.groupForm === gDecide.dataset.groupDecide ? null : gDecide.dataset.groupDecide; drawDecide(); return; }
@@ -1187,12 +1303,13 @@ function render({ model, el }) {
         if (detailBtn) { s.detailOp = detailBtn.dataset.detail; dispatch("detail", { op_id: s.detailOp }); return; }
         if (event.target.closest("[data-detail-close]")) { s.detailOp = null; model.set("detail", {}); dispatch("detail", { op_id: "" }); return; }
         const oneBtn = event.target.closest("[data-one]");
-        if (oneBtn) { dispatch("bulk", JSON.parse(oneBtn.dataset.one)); return; }
+        if (oneBtn) { const payload = JSON.parse(oneBtn.dataset.one); dispatch("bulk", payload); toastReview(payload); return; }
         const exBtn = event.target.closest("[data-detail-exclude]");
         if (exBtn) {
             const reason = (root.querySelector("[data-detail-reason]") || {}).value || "";
             if (!reason.trim()) { s.confirm = null; model.set("status", { message: "Give a reason to exclude it.", kind: "error" }); drawStatus(); return; }
-            dispatch("bulk", bulkPayload("exclude", { op_ids: [exBtn.dataset.detailExclude] }, { reason }));
+            const exPayload = bulkPayload("exclude", { op_ids: [exBtn.dataset.detailExclude] }, { reason });
+            dispatch("bulk", exPayload); toastReview(exPayload);
             return;
         }
         const assignBtn = event.target.closest("[data-detail-assign]");
@@ -1483,7 +1600,15 @@ _WIDGET_JS = (
     .replace("__I_USERS__", _UI_ICONS["users"])
     .replace("__VIEWS__", json.dumps(list(VIEWS)))
 )
-_WIDGET_JS = _ui_fullscreen_setup_js() + "\n" + _UI_SEARCH_SELECT_JS + "\n" + _WIDGET_JS
+_WIDGET_JS = (
+    _ui_fullscreen_setup_js()
+    + "\n"
+    + _UI_SEARCH_SELECT_JS
+    + "\n"
+    + _UI_KIT_JS
+    + "\n"
+    + _WIDGET_JS
+)
 
 
 # ---------------------------------------------------------------------------
