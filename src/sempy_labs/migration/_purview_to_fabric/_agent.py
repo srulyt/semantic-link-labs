@@ -252,8 +252,12 @@ class PurviewToFabricSession:
 
     Every result is plain JSON-serializable data. Lists are paged
     (``rows``, ``total``, ``offset``, ``limit``, ``next_offset``) so 100k+
-    objects never need to be loaded at once by the caller.
+    objects never need to be loaded at once by the caller. Errors to expect:
+    ``session.ProposalError`` (with ``reasons``) and ``session.BlockedError``.
     """
+
+    ProposalError = proposals.ProposalError
+    BlockedError = None  # set below, to avoid importing the engine at import time
 
     def __init__(
         self,
@@ -1219,6 +1223,8 @@ class PurviewToFabricSession:
         models = self.read_models(plan=plan)
         written = {}
         for name, rows in models.items():
+            if name == "operations" and not plan:
+                continue  # left as last written; refreshing needs a plan
             table = self._run(
                 lambda: self._session.store.write_read_model(
                     name, state.migration["migration_id"], rows, READ_MODELS[name]
@@ -1226,6 +1232,15 @@ class PurviewToFabricSession:
             )
             written[name] = {"table": table, "rows": len(rows)}
         return written
+
+
+def _blocked_error():
+    from sempy_labs.migration._purview_to_fabric._engine import MigrationBlockedError
+
+    return MigrationBlockedError
+
+
+PurviewToFabricSession.BlockedError = _blocked_error()
 
 
 def _azure_credential_token(credential: Any, scope: str) -> Callable[[], str]:

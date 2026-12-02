@@ -221,7 +221,9 @@ def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
     value = change.get("value")
     result: Dict[str, Any] = {"intent": intent}
     if change.get("rationale"):
-        result["rationale"] = _text(change["rationale"], "The rationale")
+        result["rationale"] = redact_text(_text(change["rationale"], "The rationale"))[
+            0
+        ]
 
     if intent == "match":
         key = change.get("source_key")

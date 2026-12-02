@@ -459,3 +459,22 @@ def test_outside_fabric_a_credential_workspace_and_lakehouse_are_required(monkey
         _agent.purview_to_fabric_session("contoso", workspace="w", lakehouse="l")
     with pytest.raises(ValueError, match="both workspace and lakehouse"):
         _agent.purview_to_fabric_session("contoso", credential=SimpleNamespace())
+
+
+def test_secrets_in_suggestions_and_comments_are_redacted():
+    agent, *_ = _shared()
+    agent.plan()
+    op = agent.query("operations", filters={"status": "ready"})["rows"][0]["op_id"]
+    secret = "AccountKey=abcdEFGH1234567890abcdEFGH1234567890abcd=="
+    agent.propose(
+        [{"intent": "wave", "op_id": op, "value": "W", "rationale": f"uses {secret}"}],
+        rationale=f"Because password=hunter2 and {secret}",
+        evidence=secret,
+    )
+    agent.comment(op, f"The key is {secret}")
+    stored = json.dumps(
+        agent._session.state.records("proposals")
+        + agent._session.state.records("comments")
+    )
+    assert "hunter2" not in stored and "abcdEFGH1234" not in stored
+    assert stored.count("<redacted>") >= 5
