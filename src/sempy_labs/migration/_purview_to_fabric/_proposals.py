@@ -41,7 +41,9 @@ INTENTS = (
     "priority",
     "assign",
     "note",
+    "review",
 )
+REVIEW_STATUSES = ("deferred", "excluded", "acknowledged")
 MAX_TEXT = 4000
 MAX_CHANGES = 5000
 COMMENT_KINDS = ("comment", "review_request")
@@ -76,6 +78,15 @@ class PlanContext:
         for op in self.ops.values():
             self.source_keys.update(op.get("source_keys") or [])
         self._people: Optional[List[Dict[str, Any]]] = None
+        self._decisions: Any = None
+
+    @property
+    def decisions(self) -> Any:
+        if self._decisions is None:
+            from sempy_labs.migration._purview_to_fabric._planning import Decisions
+
+            self._decisions = Decisions(self.session.state)
+        return self._decisions
 
     def people(self) -> List[Dict[str, Any]]:
         if self._people is None:
@@ -121,6 +132,12 @@ def allowed_intents(op: Dict[str, Any], ctx: PlanContext) -> Dict[str, Any]:
         "priority": {"level": list(PRIORITY_LEVELS) + [None]},
         "assign": "{'object_id' | 'upn' | 'name', 'scope'} or null",
         "note": "text added as a comment when accepted",
+        "review": {
+            "status": ["acknowledged", None]
+            + ([] if ctx.locked(op) else ["deferred", "excluded"]),
+            "reason": "required for 'excluded'",
+            "until": "optional wave or date for 'deferred'",
+        },
     }
     if ctx.locked(op):
         return allowed
@@ -273,6 +290,8 @@ def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
         result.update(subject=subject, aspect="note", value=_text(value, "A note"))
         result["current"] = None
         return result
+    if intent == "review":
+        return _review_change(result, op, value, ctx)
     if intent == "wave":
         if value is not None:
             value = _text(value, "The wave name")
@@ -408,6 +427,69 @@ def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
     return result
 
 
+def _review_change(
+    result: Dict[str, Any], op: Dict[str, Any], value: Any, ctx: PlanContext
+) -> Dict[str, Any]:
+    """Defer, exclude or acknowledge an operation, or reopen it (``value`` None).
+
+    Deferring and excluding leave the operation out of the plan (``include``
+    false), so it is never approved or executed while hidden; reopening puts it
+    back. The source revision is kept, so a hidden operation resurfaces when its
+    source changes.
+    """
+
+    base = _base(op)
+    current = ctx.decisions.get(base, "review")
+    current = current if isinstance(current, dict) else None
+    extra: List[Tuple[str, str, Any]] = []
+    if isinstance(value, str):
+        value = {"status": value}
+    if value is not None:
+        if not isinstance(value, dict) or value.get("status") not in REVIEW_STATUSES:
+            raise _Invalid(
+                f"A review is {{'status': one of {', '.join(REVIEW_STATUSES)}, 'reason', "
+                "'until'}} or null to reopen."
+            )
+        status = value["status"]
+        if status in ("deferred", "excluded") and ctx.locked(op):
+            raise _Invalid(f"Operation {op['op_id']!r} is already applied.")
+        if status == "acknowledged" and op.get("status") == "ready":
+            raise _Invalid(
+                "A ready operation is approved, deferred or excluded, not acknowledged."
+            )
+        reason = _text(value["reason"], "The reason") if value.get("reason") else None
+        if status == "excluded" and not reason:
+            raise _Invalid("Excluding an operation needs a reason.")
+        value = {
+            "status": status,
+            "reason": redact_text(reason)[0] if reason else None,
+            "until": (
+                _text(value["until"], "Until")[:100] if value.get("until") else None
+            ),
+            "source_hashes": list(op.get("source_hashes") or []),
+            "included_before": bool(op.get("included")),
+            "status_before": op.get("status"),
+        }
+        if status in ("deferred", "excluded") and op.get("included"):
+            extra.append((op["op_id"], "include", False))
+    elif current is None:
+        raise _Invalid(
+            f"Operation {op['op_id']!r} is not deferred, excluded or acknowledged."
+        )
+    elif current.get("status") in ("deferred", "excluded") and current.get(
+        "included_before"
+    ):
+        extra.append((op["op_id"], "include", True))
+    result.update(
+        subject=base,
+        aspect="review",
+        value=value,
+        current=(current or {}).get("status"),
+        extra=extra,
+    )
+    return result
+
+
 def check_changes(
     changes: Iterable[Any], ctx: PlanContext
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -438,8 +520,12 @@ def check_changes(
     return valid, reasons
 
 
-def _decision(change: Dict[str, Any]) -> Tuple[str, str, Any]:
-    return change["subject"], change["aspect"], change["value"]
+def _decisions_of(change: Dict[str, Any]) -> List[Tuple[str, str, Any]]:
+    """The recorded decisions of one change (a review can also set ``include``)."""
+
+    return [(change["subject"], change["aspect"], change["value"])] + [
+        tuple(e) for e in change.get("extra") or []
+    ]
 
 
 def _author(session: Any) -> Tuple[Optional[str], Dict[str, Any]]:
@@ -503,7 +589,7 @@ def apply_direct(
             reasons,
         )
     notes = [c for c in valid if c["aspect"] == "note"]
-    decisions = [_decision(c) for c in valid if c["aspect"] != "note"]
+    decisions = [d for c in valid if c["aspect"] != "note" for d in _decisions_of(c)]
     for note in notes:
         add_comment(session, note["subject"], note["value"], save=False)
     plan = (
@@ -519,6 +605,8 @@ def apply_direct(
         "changes": [
             {k: c[k] for k in ("intent", "subject", "aspect", "value")} for c in valid
         ],
+        # The revised plan, for the tool to show without planning again.
+        "plan": plan,
     }
 
 
@@ -561,6 +649,7 @@ def propose(
     recorded = []
     for number, change in enumerate(valid, start=1):
         base = change.pop("current", None)
+        change.pop("extra", None)
         recorded.append(
             dict(change, change_id=f"c{number}", base=base, status=contract.CHANGE_OPEN)
         )
@@ -779,17 +868,18 @@ def accept_changes(
         if now["aspect"] == "note":
             notes.append((proposal, now))
         else:
-            decisions.append(_decision(now))
-            suggested.append(
-                {
-                    "proposal_id": proposal["proposal_id"],
-                    "change_id": change["change_id"],
-                    "author": proposal.get("author"),
-                    "author_identity": proposal.get("author_identity"),
-                    "provenance": proposal.get("provenance"),
-                    "accepted_by": actor,
-                }
-            )
+            for decision in _decisions_of(now):
+                decisions.append(decision)
+                suggested.append(
+                    {
+                        "proposal_id": proposal["proposal_id"],
+                        "change_id": change["change_id"],
+                        "author": proposal.get("author"),
+                        "author_identity": proposal.get("author_identity"),
+                        "provenance": proposal.get("provenance"),
+                        "accepted_by": actor,
+                    }
+                )
         accepted.setdefault(proposal["proposal_id"], {})[change["change_id"]] = {
             "status": contract.CHANGE_ACCEPTED,
             "decided_by": actor,

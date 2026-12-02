@@ -1,0 +1,375 @@
+"""Work queues, review statuses, facets and groups over the plan's operations.
+
+Large estates are triaged as groups rather than item lists: operations that
+share a kind and a reason (for example 5,000 shortcuts that all need a Fabric
+connection) form one group, split by the source account or workspace they
+belong to. Everything here is computed in the notebook from the operation rows;
+the browser only receives counts, one page of groups and one page of items.
+
+Review statuses (recorded as ``review`` decisions, reversible):
+
+* ``deferred`` - not now (optionally until a wave or date); the operation is
+  left out of the plan until it is reopened.
+* ``excluded`` - will not migrate, with a reason; left out of the plan.
+* ``acknowledged`` - reviewed and accepted as it is (typically guided work, a
+  gap or preserved metadata); nothing changes.
+
+Hidden operations come back by themselves, flagged, when their source changes.
+"""
+
+import re
+from collections import Counter
+from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import urlparse
+
+from sempy_labs.migration._purview_to_fabric import _contract as contract
+
+QUEUES = (
+    "needs",
+    "suggestions",
+    "matching",
+    "ready",
+    "blocked",
+    "drifted",
+    "done",
+    "hidden",
+)
+REVIEW_STATUSES = ("deferred", "excluded", "acknowledged")
+FACETS = (
+    "kind",
+    "source",
+    "disposition",
+    "status",
+    "workspace",
+    "assignee",
+    "wave",
+    "priority",
+)
+GROUP_PAGE = 20
+SUB_CAP = 25
+FACET_CAP = 50
+_SEARCHED = ("title", "source_label", "destination_label", "source_qn", "op_id")
+_ATTENTION = ("pending", "blocked", "uncertain", "failed")
+
+
+def host_of(qualified_name: Optional[str]) -> Optional[str]:
+    """The account or server of a qualified name (``https://acct.dfs...`` -> ``acct``)."""
+
+    if not qualified_name:
+        return None
+    try:
+        parsed = urlparse(qualified_name)
+        if parsed.netloc:
+            return parsed.netloc.split("@")[-1].split(".")[0] or None
+    except ValueError:
+        pass
+    return qualified_name.split("/")[0][:60] or None
+
+
+def reason_key(text: Optional[str]) -> str:
+    """Reasons that differ only in the names they quote, or in numbers, are one reason."""
+
+    return re.sub(r"\d+", "N", (text or "").split("'")[0]).strip()[:160]
+
+
+def reason_label(text: Optional[str]) -> str:
+    text = text or ""
+    if "'" not in text:
+        return text
+    return text.split("'")[0].strip() + " \u2026 (each names its own)"
+
+
+def home_queue(row: Dict[str, Any]) -> str:
+    """The queue an operation belongs to when hiding is ignored."""
+
+    status = row.get("status")
+    review = row.get("review") or {}
+    if review.get("status") in ("deferred", "excluded") and status == "excluded":
+        # Hiding left it out of the plan; it belongs where it was before.
+        status = review.get("status_before") or status
+    if row.get("outcome") == contract.APPLIED or status == "applied":
+        return "done"
+    if row.get("resurfaced"):
+        return "needs"
+    if status in ("noop", "excluded", "deferred"):
+        return "hidden"
+    if row.get("drifted"):
+        return "drifted"
+    if status == "blocked" or row.get("outcome") in _ATTENTION:
+        return "blocked"
+    if status == "ready":
+        return "ready"
+    return "needs"
+
+
+def queue_of(row: Dict[str, Any]) -> str:
+    review = (row.get("review") or {}).get("status")
+    if review in REVIEW_STATUSES and not row.get("resurfaced"):
+        return "hidden"
+    return home_queue(row)
+
+
+def enrich(
+    rows: List[Dict[str, Any]],
+    ops: Dict[str, Dict[str, Any]],
+    decisions: Any,
+    assets: Dict[str, Dict[str, Any]],
+    open_by_op: Dict[str, int],
+) -> None:
+    """Add review status, source, account, suggestions and queue to operation rows."""
+
+    for row in rows:
+        op = ops.get(row["op_id"]) or {}
+        base = op.get("base_op") or row["op_id"]
+        review = decisions.get(base, "review")
+        record = decisions.record(base, "review") if review else None
+        provenance = (record or {}).get("provenance") or {}
+        resurfaced = bool(
+            isinstance(review, dict)
+            and review.get("status") in REVIEW_STATUSES
+            and review.get("source_hashes") is not None
+            and list(review["source_hashes"]) != list(op.get("source_hashes") or [])
+        )
+        asset = next(
+            (assets[k] for k in op.get("source_keys") or [] if k in assets), None
+        )
+        row["review"] = (
+            dict(
+                {
+                    k: review.get(k)
+                    for k in ("status", "reason", "until", "status_before")
+                },
+                by=provenance.get("actor"),
+                at=provenance.get("decided_at"),
+            )
+            if isinstance(review, dict)
+            else None
+        )
+        row["resurfaced"] = resurfaced
+        row["source"] = (asset or {}).get("source") or (
+            "Definitions" if row.get("phase") == "definitions" else "Other metadata"
+        )
+        row["source_qn"] = (asset or {}).get("qualified_name")
+        row["account"] = host_of((asset or {}).get("qualified_name"))
+        row["suggested"] = open_by_op.get(row["op_id"], 0)
+        row["reason"] = reason_key((row.get("blockers") or [""])[0])
+        row["home_queue"] = home_queue(row)
+        row["queue"] = queue_of(row)
+
+
+def queue_counts(
+    rows: Iterable[Dict[str, Any]], suggestions: int, matching: int
+) -> Dict[str, int]:
+    counts = Counter(r["queue"] for r in rows)
+    result = {q: counts.get(q, 0) for q in QUEUES}
+    result["suggestions"] = suggestions
+    result["matching"] = matching
+    return result
+
+
+def _facet_value(row: Dict[str, Any], facet: str) -> Optional[str]:
+    if facet == "workspace":
+        return row.get("scope")
+    if facet == "assignee":
+        return row.get("assignee_key")
+    return row.get(facet)
+
+
+def _in_queue(row: Dict[str, Any], queue: str, show_hidden: bool) -> bool:
+    if not queue:
+        return show_hidden or row["queue"] != "hidden"
+    if row["queue"] == queue:
+        return True
+    return show_hidden and row["queue"] == "hidden" and row["home_queue"] == queue
+
+
+def matching(
+    rows: Iterable[Dict[str, Any]], params: Dict[str, Any], skip: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Rows in the selected queue that match the search and facets (``skip`` ignores one facet)."""
+
+    queue = params.get("queue") or ""
+    show_hidden = bool(params.get("show_hidden"))
+    query = str(params.get("query") or "").strip().casefold()
+    result = []
+    for row in rows:
+        if not _in_queue(row, queue, show_hidden):
+            continue
+        if query and not any(
+            query in str(row.get(f) or "").casefold() for f in _SEARCHED
+        ):
+            continue
+        ok = True
+        for facet in FACETS:
+            wanted = params.get(facet)
+            if not wanted or facet == skip:
+                continue
+            if facet == "assignee" and wanted == "__mine":
+                ok = bool(row.get("assigned_to_me"))
+            elif facet == "assignee" and wanted == "__none":
+                ok = not (row.get("assigned_actor") or row.get("assigned_scope"))
+            elif facet in ("wave", "priority") and wanted == "__none":
+                ok = not row.get(facet)
+            else:
+                ok = str(_facet_value(row, facet) or "") == str(wanted)
+            if not ok:
+                break
+        if ok and params.get("suggested") and not row.get("suggested"):
+            ok = False
+        if ok and params.get("resurfaced") and not row.get("resurfaced"):
+            ok = False
+        if ok:
+            result.append(row)
+    return result
+
+
+def facet_counts(
+    rows: List[Dict[str, Any]],
+    params: Dict[str, Any],
+    labels: Dict[str, Dict[str, str]],
+) -> Dict[str, List[List[Any]]]:
+    """``{facet: [[value, label, count], ...]}`` for the current queue and other facets."""
+
+    result = {}
+    for facet in FACETS:
+        counts = Counter(
+            str(_facet_value(r, facet) or "")
+            for r in matching(rows, params, skip=facet)
+        )
+        names = labels.get(facet) or {}
+        result[facet] = [
+            [value, names.get(value) or value or "(none)", n]
+            for value, n in counts.most_common(FACET_CAP)
+        ]
+    return result
+
+
+def common_decisions(
+    rows: List[Dict[str, Any]], reason: str = ""
+) -> List[Dict[str, Any]]:
+    """The decisions every open operation in ``rows`` offers in the same form; the one
+    that answers the rows' blocker (for example the connection) comes first."""
+
+    open_rows = [
+        r
+        for r in rows
+        if r.get("outcome") != contract.APPLIED
+        and r.get("status") not in ("applied", "noop")
+    ]
+    if not open_rows:
+        return []
+    found: List[Dict[str, Any]] = []
+    choices = {
+        (
+            r.get("choice_aspect"),
+            tuple(str(c.get("value")) for c in r.get("choices") or []),
+        )
+        for r in open_rows
+    }
+    if len(choices) == 1:
+        aspect, values = next(iter(choices))
+        if aspect and values:
+            labels = {
+                str(c.get("value")): c.get("label")
+                for c in open_rows[0].get("choices") or []
+            }
+            found.append(
+                {
+                    "intent": "choice",
+                    "aspect": aspect,
+                    "label": aspect.replace("_", " ").capitalize(),
+                    "options": [[v, labels.get(v) or v] for v in values],
+                }
+            )
+    aspects = None
+    for row in open_rows:
+        texts = {
+            i.get("aspect")
+            for i in row.get("inputs") or []
+            if (i.get("kind") or "text") == "text"
+        }
+        aspects = texts if aspects is None else aspects & texts
+    first = {i.get("aspect"): i for i in open_rows[0].get("inputs") or []}
+    for aspect in sorted(aspects or []):
+        found.append(
+            {
+                "intent": "input",
+                "aspect": aspect,
+                "label": first[aspect].get("label") or aspect,
+            }
+        )
+    words = (reason or "").casefold()
+    found.sort(key=lambda d: d["aspect"].casefold() not in words)
+    return found
+
+
+def _summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "count": len(rows),
+        "suggested": sum(1 for r in rows if r.get("suggested")),
+        "critical": sum(1 for r in rows if r.get("priority") == "critical"),
+        "hidden": sum(1 for r in rows if r["queue"] == "hidden"),
+        "resurfaced": sum(1 for r in rows if r.get("resurfaced")),
+        "statuses": dict(Counter(r.get("status") for r in rows)),
+    }
+
+
+def group_key(row: Dict[str, Any]) -> str:
+    return contract.payload_hash([row.get("kind"), row.get("reason")])[:16]
+
+
+def sub_label(row: Dict[str, Any]) -> str:
+    if row.get("account"):
+        return f"{row['source']} \u00b7 {row['account']}"
+    return row.get("scope_name") or row.get("scope") or "Tenant-wide"
+
+
+def sub_key(row: Dict[str, Any]) -> str:
+    return contract.payload_hash(sub_label(row))[:16]
+
+
+def groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Operations grouped by kind and reason, then by source account or workspace."""
+
+    by_group: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        by_group.setdefault(group_key(row), []).append(row)
+    result = []
+    for key, members in by_group.items():
+        subs: Dict[str, List[Dict[str, Any]]] = {}
+        for row in members:
+            subs.setdefault(sub_key(row), []).append(row)
+        sub_rows = sorted(subs.values(), key=lambda s: (-len(s), sub_label(s[0])))
+        first = members[0]
+        reason_text = (first.get("blockers") or [""])[0]
+        result.append(
+            {
+                "key": key,
+                "kind": first.get("kind"),
+                "reason": reason_label(reason_text) if first.get("reason") else "",
+                **_summary(members),
+                "decisions": common_decisions(members, reason_text),
+                "subs": [
+                    {
+                        "key": sub_key(s[0]),
+                        "label": sub_label(s[0]),
+                        **_summary(s),
+                        "decisions": common_decisions(s, reason_text),
+                    }
+                    for s in sub_rows[:SUB_CAP]
+                ],
+                "subs_total": len(sub_rows),
+            }
+        )
+    result.sort(key=lambda g: (-g["critical"], -g["count"], str(g["kind"])))
+    return result
+
+
+def in_group(
+    rows: Iterable[Dict[str, Any]], group: Optional[str], sub: Optional[str]
+) -> List[Dict[str, Any]]:
+    return [
+        r
+        for r in rows
+        if (not group or group_key(r) == group) and (not sub or sub_key(r) == sub)
+    ]

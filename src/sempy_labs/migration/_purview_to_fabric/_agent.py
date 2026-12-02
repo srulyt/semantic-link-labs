@@ -247,6 +247,113 @@ def _compact(op: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def explain_operation(
+    session: Any, ctx: proposals.PlanContext, row: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Everything about one operation (see :meth:`PurviewToFabricSession.explain`)."""
+
+    op_id = row["op_id"]
+    op = ctx.ops[op_id]
+    state = session.state
+    snapshot = state.latest_snapshot()
+    objects = []
+    for key in (op.get("source_keys") or [])[:20]:
+        record = (
+            state.get("source_objects", f"{snapshot['snapshot_id']}|{key}")
+            if snapshot
+            else None
+        )
+        if record:
+            payload = record.get("payload") or {}
+            description = payload.get("description") or (
+                payload.get("attributes") or {}
+            ).get("description")
+            objects.append(
+                {
+                    k: record.get(k)
+                    for k in (
+                        "object_key",
+                        "object_type",
+                        "name",
+                        "qualified_name",
+                        "source_type",
+                    )
+                }
+                | {
+                    "description": (
+                        redact(str(description)[:1000])[0] if description else None
+                    )
+                }
+            )
+    decisions = Decisions(state)
+    history = []
+    for record in state.records("decisions"):
+        if record.get("source_key") not in (op_id, op.get("base_op")):
+            continue
+        provenance = record.get("provenance") or {}
+        history.append(
+            {
+                "aspect": record.get("choice"),
+                "value": (record.get("destination") or {}).get("value"),
+                "actor": provenance.get("actor"),
+                "at": provenance.get("decided_at"),
+                "reason": provenance.get("reason"),
+                "via": provenance.get("via"),
+                "suggested": provenance.get("suggested"),
+            }
+        )
+    history.sort(key=lambda h: h.get("at") or "")
+    depends = [
+        {
+            "op_id": d,
+            "title": (ctx.ops.get(d) or {}).get("title"),
+            "status": (ctx.ops.get(d) or {}).get("status"),
+        }
+        for d in op.get("depends_on") or []
+    ]
+    result = {
+        "operation": row
+        | {
+            k: op.get(k)
+            for k in (
+                "choices",
+                "inputs",
+                "checklist",
+                "disclosures",
+                "destination",
+                "source_keys",
+            )
+        },
+        "source_objects": objects,
+        "depends_on": depends,
+        "dependents": sum(
+            1 for o in ctx.ops.values() if op_id in (o.get("depends_on") or [])
+        ),
+        "decisions": history,
+        "conflicts": [
+            aspect
+            for (subject, aspect) in decisions.conflicts
+            if subject in (op_id, op.get("base_op"))
+        ],
+        "comments": [
+            proposals.comment_view(c)
+            for c in proposals.comments_by_subject(state).get(op_id) or []
+        ],
+        "open_suggestions": [
+            {
+                "proposal_id": p["proposal_id"],
+                "change_id": c["change_id"],
+                "intent": c["intent"],
+                "value": c.get("value"),
+            }
+            for p, c in proposals.open_changes(state)
+            if c.get("op_id") == op_id
+        ],
+        "allowed": proposals.allowed_intents(op, ctx),
+    }
+    return json.loads(json.dumps(result, default=str))
+
+
 class PurviewToFabricSession:
     """A migration opened from Python (see :func:`purview_to_fabric_session`).
 
@@ -484,104 +591,7 @@ class PurviewToFabricSession:
                 f"No operation {op_id!r} in plan revision {ctx.plan.get('revision')}."
             )
         row = next(r for r in self._operation_rows() if r["op_id"] == op_id)
-        state = self._session.state
-        snapshot = state.latest_snapshot()
-        objects = []
-        for key in (op.get("source_keys") or [])[:20]:
-            record = (
-                state.get("source_objects", f"{snapshot['snapshot_id']}|{key}")
-                if snapshot
-                else None
-            )
-            if record:
-                payload = record.get("payload") or {}
-                description = payload.get("description") or (
-                    payload.get("attributes") or {}
-                ).get("description")
-                objects.append(
-                    {
-                        k: record.get(k)
-                        for k in (
-                            "object_key",
-                            "object_type",
-                            "name",
-                            "qualified_name",
-                            "source_type",
-                        )
-                    }
-                    | {
-                        "description": (
-                            redact(str(description)[:1000])[0] if description else None
-                        )
-                    }
-                )
-        decisions = Decisions(state)
-        history = []
-        for record in state.records("decisions"):
-            if record.get("source_key") not in (op_id, op.get("base_op")):
-                continue
-            provenance = record.get("provenance") or {}
-            history.append(
-                {
-                    "aspect": record.get("choice"),
-                    "value": (record.get("destination") or {}).get("value"),
-                    "actor": provenance.get("actor"),
-                    "at": provenance.get("decided_at"),
-                    "reason": provenance.get("reason"),
-                    "via": provenance.get("via"),
-                    "suggested": provenance.get("suggested"),
-                }
-            )
-        history.sort(key=lambda h: h.get("at") or "")
-        depends = [
-            {
-                "op_id": d,
-                "title": (ctx.ops.get(d) or {}).get("title"),
-                "status": (ctx.ops.get(d) or {}).get("status"),
-            }
-            for d in op.get("depends_on") or []
-        ]
-        result = {
-            "operation": row
-            | {
-                k: op.get(k)
-                for k in (
-                    "choices",
-                    "inputs",
-                    "checklist",
-                    "disclosures",
-                    "destination",
-                    "source_keys",
-                )
-            },
-            "source_objects": objects,
-            "depends_on": depends,
-            "dependents": sum(
-                1 for o in ctx.ops.values() if op_id in (o.get("depends_on") or [])
-            ),
-            "decisions": history,
-            "conflicts": [
-                aspect
-                for (subject, aspect) in decisions.conflicts
-                if subject in (op_id, op.get("base_op"))
-            ],
-            "comments": [
-                proposals.comment_view(c)
-                for c in proposals.comments_by_subject(state).get(op_id) or []
-            ],
-            "open_suggestions": [
-                {
-                    "proposal_id": p["proposal_id"],
-                    "change_id": c["change_id"],
-                    "intent": c["intent"],
-                    "value": c.get("value"),
-                }
-                for p, c in proposals.open_changes(state)
-                if c.get("op_id") == op_id
-            ],
-            "allowed": proposals.allowed_intents(op, ctx),
-        }
-        return json.loads(json.dumps(result, default=str))
+        return explain_operation(self._session, ctx, row)
 
     # -- queries --------------------------------------------------------------------
     def _object_rows(self) -> List[Dict[str, Any]]:

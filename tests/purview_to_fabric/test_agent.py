@@ -123,8 +123,11 @@ def test_an_agent_proposes_and_a_person_accepts_or_rejects_in_the_tool():
     }
     comments = [c for c in state.records("comments") if c["subject"] == domain["op_id"]]
     assert comments[0]["provenance"]["agent"] == "Test Agent"
-    page = widget.view_definitions["rows"]
-    shown = next(r for r in page if r["op_id"] == domain["op_id"])
+    controller.handle({"action": "detail", "op_id": domain["op_id"]})
+    assert widget.detail["operation"]["choice"] == "defer"
+    shown = controller._with_comments(
+        next(r for r in controller.rows if r["op_id"] == domain["op_id"])
+    )
     assert (
         shown["comments_total"] == 1
         and shown["comments"][0]["text"] == "The CFO team owns Finance."

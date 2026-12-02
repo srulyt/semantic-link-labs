@@ -736,9 +736,25 @@ def test_large_plans_and_inventories_reach_the_browser_in_small_pages():
     assert stats["total"] == 10_000 and stats["ready"] > 0
     assert widget.view_assets["total"] == 130_000
     assert len(widget.view_assets["rows"]) <= _widget.PAGE_ROWS
-    for phase, count in stats["by_phase"].items():
-        page = getattr(widget, f"view_{phase}")
-        assert page["total"] == count and len(page["rows"]) <= _widget.PAGE_ROWS
+    assert (
+        sum(
+            widget.decide["queues"][q]
+            for q in ("needs", "ready", "blocked", "drifted", "done", "hidden")
+        )
+        == 10_000
+    )
+    assert len(widget.view_groups["rows"]) <= 20
+    group = widget.view_groups["rows"][0]
+    controller.handle(
+        {
+            "action": "view",
+            "view": "items",
+            "group": group["key"],
+            "sub": group["subs"][0]["key"],
+        }
+    )
+    assert widget.view_items["total"] == group["subs"][0]["count"]
+    assert len(widget.view_items["rows"]) <= _widget.PAGE_ROWS
     controller.handle({"action": "view", "view": "assets", "query": "4242"})
     assert widget.view_assets["total"] and all(
         "4242" in a["name"] for a in widget.view_assets["rows"]
