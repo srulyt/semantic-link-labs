@@ -606,6 +606,7 @@ class LakehouseStateStore(StateStore):
                 if (
                     type(exc).__name__ == "TableNotFoundError"
                     or "not found" in str(exc).lower()
+                    or "no files in log segment" in str(exc).lower()
                 ):
                     return False
                 raise

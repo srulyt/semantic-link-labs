@@ -46,6 +46,9 @@ FACETS = (
     "priority",
 )
 GROUP_PAGE = 20
+# Impact: the customer's priority first, then how much other work waits for it.
+PRIORITY_WEIGHT = {"critical": 1000, "high": 100, "medium": 10, "low": 1}
+SORTS = ("impact", "count", "name")
 SUB_CAP = 25
 FACET_CAP = 50
 _SEARCHED = ("title", "source_label", "destination_label", "source_qn", "op_id")
@@ -116,8 +119,12 @@ def enrich(
     assets: Dict[str, Dict[str, Any]],
     open_by_op: Dict[str, int],
 ) -> None:
-    """Add review status, source, account, suggestions and queue to operation rows."""
+    """Add review status, source, account, suggestions, impact and queue to rows."""
 
+    dependents: Dict[str, int] = {}
+    for op in ops.values():
+        for dep in op.get("depends_on") or []:
+            dependents[dep] = dependents.get(dep, 0) + 1
     for row in rows:
         op = ops.get(row["op_id"]) or {}
         base = op.get("base_op") or row["op_id"]
@@ -153,6 +160,8 @@ def enrich(
         row["account"] = host_of((asset or {}).get("qualified_name"))
         row["suggested"] = open_by_op.get(row["op_id"], 0)
         row["reason"] = reason_key((row.get("blockers") or [""])[0])
+        row["dependents"] = dependents.get(row["op_id"], 0)
+        row["impact"] = PRIORITY_WEIGHT.get(row.get("priority"), 0) + row["dependents"]
         row["home_queue"] = home_queue(row)
         row["queue"] = queue_of(row)
 
@@ -312,6 +321,7 @@ def _summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "critical": sum(1 for r in rows if r.get("priority") == "critical"),
         "hidden": sum(1 for r in rows if r["queue"] == "hidden"),
         "resurfaced": sum(1 for r in rows if r.get("resurfaced")),
+        "impact": sum(r.get("impact", 0) for r in rows),
         "statuses": dict(Counter(r.get("status") for r in rows)),
     }
 
@@ -330,8 +340,12 @@ def sub_key(row: Dict[str, Any]) -> str:
     return contract.payload_hash(sub_label(row))[:16]
 
 
-def groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Operations grouped by kind and reason, then by source account or workspace."""
+def groups(rows: List[Dict[str, Any]], sort: str = "impact") -> List[Dict[str, Any]]:
+    """Operations grouped by kind and reason, then by source account or workspace.
+
+    ``sort`` is ``impact`` (critical work, then priority and dependent work, then
+    size), ``count`` or ``name``.
+    """
 
     by_group: Dict[str, List[Dict[str, Any]]] = {}
     for row in rows:
@@ -341,7 +355,14 @@ def groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         subs: Dict[str, List[Dict[str, Any]]] = {}
         for row in members:
             subs.setdefault(sub_key(row), []).append(row)
-        sub_rows = sorted(subs.values(), key=lambda s: (-len(s), sub_label(s[0])))
+        sub_rows = sorted(
+            subs.values(),
+            key=lambda s: (
+                (-sum(r.get("impact", 0) for r in s) if sort == "impact" else 0),
+                -len(s),
+                sub_label(s[0]),
+            ),
+        )
         first = members[0]
         reason_text = (first.get("blockers") or [""])[0]
         result.append(
@@ -363,7 +384,14 @@ def groups(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "subs_total": len(sub_rows),
             }
         )
-    result.sort(key=lambda g: (-g["critical"], -g["count"], str(g["kind"])))
+    if sort == "name":
+        result.sort(key=lambda g: (str(g["kind"]), str(g["reason"])))
+    elif sort == "count":
+        result.sort(key=lambda g: (-g["count"], str(g["kind"])))
+    else:
+        result.sort(
+            key=lambda g: (-g["critical"], -g["impact"], -g["count"], str(g["kind"]))
+        )
     return result
 
 

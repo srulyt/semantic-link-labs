@@ -503,6 +503,17 @@ class PurviewToFabricSession:
         except Exception:
             pass
 
+    def _fresh_context(self) -> proposals.PlanContext:
+        """The plan to check changes against: the last one built in this session, after
+        adopting others' decisions (planning again takes minutes on large estates; a
+        person accepting a suggestion checks it against the current plan anyway)."""
+
+        if self._ctx is None:
+            return self._context(refresh=True)
+        self._adopt(SHARED_COLLECTIONS)
+        self._ctx._decisions = None
+        return self._ctx
+
     def _context(self, refresh: bool = False) -> proposals.PlanContext:
         if self._ctx is None or refresh:
             self._adopt(SHARED_COLLECTIONS)
@@ -1003,7 +1014,7 @@ class PurviewToFabricSession:
                 title=title,
                 evidence=evidence,
                 strict=strict,
-                ctx=self._context(refresh=True),
+                ctx=self._fresh_context(),
             )
         )
 
@@ -1058,7 +1069,7 @@ class PurviewToFabricSession:
                 self._session,
                 changes,
                 rationale=rationale,
-                ctx=self._context(refresh=True),
+                ctx=self._fresh_context(),
             )
         )
         self._ctx = None

@@ -191,6 +191,24 @@ select.slls-p2f-inline, button.slls-p2f-inline { max-width:100%; }
 .slls-p2f-items { padding:0 12px 10px 34px; }
 .slls-p2f-groupform { padding:0 12px 10px 34px; display:flex; flex-direction:column; gap:6px; }
 .slls-p2f-table tr.sel td { background:var(--ui-accent-soft); }
+.slls-p2f-table .slls-p2f-btn { white-space:nowrap; }
+.slls-p2f-connectbox > summary { cursor:pointer; color:var(--ui-text-secondary); margin:4px 0 12px; font-weight:600; }
+.slls-p2f-funnel { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin-bottom:16px; }
+.slls-p2f-step-card { text-align:left; border:1px solid var(--ui-border); border-radius:8px; padding:12px 14px; background:var(--ui-bg); color:var(--ui-text); cursor:pointer; }
+.slls-p2f-step-card:hover { border-color:var(--ui-accent); }
+.slls-p2f-step-card .v { font-size:24px; font-weight:650; font-variant-numeric:tabular-nums; }
+.slls-p2f-step-card .l { font-size:12px; color:var(--ui-text-secondary); }
+.slls-p2f-step-card .s { font-size:11.5px; color:var(--ui-text-tertiary); margin-top:2px; }
+.slls-p2f-bar { display:flex; height:10px; border-radius:999px; overflow:hidden; background:var(--ui-bg-secondary); border:1px solid var(--ui-border); }
+.slls-p2f-bar span { display:block; height:100%; }
+.slls-p2f-q-applied { background:var(--ui-accent); } .slls-p2f-q-ready { background:var(--ui-accent); opacity:.55; }
+.slls-p2f-q-needs { background:var(--ui-text-secondary); opacity:.6; } .slls-p2f-q-blocked { background:var(--ui-danger-text); } .slls-p2f-q-hidden { background:var(--ui-text-tertiary); opacity:.3; }
+.slls-p2f-legend { display:flex; gap:12px; flex-wrap:wrap; font-size:11.5px; color:var(--ui-text-secondary); margin-bottom:8px; }
+.slls-p2f-legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
+.slls-p2f-agentnote { display:flex; gap:8px; align-items:flex-start; font-size:12.5px; color:var(--ui-text-secondary); padding:8px 12px; border:1px dashed var(--ui-border-strong); border-radius:8px; margin-bottom:14px; }
+.slls-p2f-agentnote svg { width:15px; height:15px; flex:none; margin-top:1px; color:var(--ui-accent); }
+.slls-p2f-crumbs { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12.5px; margin-bottom:10px; color:var(--ui-text-secondary); }
+@media (max-width:860px) { .slls-p2f-funnel { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 .slls-p2f-railhead { margin:12px 10px 4px; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--ui-text-tertiary); }
 .slls-p2f-rules { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
 .slls-p2f-rule { font-size:12px; padding:4px 8px; border:1px solid var(--ui-border); border-radius:8px; background:var(--ui-bg-secondary); }
@@ -219,7 +237,7 @@ function render({ model, el }) {
         sync: `__I_SYNC__`, users: `__I_USERS__`,
     };
     const TABS = [
-        ["connect", "Connect", I.link], ["inventory", "Explore", I.scan], ["decide", "Decide", I.book],
+        ["connect", "Home", I.link], ["inventory", "Explore", I.scan], ["decide", "Decide", I.book],
         ["tasks", "Organize", I.users], ["execute", "Run", I.play], ["history", "History", I.history], ["readiness", "Readiness", I.check],
     ];
     const DISPOSITION_CLASS = { "Execute": "d-execute", "Guided": "d-guided", "Preserve/defer": "d-preserve", "Gap": "d-gap", "Stretch": "d-stretch" };
@@ -286,6 +304,8 @@ function render({ model, el }) {
     // ---------------------------------------------------------------- Connect form (built once)
     const connectPane = pane("connect");
     connectPane.innerHTML = `
+        <div data-home></div>
+        <details class="slls-p2f-connectbox" data-connect-box open><summary>Connection and permissions</summary>
         <div class="slls-p2f-grid">
             <div>
                 <div class="slls-p2f-card">
@@ -314,7 +334,7 @@ function render({ model, el }) {
             </div>
             <div data-connection></div>
         </div>
-        <div data-preflight></div>`;
+        <div data-preflight></div></details>`;
     connectPane.querySelectorAll("[data-form]").forEach((input) => {
         input.value = s.form[input.dataset.form] || "";
         input.addEventListener("input", () => { s.form[input.dataset.form] = input.value; });
@@ -458,7 +478,7 @@ function render({ model, el }) {
             `<button class="slls-p2f-btn" data-report>${I.download}<span>Download report</span></button><button class="slls-p2f-btn" data-diagnostics>${I.download}<span>Diagnostics</span></button>`) : "";
         const deferred = (plan().deferred || []).map((d) => `<tr><td>${esc(d.capability)}</td><td class="num">${esc(d.count)}</td><td>${esc(d.reason)}</td></tr>`);
         const preserved = deferred.length ? card(I.info, "Preserved, not migrated", `<p class="slls-p2f-hint">These stay in the migration state with their source identities. Nothing is turned into tags, glossary objects, labels or permissions.</p>` + table(["Metadata", "Count", "Why"], deferred, "")) : "";
-        box.innerHTML = header + (snap.snapshot_id ? scopes + coverageCards + preserved : "");
+        box.innerHTML = header + (snap.snapshot_id ? (plan().plan_id ? exploreHtml() : "") + scopes + coverageCards + preserved : "");
     }
     // ---------------------------------------------------------------- Plan, matches, execution
     const OP_STATUS_CLASS = { ready: "good", applied: "good", noop: "", needs_decision: "warn", blocked: "bad", deferred: "", excluded: "", manual: "warn", guided: "warn" };
@@ -564,6 +584,48 @@ function render({ model, el }) {
             <td>${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${op.drifted ? pill("Changed in Fabric", "warn") : ""} ${approval}${notes}${opControls(op)}${landingControls(op)}${outcome}${commentsBlock(op)}</td></tr>`;
     }
     const planButtons = () => `<span class="slls-p2f-muted">Plan revision ${esc(plan().revision)}</span><button class="slls-p2f-btn" data-plan ${busyAttr()}>${I.refresh}<span>Refresh plan</span></button>`;
+
+    // ---------------------------------------------------------------- Home: where the migration stands, what changed
+    let wasConnected = null;
+    function drawHome() {
+        const box = $("[data-home]");
+        const ok = connected();
+        if (ok !== wasConnected) { $("[data-connect-box]").open = !ok; wasConnected = ok; }
+        const h = model.get("home") || {};
+        if (!ok || !h.queues) { box.innerHTML = ""; return; }
+        const q = h.queues || {};
+        const steps = [["Inventoried", h.objects, `${num(h.assets)} assets \u00b7 ${num(h.operations)} operations`, "inventory", ""],
+            ["Needs decision", q.needs, `${num(q.blocked)} blocked`, "decide", "needs"], ["Ready", q.ready, "to approve", "decide", "ready"],
+            ["Approved", h.approved, "waiting to run", "execute", ""], ["Done", h.applied, `${num(q.hidden)} hidden`, "decide", "done"]];
+        const funnel = `<div class="slls-p2f-funnel">${steps.map(([l, v, sub, tab, queue]) => `<button class="slls-p2f-step-card" data-home-go="${tab}" data-home-queue="${queue}"><div class="l">${esc(l)}</div><div class="v">${esc(num(v))}</div><div class="s">${esc(sub)}</div></button>`).join("")}</div>`;
+        const si = h.since || {};
+        const a = si.assets || {};
+        const outcomes = Object.entries(si.outcomes || {}).map(([k, n]) => `${num(n)} ${label(k)}`).join(", ");
+        const sinceRows = si.first ? `<p class="slls-p2f-hint">${si.tracked ? "Mark the migration as seen; from then on this shows what others, agents and new inventories changed." : "Your identity has no object ID, so visits are not tracked."}</p>`
+            : table(["Since " + (si.at || ""), ""], [
+                ["New assets in Purview", a.new], ["Changed in Purview", a.changed], ["No longer in Purview", a.removed],
+                ["Suggestions from agents and people", si.proposals ? `${num(si.proposals)} proposal(s), ${num(si.suggested_changes)} change(s)` : 0],
+                ["Decisions by others", si.decisions_by_others], ["Outcomes", outcomes || 0], ["Hidden items that changed", si.resurfaced],
+            ].map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${esc(typeof v === "number" ? num(v) : v)}</td></tr>`), "");
+        const since = card(I.history, "Since your last visit", sinceRows, si.tracked ? `<button class="slls-p2f-btn" data-mark-seen ${busyAttr()}>Mark all as seen</button>` : "");
+        const blockers = card(I.alert, "Top blockers", table(["Blocker", "Operations", ""], (h.blockers || []).map((b) => `<tr><td>${esc(b.text)}<div class="slls-p2f-muted">${esc(kindText(b.kind))}</div></td><td class="num">${esc(num(b.count))}</td><td><button class="slls-p2f-btn" data-home-go="decide" data-home-queue="${esc(b.queue)}" data-home-kind="${esc(b.kind)}">Decide</button></td></tr>`), "Nothing is blocked."));
+        const order = [["applied", "done"], ["ready", "ready"], ["needs", "needs"], ["blocked", "blocked"], ["hidden", "hidden"]];
+        const bars = (h.progress || []).map((p) => `<tr><td><button class="slls-p2f-link" data-explore-path="${esc(p.source)}">${esc(p.source)}</button></td><td style="width:45%"><div class="slls-p2f-bar">${order.map(([cls, k]) => p[k] ? `<span class="slls-p2f-q-${cls}" style="width:${100 * p[k] / (p.total || 1)}%" title="${esc(label(k))}: ${esc(num(p[k]))}"></span>` : "").join("")}</div></td><td class="num">${esc(num(p.total))}</td></tr>`);
+        const legend = `<div class="slls-p2f-legend">${[["applied", "Done"], ["ready", "Ready"], ["needs", "Needs decision"], ["blocked", "Blocked"], ["hidden", "Hidden"]].map(([c, t]) => `<span><i class="slls-p2f-q-${c}"></i>${esc(t)}</span>`).join("")}</div>`;
+        const agents = `<div class="slls-p2f-agentnote">${I.sync}<span>${esc(AGENT_NOTE)}${h.suggestions ? ` <button class="slls-p2f-link" data-home-go="decide" data-home-queue="suggestions">${esc(num(h.suggestions))} suggestion(s) wait for your review.</button>` : ""}</span></div>`;
+        box.innerHTML = agents + funnel + `<div class="slls-p2f-grid"><div>${blockers}${card(I.workflow, "Progress by Purview source", legend + table(["Source", "Operations by status", "Total"], bars, "Build the plan to see progress."))}</div><div>${since}</div></div>`;
+    }
+    // ---------------------------------------------------------------- Explore: drill down by source and account
+    function exploreHtml() {
+        const e = model.get("explore") || {};
+        const path = e.path || [];
+        const crumbs = `<div class="slls-p2f-crumbs"><button class="slls-p2f-link" data-explore-path="">All Purview sources</button>${path.map((p) => ` \u203A <span>${esc(p)}</span>`).join("")}</div>`;
+        const cell = (row, queue) => row.queues[queue] ? `<button class="slls-p2f-link" data-drill-queue="${queue}" data-drill-source="${esc(path[0] || row.name)}" data-drill-account="${esc(path.length ? row.account : "")}">${esc(num(row.queues[queue]))}</button>` : '<span class="slls-p2f-muted">\u2013</span>';
+        const rows = (e.rows || []).map((r) => `<tr><td>${path.length ? esc(r.name) : `<button class="slls-p2f-link" data-explore-path="${esc(r.name)}">${esc(r.name)}</button>`}</td><td class="num">${esc(num(r.count))}</td>${["needs", "ready", "blocked", "done", "hidden"].map((q) => `<td class="num">${cell(r, q)}</td>`).join("")}<td>${Object.entries(r.dispositions || {}).filter(([d]) => d).map(([d, n]) => `${pill(`${d} ${num(n)}`, DISPOSITION_CLASS[d])} `).join("")}</td></tr>`);
+        return card(I.scan, "Drill down", `<p class="slls-p2f-hint">Operations by Purview source, then by account, server or workspace. Each count opens those operations in Decide.</p>` + crumbs +
+            (e.total > (e.rows || []).length ? `<p class="slls-p2f-hint">The ${esc((e.rows || []).length)} largest of ${esc(num(e.total))} are shown; use Decide's filters for the rest.</p>` : "") + table([path.length ? "Account or workspace" : "Purview source", "Operations", "Needs decision", "Ready", "Blocked", "Done", "Hidden", "Disposition"], rows, e.rows ? "Nothing here." : "Build the plan to drill down."),
+            `<button class="slls-p2f-btn" data-explore-path="" ${plan().plan_id ? "" : "disabled"}>${I.refresh}<span>Refresh</span></button>`);
+    }
     // ---------------------------------------------------------------- Decide: work queues, groups, bulk changes, details
     const QUEUES = [["needs", "Needs decision"], ["suggestions", "Agent suggestions"], ["matching", "Asset matching"], ["ready", "Ready to approve"], ["blocked", "Blocked / attention"], ["drifted", "Changed in Fabric"], ["done", "Done"], ["hidden", "Hidden"]];
     const FACET_LABEL = { kind: "Type", source: "Source", disposition: "Disposition", status: "Status", workspace: "Workspace", assignee: "Assignee", wave: "Wave", priority: "Priority" };
@@ -594,7 +656,9 @@ function render({ model, el }) {
             return `<select class="slls-p2f-input slls-p2f-facet" data-facet="${f}" aria-label="${esc(FACET_LABEL[f])}"><option value="">${esc(FACET_LABEL[f])}: all</option>${values.map(([v, l, n]) => `<option value="${esc(v)}" ${String(p[f] || "") === String(v) ? "selected" : ""}>${esc(text(v, l))} (${esc(num(n))})</option>`).join("")}</select>`;
         };
         return `<div class="slls-p2f-toolbar"><div class="slls-p2f-search">${I.search}<input class="slls-p2f-input" data-decide-search placeholder="Search operations, sources, qualified names (press Enter)" aria-label="Search" value="${esc(p.query || "")}"></div>
-            <label class="slls-p2f-check" style="margin:0"><input type="checkbox" data-show-hidden ${p.show_hidden ? "checked" : ""}><span>Show hidden (${esc(num(dv.hidden))})</span></label></div>
+            <label class="slls-p2f-check" style="margin:0"><input type="checkbox" data-show-hidden ${p.show_hidden ? "checked" : ""}><span>Show hidden (${esc(num(dv.hidden))})</span></label>
+            <select class="slls-p2f-input slls-p2f-facet" data-sort aria-label="Sort">${[["impact", "Sort: impact (critical, priority, dependent work)"], ["count", "Sort: size"], ["name", "Sort: type"]].map(([v, l]) => option(v, l, p.sort || "impact")).join("")}</select>
+            <button class="slls-p2f-btn" data-export ${dv.rows_total ? busyAttr() : "disabled"} title="Every operation in this view, as CSV (opens in Excel)">${I.download}<span>Export CSV</span></button></div>
             <div class="slls-p2f-toolbar">${Object.keys(FACET_LABEL).map(sel).join("")}
             <button class="slls-p2f-chip ${p.suggested ? "on" : ""}" data-chip="suggested">Agent-suggested</button><button class="slls-p2f-chip ${p.resurfaced ? "on" : ""}" data-chip="resurfaced">Changed since hidden</button>${dv.changed ? `<button class="slls-p2f-chip ${p.changed ? "on" : ""}" data-chip="changed">Changed since the last inventory (${esc(num(dv.changed))})</button>` : ""}
             <span class="slls-p2f-muted">${esc(num(dv.rows_total))} operation(s)</span>${dv.rows_total ? `<button class="slls-p2f-link" data-all-matching>Select all ${esc(num(dv.rows_total))} matching</button>` : ""}</div>`;
@@ -994,7 +1058,7 @@ function render({ model, el }) {
     function draw() {
         if (!connected() && s.tab !== "connect") s.tab = "connect";
         applyTheme(); drawThemeButton(); drawTabs(); drawStatus(); drawDeviceCode(); drawPickers(); drawAuth();
-        drawConnection(); drawPreflight(); drawInventory(); drawLater(); drawReadiness();
+        drawConnection(); drawPreflight(); drawHome(); drawInventory(); drawLater(); drawReadiness();
     }
 
     root.addEventListener("click", (event) => {
@@ -1002,6 +1066,7 @@ function render({ model, el }) {
         if (tab && !tab.disabled) {
             s.tab = tab.dataset.tab; model.set("tab", s.tab); model.save_changes(); draw();
             if (s.tab === "readiness" && !(model.get("readiness") || {}).generated_at && !model.get("busy")) dispatch("readiness");
+            if (s.tab === "inventory" && plan().plan_id && !(model.get("explore") || {}).rows) dispatch("explore", { path: [] });
             if (["decide", "tasks", "execute"].includes(s.tab) && !plan().plan_id && (model.get("snapshot") || {}).snapshot_id && !model.get("busy")) dispatch("plan");
             return;
         }
@@ -1020,6 +1085,30 @@ function render({ model, el }) {
         if (event.target.closest("[data-reassess]")) { dispatch("reassess"); return; }
         if (event.target.closest("[data-readiness-refresh]")) { dispatch("readiness"); return; }
         if (event.target.closest("[data-device-sign-in]")) { dispatch("device_sign_in", { form: Object.assign({}, s.form) }); return; }
+        const homeGo = event.target.closest("[data-home-go]");
+        if (homeGo) {
+            s.tab = homeGo.dataset.homeGo; model.set("tab", s.tab); model.save_changes();
+            if (homeGo.dataset.homeQueue) dispatch("view", Object.assign({ view: "groups", queue: homeGo.dataset.homeQueue }, homeGo.dataset.homeKind ? { kind: homeGo.dataset.homeKind } : {}));
+            if (s.tab === "inventory") dispatch("explore", { path: [] });
+            draw();
+            return;
+        }
+        if (event.target.closest("[data-mark-seen]")) { dispatch("mark_seen"); return; }
+        const explorePath = event.target.closest("[data-explore-path]");
+        if (explorePath) {
+            const p = explorePath.dataset.explorePath;
+            if (s.tab !== "inventory") { s.tab = "inventory"; model.set("tab", s.tab); model.save_changes(); draw(); }
+            dispatch("explore", { path: p ? [p] : [] });
+            return;
+        }
+        const drill = event.target.closest("[data-drill-queue]");
+        if (drill) {
+            s.tab = "decide"; model.set("tab", s.tab); model.save_changes(); s.pick = {}; s.allSel = null;
+            dispatch("view", { view: "groups", queue: drill.dataset.drillQueue, source: drill.dataset.drillSource, query: drill.dataset.drillAccount || "" });
+            draw();
+            return;
+        }
+        if (event.target.closest("[data-export]")) { dispatch("export"); return; }
         const rulePrev = event.target.closest("[data-rule-preview]");
         if (rulePrev) {
             const form = rulePrev.closest("[data-group-form]");
@@ -1255,6 +1344,7 @@ function render({ model, el }) {
         if (event.target.matches("[data-show-hidden]")) { s.allSel = null; dispatch("view", { view: "groups", show_hidden: event.target.checked }); return; }
         if (event.target.matches("[data-match-all]")) { dispatch("view", { view: "matches", all: event.target.checked ? "1" : "" }); return; }
         if (event.target.matches("[data-bulk-level]")) { s.bulkLevel = event.target.value; return; }
+        if (event.target.matches("[data-sort]")) { dispatch("view", { view: "groups", sort: event.target.value }); return; }
         if (event.target.matches("[data-group-aspect]")) { s.groupAspect = event.target.value; drawDecide(); return; }
         if (event.target.matches("[data-item-pick]")) {
             s.pick = s.pick || {}; s.allSel = null;
@@ -1335,13 +1425,28 @@ function render({ model, el }) {
     // that is still running keeps its order: the notebook runs one action at a time.
     s.heardAt = Date.now();
     ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
+    s.exportParts = {};
+    model.on("change:export", () => {
+        const x = model.get("export") || {};
+        if (!x.id) return;
+        const parts = (s.exportParts[x.id] = s.exportParts[x.id] || []);
+        parts[x.index] = x.data;
+        if (parts.filter((p) => p !== undefined).length !== x.total) return;
+        delete s.exportParts[x.id];
+        const blob = new Blob(["\ufeff" + parts.join("")], { type: "text/csv" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = x.name || "export.csv";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
     model.on("change:form", () => {
         s.form = Object.assign({}, s.form, model.get("form") || {});
         connectPane.querySelectorAll("[data-form]").forEach((input) => { input.value = s.form[input.dataset.form] || ""; });
         draw();
     });
     model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
-    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "connections", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, draw));
+    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "connections", "home", "explore", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, draw));
     draw();
     if (model.get("auto_connect") && !connected()) {
         model.set("auto_connect", false);
@@ -1608,6 +1713,8 @@ _SEARCHED["suggestions"] = ("title", "rationale", "agent", "author", "proposal_t
 # Paged operation lists whose rows carry their comments.
 _OP_VIEWS = ("items", "ready", "tasks")
 MATCH_ATTENTION = ("candidate", "ambiguous", "unresolved")
+# Characters of CSV per synced message when a view is exported.
+EXPORT_CHUNK = 200_000
 COMMENTS_SHOWN = 5
 
 
@@ -1804,10 +1911,13 @@ class MigrationController:
         params = self._view_params[name]
         query = str(params.get("query") or "").strip().casefold()
         if name == "items":
-            return queues.in_group(
-                queues.matching(self.rows, self._view_params["groups"]),
-                params.get("group"),
-                params.get("sub"),
+            return sorted(
+                queues.in_group(
+                    queues.matching(self.rows, self._view_params["groups"]),
+                    params.get("group"),
+                    params.get("sub"),
+                ),
+                key=lambda r: -r.get("impact", 0),
             )
         if name == "matches" and not params.get("all"):
             rows = [
@@ -2067,7 +2177,7 @@ class MigrationController:
 
         params = self._view_params["groups"]
         rows = queues.matching(self.rows, params)
-        found = queues.groups(rows)
+        found = queues.groups(rows, params.get("sort") or "impact")
         page = page_of(found, params.get("offset", 0), queues.GROUP_PAGE)
         params["offset"] = page["offset"]
         page["params"] = {k: v for k, v in params.items() if k != "offset"}
@@ -2436,6 +2546,251 @@ class MigrationController:
             f"{len(rows):,} connection(s) you can use are listed in the connection boxes."
         )
 
+    # -- P3: Home, drill-down, export ------------------------------------------------------------
+    def _visit_subject(self) -> Optional[str]:
+        identity = self.session._actor_identity() if self.session else {}
+        if not identity.get("object_id"):
+            return None
+        return f"visit|{identity.get('tenant_id')}|{identity['object_id']}"
+
+    def _asset_changes(
+        self, before: Optional[str], after: Optional[str]
+    ) -> Dict[str, int]:
+        if not before or not after or before == after:
+            return {"new": 0, "changed": 0, "removed": 0}
+        cached = getattr(self, "_asset_change_cache", None)
+        if cached and cached[0] == (before, after):
+            return cached[1]
+        state = self.session.state
+
+        def assets(sid):
+            return {
+                o["object_key"]: o.get("payload_hash")
+                for o in state.records("source_objects", snapshot_id=sid)
+                if o.get("object_type") == "asset"
+            }
+
+        old, new = assets(before), assets(after)
+        result = {
+            "new": sum(1 for k in new if k not in old),
+            "changed": sum(1 for k, h in new.items() if k in old and old[k] != h),
+            "removed": sum(1 for k in old if k not in new),
+        }
+        self._asset_change_cache = ((before, after), result)
+        return result
+
+    def _since_last_visit(self) -> Dict[str, Any]:
+        """What changed since this person marked the migration as seen (by tenant and
+        object ID, so it follows the person, not the name)."""
+
+        session = self.session
+        state = session.state
+        subject = self._visit_subject()
+        marker = (
+            self._ctx.decisions.get(subject, "visit") if subject and self._ctx else None
+        )
+        latest = state.latest_snapshot(completed_only=True)
+        if not isinstance(marker, dict):
+            return {"tracked": bool(subject), "first": True}
+        at = marker.get("at") or ""
+        me = session._actor_name()
+        proposals_after = [
+            p for p in state.records("proposals") if (p.get("created_at") or "") > at
+        ]
+        outcomes: Dict[str, int] = {}
+        for task in state.records("tasks"):
+            for outcome in task.get("outcomes") or []:
+                if (outcome.get("at") or "") > at and outcome.get(
+                    "detail"
+                ) != "Dispatching.":
+                    outcomes[outcome.get("status")] = (
+                        outcomes.get(outcome.get("status"), 0) + 1
+                    )
+        decided = [
+            d
+            for d in state.records("decisions")
+            if ((d.get("provenance") or {}).get("decided_at") or "") > at
+            and (d.get("provenance") or {}).get("actor") != me
+            and not str(d.get("source_key", "")).startswith("visit|")
+        ]
+        return {
+            "tracked": True,
+            "first": False,
+            "at": at,
+            "assets": self._asset_changes(
+                marker.get("snapshot_id"), (latest or {}).get("snapshot_id")
+            ),
+            "proposals": len(proposals_after),
+            "suggested_changes": sum(
+                len(p.get("changes") or []) for p in proposals_after
+            ),
+            "outcomes": outcomes,
+            "decisions_by_others": len(decided),
+            "resurfaced": sum(1 for r in self.rows if r.get("resurfaced")),
+        }
+
+    def _publish_home(self) -> None:
+        session = self.session
+        if session is None or session.state is None:
+            return
+        snapshot = session.state.latest_snapshot()
+        rows = self.rows
+        counts = queues.queue_counts(rows, 0, 0) if rows else {}
+        stats = plan_stats(rows) if rows else {}
+        blockers: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            if row.get("queue") not in ("needs", "blocked"):
+                continue
+            text = queues.reason_label((row.get("blockers") or [""])[0])
+            if not text:
+                continue
+            entry = blockers.setdefault(
+                text,
+                {
+                    "text": text,
+                    "count": 0,
+                    "queue": row["queue"],
+                    "kind": row.get("kind"),
+                },
+            )
+            entry["count"] += 1
+        progress: Dict[str, Dict[str, int]] = {}
+        for row in rows:
+            bucket = progress.setdefault(row.get("source") or "Other", {})
+            bucket[row["queue"]] = bucket.get(row["queue"], 0) + 1
+        self.widget.home = {
+            "objects": (
+                sum((snapshot or {}).get("counts", {}).values()) if snapshot else 0
+            ),
+            "assets": ((snapshot or {}).get("counts") or {}).get("asset", 0),
+            "snapshot_status": (snapshot or {}).get("status"),
+            "operations": len(rows),
+            "queues": counts,
+            "approved": stats.get("approved", 0),
+            "applied": stats.get("applied", 0),
+            "blockers": sorted(blockers.values(), key=lambda b: -b["count"])[:6],
+            "progress": sorted(
+                (
+                    {"source": k, "total": sum(v.values()), **v}
+                    for k, v in progress.items()
+                ),
+                key=lambda p: -p["total"],
+            )[:15],
+            "since": self._since_last_visit() if self._ctx is not None else {},
+            "suggestions": len(self._lists.get("suggestions") or []),
+        }
+
+    def mark_seen(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        subject = self._visit_subject()
+        if subject is None:
+            return
+        latest = session.state.latest_snapshot(completed_only=True)
+        session.decide_many(
+            [
+                (
+                    subject,
+                    "visit",
+                    {
+                        "at": contract.utc_now(),
+                        "snapshot_id": (latest or {}).get("snapshot_id"),
+                    },
+                )
+            ],
+            replan=False,
+        )
+        self._ctx._decisions = None
+        self._publish_home()
+        self._status(
+            "Marked as seen; the next visit shows what changed from now on.", "success"
+        )
+
+    def explore(self, data: Dict[str, Any]) -> None:
+        """Drill down: Purview source -> account or workspace, with counts per queue."""
+
+        path = [str(p) for p in data.get("path") or []][:1]
+        rows = self.rows
+        if path:
+            rows = [r for r in rows if (r.get("source") or "Other") == path[0]]
+            key = queues.sub_label
+        else:
+            key = lambda r: r.get("source") or "Other"  # noqa: E731
+        levels: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            name = key(row)
+            entry = levels.setdefault(
+                name,
+                {
+                    "name": name,
+                    "account": row.get("account") or "",
+                    "count": 0,
+                    "queues": {},
+                    "dispositions": {},
+                },
+            )
+            entry["count"] += 1
+            entry["queues"][row["queue"]] = entry["queues"].get(row["queue"], 0) + 1
+            d = row.get("disposition") or ""
+            entry["dispositions"][d] = entry["dispositions"].get(d, 0) + 1
+        found = sorted(levels.values(), key=lambda e: -e["count"])
+        page = page_of(found, int(data.get("offset") or 0))
+        self.widget.explore = {"path": path, **page}
+
+    def export(self, data: Dict[str, Any]) -> None:
+        """Send the current Decide view (every matching operation) as CSV, in chunks."""
+
+        import csv
+        import io
+
+        rows = queues.matching(self.rows, self._view_params["groups"])
+        columns = [
+            "op_id",
+            "kind",
+            "title",
+            "status",
+            "queue",
+            "disposition",
+            "source",
+            "account",
+            "source_qn",
+            "destination_label",
+            "wave",
+            "priority",
+            "assigned_actor",
+            "approval",
+            "outcome",
+            "rule",
+            "changed",
+            "blockers",
+        ]
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(columns)
+        for row in rows:
+            values = dict(row, blockers=" | ".join(row.get("blockers") or []))
+            writer.writerow(
+                ["" if values.get(c) is None else values.get(c) for c in columns]
+            )
+        text = buffer.getvalue()
+        export_id = contract.new_id()
+        chunks = [
+            text[i : i + EXPORT_CHUNK] for i in range(0, len(text), EXPORT_CHUNK)
+        ] or [
+            ""
+        ]  # noqa: E203
+        for index, chunk in enumerate(chunks):
+            self.widget.export = {
+                "id": export_id,
+                "index": index,
+                "total": len(chunks),
+                "name": "purview-to-fabric-operations.csv",
+                "data": chunk,
+            }
+        self._status(
+            f"Exported {len(rows):,} operation(s) as CSV. Changes come back only through the tool or the Python API.",
+            "success",
+        )
+
     def detail(self, data: Dict[str, Any]) -> None:
         self._detail_op = str(data.get("op_id") or "") or None
         self._publish_detail()
@@ -2468,7 +2823,7 @@ class MigrationController:
             params = {k: params[k] for k in ("query", "show_hidden") if k in params}
         keys = ("query", "actor", "scope", "wave", "disposition", "proposal_id", "all")
         if name == "groups":
-            keys = ("query", "queue") + queues.FACETS
+            keys = ("query", "queue", "sort") + queues.FACETS
         if name == "items":
             keys = ("group", "sub")
         for key in keys:
@@ -2562,15 +2917,19 @@ class MigrationController:
             "view_open": self.view_open,
             "view_delete": self.view_delete,
             "load_connections": self.load_connections,
+            "mark_seen": self.mark_seen,
+            "export": self.export,
             "suggestion_reject": self.suggestion_reject,
             "comment": self.comment,
             "review_seen": self.review_seen,
         }
         handler = handlers.get(action)
-        if action in ("view", "detail"):
-            # Paging and opening details are instant and never lock the controls.
+        if action in ("view", "detail", "explore"):
+            # Paging, drilling down and opening details are instant and never lock the controls.
             try:
-                (self.view if action == "view" else self.detail)(data)
+                {"view": self.view, "detail": self.detail, "explore": self.explore}[
+                    action
+                ](data)
             except Exception as exc:
                 self._status(
                     f"{type(exc).__name__}: {safe_detail(str(exc), 500)}", "error"
@@ -2840,6 +3199,7 @@ class MigrationController:
         }
         for name in ("groups", "items", "matches", "ready", "outcomes", "tasks"):
             self._publish_view(name)
+        self._publish_home()
         if self._detail_op:
             self._publish_detail()
         from sempy_labs.migration._purview_to_fabric._report import operation_summary
@@ -3090,6 +3450,17 @@ class MigrationController:
         )
 
     def plan(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        # Building the plan again adopts what others (people or agents) decided since.
+        try:
+            saved = session.store.load_collections(
+                session.state.migration["migration_id"],
+                ["decisions", "approvals", "tasks", "proposals", "comments"],
+            )
+            if saved:
+                session.state.merge_from(saved)
+        except Exception:
+            pass
         self._publish_plan()
         stats = self.widget.plan.get("stats") or {}
         self._status(
@@ -3389,6 +3760,9 @@ def _widget_class():
             decide = traitlets.Dict(default_value={}).tag(sync=True)
             detail = traitlets.Dict(default_value={}).tag(sync=True)
             connections = traitlets.List(default_value=[]).tag(sync=True)
+            home = traitlets.Dict(default_value={}).tag(sync=True)
+            explore = traitlets.Dict(default_value={}).tag(sync=True)
+            export = traitlets.Dict(default_value={}).tag(sync=True)
             pending_action = traitlets.Dict(default_value={}).tag(sync=True)
             run = traitlets.Int(0).tag(sync=True)
 

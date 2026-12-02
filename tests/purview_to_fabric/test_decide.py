@@ -460,3 +460,121 @@ def test_the_connections_a_person_can_use_are_offered():
     controller, widget, *_ = _controller()
     controller.handle({"action": "load_connections"})
     assert widget.connections and {"id", "name", "type"} <= set(widget.connections[0])
+
+
+def test_home_shows_the_funnel_blockers_and_progress():
+    controller, widget, *_ = _controller()
+    home = widget.home
+    assert (
+        home["operations"] == len(controller.rows)
+        and home["objects"] > home["assets"] > 0
+    )
+    assert home["queues"]["needs"] == widget.decide["queues"]["needs"]
+    assert sum(p["total"] for p in home["progress"]) == len(controller.rows)
+    assert (
+        home["blockers"]
+        and home["blockers"][0]["count"] >= home["blockers"][-1]["count"]
+    )
+    assert home["since"]["first"]
+
+
+def test_since_your_last_visit_follows_the_person_by_identity():
+    from sempy_labs.migration._purview_to_fabric._agent import PurviewToFabricSession
+
+    controller, widget, session, fabric = _controller()
+    controller.handle({"action": "mark_seen"})
+    since = widget.home["since"]
+    assert (
+        not since["first"]
+        and since["proposals"] == 0
+        and since["decisions_by_others"] == 0
+    )
+    agent = PurviewToFabricSession(session, agent="Night agent")
+    agent.plan()
+    op = next(r["op_id"] for r in controller.rows if r["queue"] == "ready")
+    agent.propose(
+        [{"intent": "wave", "op_id": op, "value": "W"}], rationale="Overnight review."
+    )
+    session.provenance = None
+    other, _ = fakes.make_session(
+        store=session.store,
+        fabric=fabric,
+        token=fakes.FakeTokenProvider(name="ren@contoso.com"),
+    )
+    fabric._actor = "ren@contoso.com"
+    other.connect()
+    other.decide(op, "include", False)
+    fabric._actor = None
+    controller.handle({"action": "plan"})
+    since = widget.home["since"]
+    assert since["proposals"] == 1 and since["suggested_changes"] == 1
+    assert since["decisions_by_others"] >= 1
+    subject = controller._visit_subject()
+    assert subject.endswith("|oid-adi")
+
+
+def test_groups_are_sorted_by_impact():
+    controller, widget, *_ = _controller()
+    page = _queue(controller, widget, "needs", sort="count")
+    smallest = page["rows"][-1]
+    rows = [r for r in controller.rows if queues_key(r) == smallest["key"]]
+    controller.handle(
+        {
+            "action": "bulk",
+            "op": "priority",
+            "level": "critical",
+            "selection": {"op_ids": [rows[0]["op_id"]]},
+        }
+    )
+    page = _queue(controller, widget, "needs")
+    assert (
+        page["rows"][0]["key"] == smallest["key"] and page["rows"][0]["critical"] == 1
+    )
+    assert (
+        _queue(controller, widget, "needs", sort="count")["rows"][0]["count"]
+        >= page["rows"][0]["count"]
+    )
+
+
+def queues_key(row):
+    from sempy_labs.migration._purview_to_fabric import _queues
+
+    return _queues.group_key(row)
+
+
+def test_the_current_view_exports_as_csv_in_small_messages(monkeypatch):
+    import csv
+    import io
+    from types import SimpleNamespace
+
+    controller, widget, *_ = _controller()
+    sent = []
+
+    class Recorder(SimpleNamespace):
+        def __setattr__(self, name, value):
+            if name == "export":
+                sent.append(value)
+            super().__setattr__(name, value)
+
+    controller.widget = widget = Recorder(**vars(widget))
+    monkeypatch.setattr(_widget, "EXPORT_CHUNK", 300)
+    _queue(controller, widget, "needs")
+    controller.handle({"action": "export"})
+    assert len(sent) > 1 and all(len(c["data"]) <= 300 for c in sent)
+    assert [c["index"] for c in sent] == list(range(sent[0]["total"]))
+    rows = list(csv.DictReader(io.StringIO("".join(c["data"] for c in sent))))
+    assert len(rows) == widget.decide["rows_total"]
+    assert {r["queue"] for r in rows} == {"needs"}
+
+
+def test_explore_drills_down_from_source_to_account():
+    controller, widget, *_ = _controller()
+    controller.handle({"action": "explore", "path": []})
+    level = widget.explore
+    assert sum(r["count"] for r in level["rows"]) == len(controller.rows)
+    source = next(
+        r for r in level["rows"] if r["name"] not in ("Definitions", "Other metadata")
+    )
+    controller.handle({"action": "explore", "path": [source["name"]]})
+    assert widget.explore["path"] == [source["name"]]
+    assert sum(r["count"] for r in widget.explore["rows"]) == source["count"]
