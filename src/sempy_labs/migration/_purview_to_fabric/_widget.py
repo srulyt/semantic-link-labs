@@ -2,6 +2,7 @@
 """Interactive Purview to Fabric migration tool (anywidget)."""
 
 import json
+import time
 from typing import Any, Callable, Dict, List, Optional
 from uuid import UUID
 
@@ -46,6 +47,8 @@ from sempy_labs.migration._purview_to_fabric._report import (
 MAX_UI_OBJECTS = 5000
 # Operations written per kernel call; between calls the UI can pause or cancel (FR-18).
 EXECUTION_BATCH = 10
+# Minimum seconds between progress messages of one phase sent to the browser.
+PROGRESS_INTERVAL = 0.5
 
 _WIDGET_CSS = """
 .slls-p2f { __LIGHT_THEME__
@@ -172,18 +175,27 @@ function render({ model, el }) {
     ];
     const DISPOSITION_CLASS = { "Execute": "d-execute", "Guided": "d-guided", "Preserve/defer": "d-preserve", "Gap": "d-gap", "Stretch": "d-stretch" };
     const RESULT_CLASS = { authorized: "good", denied: "bad", unknown: "warn" };
-    const EXTRACTION_CLASS = { extracted: "good", extracted_empty: "good", not_present: "", partial: "warn", denied: "bad", failed: "bad", not_extracted: "warn", skipped: "warn" };
+    const EXTRACTION_CLASS = { extracted: "good", extracted_empty: "good", not_present: "", partial: "warn", denied: "bad", failed: "bad", not_extracted: "warn", skipped: "warn", in_progress: "warn" };
     // Every value that came from Purview, Fabric or the state is untrusted: it is only ever
     // inserted through esc(), never as markup, and never followed as a link (FR-36).
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
     const pill = (text, cls) => `<span class="slls-p2f-pill ${cls || ""}">${esc(text)}</span>`;
     const label = (value) => String(value || "").replace(/_/g, " ");
+    const s = { tab: model.get("tab") || "connect", assetQuery: "", assetFilter: "", objectQuery: "", form: Object.assign({}, model.get("form") || {}) };
+    // A click is only a request: in Fabric each action runs as a notebook statement.
+    // Until the notebook reports it busy, the widget says the request is waiting, and
+    // after a while that the notebook has not picked it up (seen live: a stopped
+    // session left a click with no visible effect).
     const dispatch = (action, payload = {}) => {
+        s.pending = { action, at: Date.now() };
         model.set("pending_action", { action, ...payload });
         model.set("run", Number(model.get("run") || 0) + 1);
         model.save_changes();
+        if (typeof drawStatus === "function") drawStatus();
     };
-    const s = { tab: model.get("tab") || "connect", assetQuery: "", assetFilter: "", objectQuery: "", form: Object.assign({}, model.get("form") || {}) };
+    const PENDING_STALL_MS = 20000;
+    const KERNEL_SILENT_MS = 180000;
+    const clock = (ms) => { const t = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`; };
 
     const root = document.createElement("div");
     root.className = "slls-p2f";
@@ -363,14 +375,21 @@ function render({ model, el }) {
         const snap = model.get("snapshot") || {};
         const prog = model.get("progress") || {};
         const busy = !!model.get("busy");
-        const statusText = { complete: "Complete", incomplete: "Incomplete", in_progress: busy ? "Running" : "Interrupted" }[snap.status] || "Not run";
+        const statusText = { complete: "Complete", incomplete: "Incomplete", in_progress: busy ? "Running" : "Interrupted: Run again continues it" }[snap.status] || "Not run";
         const statusClass = { complete: "good", incomplete: "warn", in_progress: busy ? "" : "bad" }[snap.status] || "";
-        const progress = busy && prog.total ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * prog.current / prog.total)}%"></div></div><div class="slls-p2f-progress-label">Reading ${esc(label(prog.label))} (${esc(prog.current + 1 > prog.total ? prog.total : prog.current + 1)} of ${esc(prog.total)})</div></div>` : "";
+        const unit = (n) => Number(n).toLocaleString();
+        const counter = prog.done !== undefined && prog.done !== null ? `: ${unit(prog.done)}${prog.of ? ` of ${unit(prog.of)}` : ""} ${esc(prog.unit || "")}` : "";
+        const where = prog.label ? ` ${esc(label(prog.label))}` : "";
+        const stepText = prog.total ? ` \u00b7 scope ${esc(Math.min(prog.current + 1, prog.total))} of ${esc(prog.total)}` : "";
+        const share = prog.of ? prog.done / prog.of : prog.total ? prog.current / prog.total : 0;
+        const progress = busy && (prog.total || prog.phase) ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * Math.min(1, share))}%"></div></div><div class="slls-p2f-progress-label">${esc(prog.phase || "Reading")}${prog.phase && prog.phase !== "Reading" ? "" : where}${counter}${stepText} \u00b7 <span data-elapsed>${clock(Date.now() - (s.busySince || Date.now()))}</span></div></div>` : "";
+        const conn = model.get("connection") || {};
+        const timeoutHint = conn.session_timeout_minutes ? ` This notebook's Spark session stops after ${esc(conn.session_timeout_minutes)} idle minutes between steps (change it from the session status at the bottom left of the notebook, or in Workspace settings \u2192 Data Engineering/Science \u2192 Spark settings \u2192 Jobs); an interrupted inventory continues where it stopped.` : " An interrupted inventory continues where it stopped.";
         const cov = coverage();
         const vis = cov.visibility || {};
         const counts = Object.entries(snap.counts || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${pill(`${label(k)}: ${v}`)} `).join("");
         const changes = snap.changes_since_previous ? `<div class="slls-p2f-hint" style="margin-top:10px">Since the previous snapshot: ${esc(snap.changes_since_previous.new)} new, ${esc(snap.changes_since_previous.changed)} changed, ${esc(snap.changes_since_previous.not_seen)} not seen, ${esc(snap.changes_since_previous.unchanged)} unchanged.</div>` : "";
-        const header = card(I.scan, "Inventory", `<p class="slls-p2f-hint">Reads the accessible Data Map and Unified Catalog metadata into a new snapshot. Nothing is written to Purview or Fabric. Progress is saved after every scope, so an interrupted inventory is never mistaken for a complete one.</p>` + progress +
+        const header = card(I.scan, "Inventory", `<p class="slls-p2f-hint">Reads the accessible Data Map and Unified Catalog metadata into a new snapshot. Nothing is written to Purview or Fabric. Progress is saved while it runs, so an interrupted inventory is never mistaken for a complete one.${timeoutHint}</p>` + progress +
             (snap.snapshot_id ? facts([["Snapshot", snap.snapshot_id, true], ["Status", statusText], ["Started", snap.started_at], ["Completed", snap.completed_at], ["Secrets redacted", snap.redactions]]) + `<div style="margin-top:12px">${counts}</div>` + changes : ""),
             `${snap.status ? pill(statusText, statusClass) : ""}<button class="slls-p2f-btn primary" data-inventory ${busy ? "disabled" : ""}>${I.play}<span>${snap.snapshot_id ? "Run again" : "Run inventory"}</span></button>`);
         const visBanner = vis.statement ? banner(vis.complete ? "success" : "error", vis.complete ? I.check : I.alert, esc(vis.statement)) : "";
@@ -710,11 +729,36 @@ function render({ model, el }) {
     }
     function drawStatus() {
         const st = model.get("status") || {};
+        const busy = !!model.get("busy");
+        if (busy) s.pending = null;
+        if (busy && !s.busySince) s.busySince = Date.now();
+        if (!busy) s.busySince = null;
+        const waited = s.pending ? Date.now() - s.pending.at : 0;
+        if (s.pending && waited > PENDING_STALL_MS) {
+            $("[data-status]").innerHTML = banner("error", I.alert, `<strong>The notebook has not started this step</strong> (requested <span data-elapsed>${clock(waited)}</span> ago). It may still be finishing another cell, or its session may have stopped (see the session status at the bottom left of the notebook). If the session stopped, run the cell again: saved work, including an interrupted inventory, is kept.`);
+            return;
+        }
+        if (s.pending) {
+            $("[data-status]").innerHTML = banner("", I.info, `Sent to the notebook, waiting for it to start\u2026 <span data-elapsed>${clock(waited)}</span>`);
+            return;
+        }
         // Busy without a message (e.g. before the first update reaches the browser)
         // still says why the controls are disabled.
-        const message = st.message || (model.get("busy") ? "Working\u2026 the controls are available again when this step finishes." : "");
-        $("[data-status]").innerHTML = message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : "", st.kind === "error" ? I.alert : I.info, esc(message)) : "";
+        const message = st.message || (busy ? "Working\u2026 the controls are available again when this step finishes." : "");
+        const elapsed = busy ? ` <span class="slls-p2f-muted">(<span data-elapsed>${clock(Date.now() - s.busySince)}</span>)</span>` : "";
+        const silent = busy && Date.now() - (s.heardAt || Date.now()) > KERNEL_SILENT_MS;
+        const unlock = silent ? `<div class="slls-p2f-note warn">No update from the notebook for ${clock(Date.now() - s.heardAt)}. If the notebook shows no cell or step running, the message that ends this step may have been lost. <button class="slls-p2f-btn" data-unlock>Unlock the controls</button></div>` : "";
+        $("[data-status]").innerHTML = message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : "", st.kind === "error" ? I.alert : I.info, esc(message) + elapsed + unlock) : "";
     }
+    // Elapsed times tick in the browser, so a long step never looks frozen even
+    // between progress messages from the notebook.
+    const ticker = setInterval(() => {
+        if (!root.isConnected) { clearInterval(ticker); return; }
+        if (s.pending && Date.now() - s.pending.at > PENDING_STALL_MS && !root.querySelector("[data-status] .error")) { drawStatus(); return; }
+        if (model.get("busy") && Date.now() - (s.heardAt || Date.now()) > KERNEL_SILENT_MS && !root.querySelector("[data-unlock]")) { drawStatus(); return; }
+        const start = s.pending ? s.pending.at : s.busySince;
+        if (start) root.querySelectorAll("[data-elapsed]").forEach((el) => { el.textContent = clock(Date.now() - start); });
+    }, 1000);
     function drawTabs() {
         const ok = connected();
         $(".slls-p2f-tabs").innerHTML = TABS.map(([key, text, icon], index) => `<button class="slls-p2f-tab ${s.tab === key ? "active" : ""}" data-tab="${key}" role="tab" ${key !== "connect" && !ok ? "disabled" : ""}>${icon}<span>${text}</span><span class="slls-p2f-step">${index + 1}</span></button>`).join("");
@@ -754,6 +798,7 @@ function render({ model, el }) {
         if (event.target.closest("[data-reassess]")) { dispatch("reassess"); return; }
         if (event.target.closest("[data-readiness-refresh]")) { dispatch("readiness"); return; }
         if (event.target.closest("[data-device-sign-in]")) { dispatch("device_sign_in", { form: Object.assign({}, s.form) }); return; }
+        if (event.target.closest("[data-unlock]")) { model.set("busy", false); s.busySince = null; s.heardAt = Date.now(); draw(); return; }
         const orgBtn = event.target.closest("[data-org-assign],[data-org-wave],[data-org-priority]");
         if (orgBtn) {
             const op_ids = Object.keys(s.taskSelect || {}).filter((k) => s.taskSelect[k] && planOps().some((o) => o.op_id === k));
@@ -895,6 +940,13 @@ function render({ model, el }) {
         // Execution runs in small batches so Pause and Cancel take effect between them (FR-18).
         if (ex.running && !s.paused) setTimeout(() => { if (!s.paused) dispatch("execute_continue"); }, 50);
     });
+    // Any answer from the notebook means it picked the request up.
+    ["status", "busy", "progress"].forEach((name) => model.on(`change:${name}`, () => { s.pending = null; }));
+    // A busy view with no message from the notebook for a long time may have missed
+    // the update that ends the step; the controls can then be unlocked here. A step
+    // that is still running keeps its order: the notebook runs one action at a time.
+    s.heardAt = Date.now();
+    ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "device_code"].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
     model.on("change:form", () => {
         s.form = Object.assign({}, s.form, model.get("form") || {});
         connectPane.querySelectorAll("[data-form]").forEach((input) => { input.value = s.form[input.dataset.form] || ""; });
@@ -1343,6 +1395,12 @@ class MigrationController:
                 self.device_sign_in({"form": form})
                 return
         connection = self.session.connect()
+        if not connection.get("blocked"):
+            timeout = getattr(self.session.fabric, "notebook_session_timeout", None)
+            connection = dict(
+                connection,
+                session_timeout_minutes=timeout() if callable(timeout) else None,
+            )
         self.widget.connection = connection
         if connection.get("blocked"):
             self._status(
@@ -1398,13 +1456,45 @@ class MigrationController:
             self._status("Connect first.", "error")
             return
 
-        def progress(current: int, total: int, entity: str) -> None:
-            self.widget.progress = {"current": current, "total": total, "label": entity}
+        last = {"at": 0.0, "key": None}
+
+        def activity(detail: Dict[str, Any]) -> None:
+            # Throttled: every trait update is a message to the browser.
+            now = time.monotonic()
+            key = (detail.get("phase"), detail.get("scope"))
+            if key == last["key"] and now - last["at"] < PROGRESS_INTERVAL:
+                return
+            last.update(at=now, key=key)
+            self.widget.progress = {
+                "current": detail.get("step") or 0,
+                "total": detail.get("steps") or 0,
+                "label": detail.get("scope") or "",
+                "phase": detail.get("phase"),
+                "done": detail.get("done"),
+                "of": detail.get("total"),
+                "unit": detail.get("unit"),
+            }
 
         self.widget.tab = "inventory"
-        self._status("Inventory running. Nothing is written to Purview or Fabric.")
+        waiting = self.session.interrupted_inventory()
+        if waiting:
+            details = (
+                f" and {waiting['details_done']:,} of {waiting['details_total']:,} "
+                "asset details"
+                if waiting.get("details_total")
+                else ""
+            )
+            self._status(
+                f"Resuming the interrupted inventory from {waiting['started_at']}: "
+                f"{waiting['scopes_done']} of {waiting['scopes']} scopes{details} are "
+                "already saved and are not read again. Nothing is written to Purview "
+                "or Fabric."
+            )
+        else:
+            self._status("Inventory running. Nothing is written to Purview or Fabric.")
+        activity({"phase": "Starting", "step": 0, "steps": 0})
         try:
-            snapshot = self.session.inventory(progress=progress)
+            snapshot = self.session.inventory(activity=activity)
         finally:
             self.widget.progress = {}
             self._publish()

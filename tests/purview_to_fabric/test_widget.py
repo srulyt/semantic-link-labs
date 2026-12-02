@@ -1,5 +1,6 @@
 """The interactive tool: public entry point, UI source checks and the controller."""
 
+import json
 from inspect import signature
 from types import SimpleNamespace
 
@@ -366,17 +367,17 @@ def test_controller_connects_runs_preflight_and_inventory():
     assert widget.preflight["checks"]
     assert widget.status["kind"] == "success"
 
-    progress_seen = []
+    seen = []
     original = controller.session.inventory
 
-    def inventory(progress=None):
+    def inventory(activity=None, **kwargs):
         return original(
-            progress=lambda c, t, e: (progress_seen.append(e), progress(c, t, e))
+            activity=lambda d: (seen.append(d["phase"]), activity(d)), **kwargs
         )
 
     controller.session.inventory = inventory
     controller.handle({"action": "inventory"})
-    assert progress_seen and progress_seen[-1] == "done"
+    assert seen and seen[-1] == "Summarizing"
     assert widget.snapshot["status"] == "complete"
     assert widget.coverage["by_disposition"]["Execute"] > 0
     assert widget.tab == "inventory"
@@ -529,3 +530,137 @@ def test_connect_again_after_a_default_mode_failure_answers_at_once(monkeypatch)
         release.set()
     assert widget.connection["blocked"] and widget.busy is False
     assert sent == [False, False] and len(calls) == 1
+
+
+def test_inventory_reports_live_progress_and_says_when_it_resumes():
+    """Seen in Fabric: a long inventory showed no progress; a stopped one restarted."""
+
+    from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
+
+    class Recording(SimpleNamespace):
+        def __setattr__(self, name, value):
+            if name == "progress" and value:
+                self.__dict__.setdefault("seen", []).append(dict(value))
+            super().__setattr__(name, value)
+
+    store, fabric = MemoryStateStore(), fakes.FakeFabric()
+    fabric.notebook_session_timeout = lambda: 20
+    first, http = fakes.make_session(store=store, fabric=fabric)
+    first.source.entity_batch_size, first.source.read_workers = 1, 1
+    first.source.checkpoint_rows = 1
+    first.connect()
+    original, reads = http.request, []
+
+    def stops(method, url, **kwargs):
+        if "/entity/bulk" in url:
+            reads.append(url)
+            if len(reads) > 2:
+                raise KeyboardInterrupt
+        return original(method, url, **kwargs)
+
+    http.request = stops
+    try:
+        first.inventory()
+    except KeyboardInterrupt:
+        pass
+
+    widget = Recording(**vars(_stand_in()))
+
+    def factory(form):
+        session, _ = fakes.make_session(store=store, fabric=fabric)
+        session.source.entity_batch_size = 1
+        return session
+
+    controller = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    controller.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    assert widget.connection["session_timeout_minutes"] == 20
+    statuses = []
+    controller._status = lambda message, kind="info": statuses.append(message)
+    controller.handle({"action": "inventory"})
+    assert "Resuming the interrupted inventory" in statuses[0]
+    assert "asset details are already saved" in statuses[0]
+    assert widget.snapshot["status"] == "complete" and widget.progress == {}
+    phases = [p["phase"] for p in widget.seen]
+    assert phases[0] == "Starting" and "Reading asset details" in phases
+    details = [p for p in widget.seen if p["phase"] == "Reading asset details"][0]
+    assert details["done"] == 2 and details["of"] > 2 and details["unit"] == "assets"
+    js = _widget._WIDGET_JS
+    assert "idle minutes between steps" in js and "has not started this step" in js
+
+
+def _run_draw_status(state):
+    """Run the widget's own drawStatus() in node with the given view state."""
+
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    js = _widget._WIDGET_JS
+    start = js.index("    function drawStatus() {")
+    end = js.index("    // Elapsed times tick in the browser")
+    head, rest = js.split("    const PENDING_STALL_MS", 1)
+    consts, rest = rest.split("    const clock", 1)
+    consts = "    const PENDING_STALL_MS" + consts
+    clock = "    const clock" + rest.split("\n", 1)[0]
+    program = (
+        "const state = " + json.dumps(state) + ";\n"
+        "const now = Date.now();\n"
+        "const s = { pending: state.pending_ago === null ? null : { action: 'inventory', at: now - state.pending_ago },"
+        " busySince: state.busy ? now - 1000 : null, heardAt: now - state.heard_ago };\n"
+        "const model = { get: (k) => ({ busy: state.busy, status: state.status })[k] };\n"
+        "const esc = (v) => String(v ?? '');\n"
+        'const banner = (kind, icon, html) => `<div class="${kind}">${html}</div>`;\n'
+        "const I = { info: '', alert: '' };\n"
+        "const slot = { innerHTML: '' };\n"
+        "const $ = () => slot;\n"
+        + consts
+        + clock
+        + "\n"
+        + js[start:end]
+        + "\ndrawStatus(); process.stdout.write(slot.innerHTML);\n"
+    )
+    done = subprocess.run(
+        [node, "-e", program], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_the_status_says_when_the_notebook_has_not_picked_up_a_click():
+    """Seen in Fabric: a click on Run inventory never reached the notebook, silently."""
+
+    waiting = _run_draw_status(
+        {"pending_ago": 3000, "busy": False, "heard_ago": 0, "status": {}}
+    )
+    assert "Sent to the notebook, waiting for it to start" in waiting
+    stalled = _run_draw_status(
+        {"pending_ago": 25000, "busy": False, "heard_ago": 0, "status": {}}
+    )
+    assert "has not started this step" in stalled and "run the cell again" in stalled
+    running = _run_draw_status(
+        {
+            "pending_ago": None,
+            "busy": True,
+            "heard_ago": 5000,
+            "status": {"message": "Inventory running."},
+        }
+    )
+    assert "Inventory running." in running and "data-unlock" not in running
+    silent = _run_draw_status(
+        {
+            "pending_ago": None,
+            "busy": True,
+            "heard_ago": 240000,
+            "status": {"message": "Inventory running."},
+        }
+    )
+    assert "No update from the notebook for 4:00" in silent and "data-unlock" in silent

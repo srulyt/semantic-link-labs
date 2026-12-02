@@ -315,6 +315,11 @@ class FabricAdapter:
 
         raise NotImplementedError
 
+    def notebook_session_timeout(self) -> Optional[int]:
+        """Idle minutes before the notebook's Spark session stops (None if unknown)."""
+
+        return None
+
     def probe_admin_domains(self) -> None:
         """Read tenant domains (requires Fabric administrator); raise on failure."""
 
@@ -575,6 +580,28 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             for v in response.get("value", [])
             if v.get("id")
         ]
+
+    def notebook_session_timeout(self) -> Optional[int]:
+        """Idle minutes after which this notebook's workspace stops a Spark session.
+
+        Workspace Settings - Get Spark Settings (``job.sessionTimeoutInMinutes``);
+        None when it cannot be read (not in a notebook, or no access).
+        """
+
+        from sempy_labs._helper_functions import _base_api
+
+        try:
+            import sempy.fabric as fabric
+
+            workspace_id = fabric.get_notebook_workspace_id()
+            settings = _base_api(
+                request=f"/v1/workspaces/{workspace_id}/spark/settings",
+                client="fabric_sp",
+            ).json()
+            minutes = (settings.get("job") or {}).get("sessionTimeoutInMinutes")
+            return int(minutes) if minutes else None
+        except Exception:
+            return None
 
     def list_workspace_principals(self, workspace_id):
         from sempy_labs._helper_functions import _base_api
