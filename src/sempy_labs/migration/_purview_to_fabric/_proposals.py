@@ -1,0 +1,976 @@
+"""Suggested plan changes, their human review, and comments.
+
+Anyone who can update the migration state (a person, or an AI agent working as
+that person through the Python API) can record a *proposal*: plan changes
+expressed as intents, with a rationale and evidence. Nothing in a proposal
+changes the plan until a person accepts it in the tool; an accepted change is
+recorded as that person's decision, together with who suggested it and how.
+
+The same intents can also be recorded directly ("direct mode"). Either way the
+existing rules hold: every change is a recorded decision, changed operations
+lose their approvals, and approving and executing are separate human steps.
+
+Provenance (for example ``{"via": "agent", "agent": "GitHub Copilot"}``) is
+what the author declared. It is audit metadata, never access control: the
+Fabric permissions of the identity that records it decide what it can do.
+"""
+
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from sempy_labs.migration._purview_to_fabric import _contract as contract
+from sempy_labs.migration._purview_to_fabric._delegation import (
+    assignment_of,
+    principal_label,
+)
+from sempy_labs.migration._purview_to_fabric._planning import (
+    DONE,
+    NOOP,
+    PRIORITY_LEVELS,
+    split_generation,
+)
+from sempy_labs.migration._purview_to_fabric._redaction import redact_text
+
+INTENTS = (
+    "include",
+    "choice",
+    "value",
+    "description",
+    "input",
+    "match",
+    "wave",
+    "priority",
+    "assign",
+    "note",
+)
+MAX_TEXT = 4000
+MAX_CHANGES = 5000
+COMMENT_KINDS = ("comment", "review_request")
+
+
+class ProposalError(ValueError):
+    """Changes were rejected; ``reasons`` lists ``{"index", "change", "reason"}``."""
+
+    def __init__(self, message: str, reasons: List[Dict[str, Any]]):
+        super().__init__(message)
+        self.reasons = reasons
+
+
+class _Invalid(Exception):
+    pass
+
+
+class PlanContext:
+    """The current plan as the reference every intent is checked against."""
+
+    def __init__(self, session: Any, plan: Dict[str, Any]):
+        self.session = session
+        self.plan = plan
+        self.ops: Dict[str, Dict[str, Any]] = {
+            op["op_id"]: op for op in plan.get("operations") or []
+        }
+        self.tasks: Dict[str, Dict[str, Any]] = plan.get("tasks") or {}
+        self.matches: Dict[str, Dict[str, Any]] = {
+            m["source_key"]: m for m in plan.get("matches") or []
+        }
+        self.source_keys = set(self.matches)
+        for op in self.ops.values():
+            self.source_keys.update(op.get("source_keys") or [])
+        self._people: Optional[List[Dict[str, Any]]] = None
+
+    def people(self) -> List[Dict[str, Any]]:
+        if self._people is None:
+            try:
+                self._people = self.session.people()["people"]
+            except Exception:
+                self._people = []
+        return self._people
+
+    def locked(self, op: Dict[str, Any]) -> bool:
+        task = self.tasks.get(op["op_id"]) or {}
+        return (
+            op.get("status") in (DONE, NOOP) or task.get("status") == contract.APPLIED
+        )
+
+
+def _text(value: Any, what: str, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise _Invalid(f"{what} must be text.")
+    value = value.strip()
+    if not value and not allow_empty:
+        raise _Invalid(f"{what} must not be empty.")
+    if len(value) > MAX_TEXT:
+        raise _Invalid(f"{what} is longer than {MAX_TEXT} characters.")
+    return value
+
+
+def _base(op: Dict[str, Any]) -> str:
+    return op.get("base_op") or split_generation(op["op_id"])[0]
+
+
+def _choice_view(op: Dict[str, Any]) -> Any:
+    if op.get("choice_aspect") == "overwrite" and isinstance(op.get("choice"), bool):
+        return "overwrite" if op["choice"] else "keep"
+    return op.get("choice")
+
+
+def allowed_intents(op: Dict[str, Any], ctx: PlanContext) -> Dict[str, Any]:
+    """What can be changed on an operation, with the valid values (for agents)."""
+
+    allowed: Dict[str, Any] = {
+        "wave": "a wave name, or null to remove it from its wave",
+        "priority": {"level": list(PRIORITY_LEVELS) + [None]},
+        "assign": "{'object_id' | 'upn' | 'name', 'scope'} or null",
+        "note": "text added as a comment when accepted",
+    }
+    if ctx.locked(op):
+        return allowed
+    allowed["include"] = [True, False]
+    if op.get("choice_aspect") and op.get("choices"):
+        allowed["choice"] = {
+            "aspect": op["choice_aspect"],
+            "values": [c["value"] for c in op["choices"]],
+        }
+    if op.get("editable"):
+        allowed["value"] = "text (the name or description written to Fabric)"
+    if op["op_id"].startswith("domain|"):
+        allowed["description"] = "text; an empty text keeps the description deferred"
+    inputs = [
+        {
+            "aspect": i.get("aspect"),
+            "label": i.get("label"),
+            "kind": i.get("kind") or "text",
+            "options": [o.get("value") for o in i.get("options") or []] or None,
+        }
+        for i in op.get("inputs") or []
+    ]
+    if inputs:
+        allowed["input"] = inputs
+    return allowed
+
+
+def _resolve_person(value: Dict[str, Any], ctx: PlanContext) -> Dict[str, Any]:
+    """An assignment value as :meth:`MigrationSession.assign` records it."""
+
+    scope = value.get("scope") or None
+    if scope is not None:
+        scope = _text(scope, "The assigned scope")
+    # Also accepts the recorded form {"actor", "scope", "principal"}.
+    principal_in = (
+        value.get("principal") if isinstance(value.get("principal"), dict) else {}
+    )
+    value = dict(
+        value,
+        object_id=value.get("object_id") or principal_in.get("object_id"),
+        name=value.get("name") or value.get("actor"),
+    )
+    wanted = [
+        str(value[k]).strip().casefold()
+        for k in ("object_id", "upn", "name")
+        if value.get(k)
+    ]
+    person = next(
+        (
+            p
+            for p in ctx.people()
+            if any(
+                v and str(v).casefold() in wanted
+                for v in (p.get("object_id"), p.get("upn"))
+            )
+        ),
+        None,
+    )
+    if person is None and value.get("object_id"):
+        raise _Invalid(
+            f"No one with object ID {value['object_id']} has a role on the migration "
+            "workspace; pick someone from people() or give a name."
+        )
+    principal = None
+    actor = None
+    if person is not None:
+        principal = {
+            "tenant_id": person.get("tenant_id"),
+            "object_id": str(person["object_id"]),
+            "type": person.get("type") or "User",
+            "name": person.get("name"),
+            "upn": person.get("upn"),
+        }
+        actor = principal_label(principal)
+    elif value.get("upn") or value.get("name"):
+        actor = _text(value.get("upn") or value.get("name"), "The assignee name")
+    if not actor and not scope:
+        raise _Invalid(
+            "An assignment needs a person or a scope (or null to withdraw it)."
+        )
+    result: Dict[str, Any] = {"actor": actor, "scope": scope}
+    if principal:
+        result["principal"] = principal
+    return {k: v for k, v in result.items() if v or k == "actor"}
+
+
+def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
+    """Check one intent against the current plan and return it in recorded form.
+
+    Raises ``_Invalid`` with the reason when the plan does not allow it.
+    """
+
+    if not isinstance(change, dict):
+        raise _Invalid("A change must be an object with an 'intent'.")
+    intent = change.get("intent")
+    if intent not in INTENTS:
+        raise _Invalid(f"Unknown intent {intent!r}; use one of {', '.join(INTENTS)}.")
+    value = change.get("value")
+    result: Dict[str, Any] = {"intent": intent}
+    if change.get("rationale"):
+        result["rationale"] = _text(change["rationale"], "The rationale")
+
+    if intent == "match":
+        key = change.get("source_key")
+        match = ctx.matches.get(key)
+        if match is None:
+            raise _Invalid(f"No asset {key!r} is in the current asset matching.")
+        if value is not None:
+            if not isinstance(value, dict) or not value.get("item_id"):
+                raise _Invalid("A match is {'workspace_id', 'item_id'} or null.")
+            candidates = {
+                (str(c.get("workspace_id")), str(c.get("item_id")))
+                for c in match.get("candidates") or []
+            }
+            chosen = (str(value.get("workspace_id")), str(value.get("item_id")))
+            if chosen not in candidates:
+                raise _Invalid(
+                    "Only one of the asset's candidate items can be chosen "
+                    f"({len(candidates)} candidate(s)); matches are never made by name alone."
+                )
+            value = {"workspace_id": chosen[0], "item_id": chosen[1]}
+        item = match.get("item") or {}
+        result.update(
+            source_key=key,
+            subject=key,
+            aspect="match",
+            value=value,
+            current={"status": match.get("status"), "item_id": item.get("id")},
+        )
+        return result
+
+    if intent == "priority" and change.get("source_key") and not change.get("op_id"):
+        key = change["source_key"]
+        if key not in ctx.source_keys:
+            raise _Invalid(f"No source object {key!r} is part of the current plan.")
+        subject, op = key, None
+    else:
+        op_id = change.get("op_id")
+        op = ctx.ops.get(op_id)
+        if op is None:
+            raise _Invalid(
+                f"No operation {op_id!r} in plan revision {ctx.plan.get('revision')}."
+            )
+        subject = op_id
+        result["op_id"] = op_id
+
+    if intent == "note":
+        result.update(subject=subject, aspect="note", value=_text(value, "A note"))
+        result["current"] = None
+        return result
+    if intent == "wave":
+        if value is not None:
+            value = _text(value, "The wave name")
+            if len(value) > 100:
+                raise _Invalid("A wave name is at most 100 characters.")
+        result.update(
+            subject=_base(op), aspect="wave", value=value, current=op.get("wave")
+        )
+        return result
+    if intent == "priority":
+        if isinstance(value, str):
+            value = {"level": value}
+        if value is not None:
+            if not isinstance(value, dict) or value.get("level") not in PRIORITY_LEVELS:
+                raise _Invalid(
+                    f"Priority level must be one of {', '.join(PRIORITY_LEVELS)} (or null)."
+                )
+            value = {
+                "level": value["level"],
+                **{
+                    k: _text(value[k], k.replace("_", " ").capitalize())
+                    for k in ("rationale", "evidence", "evidence_source")
+                    if value.get(k)
+                },
+            }
+            value = {
+                k: value.get(k)
+                for k in ("level", "rationale", "evidence", "evidence_source")
+            }
+        current = (op or {}).get("priority")
+        result.update(
+            subject=_base(op) if op else subject,
+            aspect="priority",
+            value=value,
+            current=current.get("level") if isinstance(current, dict) else current,
+        )
+        return result
+    if intent == "assign":
+        if value is not None:
+            if not isinstance(value, dict):
+                raise _Invalid(
+                    "An assignment is {'object_id' | 'upn' | 'name', 'scope'} or null."
+                )
+            value = _resolve_person(value, ctx)
+        current = assignment_of(op)
+        result.update(
+            subject=_base(op),
+            aspect="assign",
+            value=value,
+            current={"actor": current.get("actor"), "scope": current.get("scope")},
+        )
+        return result
+
+    if ctx.locked(op):
+        raise _Invalid(
+            f"Operation {op['op_id']!r} is already applied; it cannot change."
+        )
+    if intent == "include":
+        if not isinstance(value, bool):
+            raise _Invalid("'include' takes true or false.")
+        result.update(
+            subject=subject,
+            aspect="include",
+            value=value,
+            current=bool(op.get("included")),
+        )
+        return result
+    if intent == "choice":
+        aspect = op.get("choice_aspect")
+        if not aspect or not op.get("choices"):
+            raise _Invalid(f"Operation {op['op_id']!r} offers no choice.")
+        if change.get("aspect") not in (None, aspect):
+            raise _Invalid(f"Operation {op['op_id']!r} offers a '{aspect}' choice.")
+        values = [c["value"] for c in op["choices"]]
+        if aspect == "overwrite":
+            if value in ("overwrite", "keep"):
+                value = value == "overwrite"
+            if not isinstance(value, bool):
+                raise _Invalid("'overwrite' takes 'overwrite' or 'keep'.")
+        elif value not in values:
+            raise _Invalid(
+                f"{value!r} is not one of the offered values: {', '.join(map(str, values))}."
+            )
+        result.update(
+            subject=subject, aspect=aspect, value=value, current=_choice_view(op)
+        )
+        return result
+    if intent == "value":
+        if not op.get("editable"):
+            raise _Invalid(f"Operation {op['op_id']!r} has no editable value.")
+        after = op.get("after")
+        current = op.get("edit_value")
+        if current is None:
+            current = after.get("name") if isinstance(after, dict) else after
+        result.update(
+            subject=subject,
+            aspect="value",
+            value=_text(value, "The value"),
+            current=current,
+        )
+        return result
+    if intent == "description":
+        if not op["op_id"].startswith("domain|"):
+            raise _Invalid("Only domain operations take a 'description'.")
+        after = op.get("after") if isinstance(op.get("after"), dict) else {}
+        result.update(
+            subject=subject,
+            aspect="description",
+            value=_text(value, "The description", allow_empty=True),
+            current=after.get("description"),
+        )
+        return result
+    # intent == "input"
+    aspect = change.get("aspect")
+    inputs = {i.get("aspect"): i for i in op.get("inputs") or []}
+    if aspect not in inputs:
+        raise _Invalid(
+            f"Operation {op['op_id']!r} takes no input {aspect!r}"
+            + (f"; it takes {', '.join(map(str, inputs))}." if inputs else ".")
+        )
+    spec = inputs[aspect]
+    if spec.get("kind") == "multi":
+        options = {o.get("value") for o in spec.get("options") or []}
+        if not isinstance(value, list) or not set(value) <= options:
+            raise _Invalid(
+                f"'{aspect}' takes a list of: {', '.join(map(str, sorted(options, key=str)))}."
+            )
+    else:
+        value = _text(value, spec.get("label") or aspect)
+    result.update(
+        subject=subject, aspect=aspect, value=value, current=spec.get("value")
+    )
+    return result
+
+
+def check_changes(
+    changes: Iterable[Any], ctx: PlanContext
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """``(valid changes, reasons for invalid ones)``."""
+
+    valid, reasons = [], []
+    seen: Dict[Tuple[str, str], int] = {}
+    for index, change in enumerate(changes):
+        try:
+            normalized = normalize_change(change, ctx)
+        except _Invalid as exc:
+            reasons.append({"index": index, "change": change, "reason": str(exc)})
+            continue
+        if normalized["aspect"] != "note":
+            key = (normalized["subject"], normalized["aspect"])
+            if key in seen:
+                reasons.append(
+                    {
+                        "index": index,
+                        "change": change,
+                        "reason": f"Change {seen[key]} of this request already changes "
+                        f"'{normalized['aspect']}' of {normalized['subject']!r}.",
+                    }
+                )
+                continue
+            seen[key] = index
+        valid.append(normalized)
+    return valid, reasons
+
+
+def _decision(change: Dict[str, Any]) -> Tuple[str, str, Any]:
+    return change["subject"], change["aspect"], change["value"]
+
+
+def _author(session: Any) -> Tuple[Optional[str], Dict[str, Any]]:
+    identity = session._actor_identity()
+    return identity.get("name"), {
+        k: identity.get(k) for k in ("tenant_id", "object_id")
+    }
+
+
+def _save(session: Any, what: str) -> None:
+    from sempy_labs.migration._purview_to_fabric._engine import MigrationBlockedError
+
+    if session.persistence_error:
+        raise MigrationBlockedError(session.persistence_error)
+    if not session._try_save(what):
+        raise MigrationBlockedError(session.persistence_error)
+
+
+REVIEW_COLLECTIONS = ["proposals", "comments"]
+
+
+def refresh_reviews(session: Any) -> contract.MigrationState:
+    """Adopt suggestions and comments that other sessions (people or agents) saved
+    since this one loaded; reads only those small collections."""
+
+    state = session._require_connected()
+    try:
+        saved = session.store.load_collections(
+            state.migration["migration_id"], REVIEW_COLLECTIONS
+        )
+        if saved:
+            state.merge_from(saved)
+    except Exception:
+        pass
+    return state
+
+
+def _refresh(session: Any) -> contract.MigrationState:
+    """Adopt what other sessions (people or agents) saved since this one loaded."""
+
+    return refresh_reviews(session)
+
+
+# ---------------------------------------------------------------------------
+# Direct changes and proposals
+# ---------------------------------------------------------------------------
+def apply_direct(
+    session: Any,
+    changes: List[Any],
+    rationale: Optional[str] = None,
+    ctx: Optional[PlanContext] = None,
+) -> Dict[str, Any]:
+    """Record intents as decisions at once (direct mode); all or nothing."""
+
+    ctx = ctx or PlanContext(session, session.plan())
+    valid, reasons = check_changes(changes, ctx)
+    if reasons:
+        raise ProposalError(
+            f"{len(reasons)} of {len(reasons) + len(valid)} change(s) are not valid; "
+            "nothing was changed.",
+            reasons,
+        )
+    notes = [c for c in valid if c["aspect"] == "note"]
+    decisions = [_decision(c) for c in valid if c["aspect"] != "note"]
+    for note in notes:
+        add_comment(session, note["subject"], note["value"], save=False)
+    plan = (
+        session.decide_many(decisions, reason=rationale)
+        if decisions
+        else (_save(session, "The notes") or session.plan())
+    )
+    session._event("changes_recorded", {"changes": len(valid), "rationale": rationale})
+    _save(session, "The change record")
+    return {
+        "recorded": len(valid),
+        "plan_revision": plan.get("revision"),
+        "changes": [
+            {k: c[k] for k in ("intent", "subject", "aspect", "value")} for c in valid
+        ],
+    }
+
+
+def propose(
+    session: Any,
+    changes: List[Any],
+    rationale: str,
+    title: Optional[str] = None,
+    evidence: Optional[str] = None,
+    strict: bool = True,
+    ctx: Optional[PlanContext] = None,
+) -> Dict[str, Any]:
+    """Record suggested changes for a person to accept or reject in the tool."""
+
+    from sempy_labs.migration._purview_to_fabric._engine import MigrationBlockedError
+
+    changes = list(changes or [])
+    if not changes:
+        raise ProposalError("A proposal needs at least one change.", [])
+    if len(changes) > MAX_CHANGES:
+        raise ProposalError(
+            f"A proposal holds at most {MAX_CHANGES} changes; split it.", []
+        )
+    try:
+        rationale = _text(rationale, "The rationale")
+    except _Invalid as exc:
+        raise ProposalError(str(exc), []) from None
+    ctx = ctx or PlanContext(session, session.plan())
+    valid, reasons = check_changes(changes, ctx)
+    if reasons and (strict or not valid):
+        raise ProposalError(
+            f"{len(reasons)} change(s) are not valid; nothing was proposed. Fix or drop "
+            "them, or pass strict=False to propose only the valid ones.",
+            reasons,
+        )
+    state = session._require_connected()
+    if session.persistence_error:
+        raise MigrationBlockedError(session.persistence_error)
+    author, identity = _author(session)
+    recorded = []
+    for number, change in enumerate(valid, start=1):
+        base = change.pop("current", None)
+        recorded.append(
+            dict(change, change_id=f"c{number}", base=base, status=contract.CHANGE_OPEN)
+        )
+    proposal = contract.make_proposal(
+        state.migration["migration_id"],
+        ctx.plan.get("revision"),
+        recorded,
+        author,
+        identity,
+        session.provenance,
+        title=(redact_text(title)[0][:200] if title else None),
+        rationale=redact_text(rationale)[0],
+        evidence=redact_text(_text(evidence, "The evidence"))[0] if evidence else None,
+    )
+    proposal["skipped"] = reasons
+    state.put("proposals", proposal)
+    session._event(
+        "proposal_recorded",
+        {
+            "proposal_id": proposal["proposal_id"],
+            "changes": len(recorded),
+            "title": proposal["title"],
+        },
+    )
+    _save(session, "The proposal")
+    return proposal_summary(proposal)
+
+
+def proposal_summary(proposal: Dict[str, Any]) -> Dict[str, Any]:
+    counts: Dict[str, int] = {}
+    for change in proposal.get("changes") or []:
+        counts[change["status"]] = counts.get(change["status"], 0) + 1
+    return {
+        k: proposal.get(k)
+        for k in (
+            "proposal_id",
+            "title",
+            "rationale",
+            "evidence",
+            "author",
+            "provenance",
+            "status",
+            "created_at",
+            "plan_revision",
+        )
+    } | {
+        "changes": len(proposal.get("changes") or []),
+        "by_status": counts,
+        "skipped": proposal.get("skipped") or [],
+    }
+
+
+def open_changes(
+    state: contract.MigrationState,
+) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """``(proposal, change)`` for every change still waiting for review, oldest first."""
+
+    result = []
+    for proposal in sorted(
+        state.records("proposals"), key=lambda p: p.get("created_at") or ""
+    ):
+        if proposal.get("status") != contract.PROPOSAL_OPEN:
+            continue
+        for change in proposal.get("changes") or []:
+            if change.get("status") == contract.CHANGE_OPEN:
+                result.append((proposal, change))
+    return result
+
+
+def inbox_rows(session: Any, ctx: PlanContext) -> List[Dict[str, Any]]:
+    """Open suggested changes with what they change now (the diff) and whether they
+    still apply to the current plan."""
+
+    state = session._require_connected()
+    pending = open_changes(state)
+    keys: Dict[Tuple[str, str], int] = {}
+    for _, change in pending:
+        if change.get("aspect") != "note":
+            key = (change.get("subject"), change.get("aspect"))
+            keys[key] = keys.get(key, 0) + 1
+    rows = []
+    for proposal, change in pending:
+        problem = None
+        current = change.get("base")
+        try:
+            now = normalize_change(change, ctx)
+            current = now.get("current")
+        except _Invalid as exc:
+            problem = str(exc)
+        op = ctx.ops.get(change.get("op_id") or "") or {}
+        provenance = proposal.get("provenance") or {}
+        rows.append(
+            {
+                "proposal_id": proposal["proposal_id"],
+                "change_id": change["change_id"],
+                "intent": change["intent"],
+                "aspect": change.get("aspect"),
+                "subject": change.get("subject"),
+                "op_id": change.get("op_id"),
+                "title": op.get("title")
+                or change.get("source_key")
+                or change.get("subject"),
+                "kind": op.get("kind"),
+                "current": current,
+                "proposed": change.get("value"),
+                "unchanged": problem is None
+                and contract.canonical_json(current)
+                == contract.canonical_json(change.get("value")),
+                "changed_since": contract.canonical_json(current)
+                != contract.canonical_json(change.get("base")),
+                "problem": problem,
+                "conflict": change.get("aspect") != "note"
+                and keys.get((change.get("subject"), change.get("aspect")), 0) > 1,
+                "rationale": change.get("rationale") or proposal.get("rationale"),
+                "proposal_title": proposal.get("title"),
+                "author": proposal.get("author"),
+                "agent": provenance.get("agent"),
+                "model": provenance.get("model"),
+                "via": provenance.get("via"),
+                "created_at": proposal.get("created_at"),
+            }
+        )
+    return rows
+
+
+def _selection(
+    state: contract.MigrationState, selection: Iterable[Tuple[str, str]]
+) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], List[Dict[str, Any]]]:
+    found, missing = [], []
+    for proposal_id, change_id in selection:
+        proposal = state.get("proposals", proposal_id)
+        change = next(
+            (
+                c
+                for c in (proposal or {}).get("changes") or []
+                if c["change_id"] == change_id
+            ),
+            None,
+        )
+        if change is None or change.get("status") != contract.CHANGE_OPEN:
+            missing.append(
+                {
+                    "proposal_id": proposal_id,
+                    "change_id": change_id,
+                    "reason": "It is no longer waiting for review.",
+                }
+            )
+            continue
+        found.append((proposal, change))
+    return found, missing
+
+
+def _close_changes(
+    session: Any,
+    decided: Dict[str, Dict[str, Dict[str, Any]]],
+) -> None:
+    """Save the review outcome of changes, closing proposals with nothing left open."""
+
+    state = session.state
+    for proposal_id, outcomes in decided.items():
+        proposal = state.get("proposals", proposal_id)
+        changes = [
+            dict(c, **outcomes[c["change_id"]]) if c["change_id"] in outcomes else c
+            for c in proposal.get("changes") or []
+        ]
+        still_open = any(c.get("status") == contract.CHANGE_OPEN for c in changes)
+        state.update(
+            "proposals",
+            proposal_id,
+            changes=changes,
+            status=contract.PROPOSAL_OPEN if still_open else contract.PROPOSAL_DONE,
+        )
+
+
+def accept_changes(
+    session: Any, selection: Iterable[Tuple[str, str]], note: Optional[str] = None
+) -> Dict[str, Any]:
+    """Accept suggested changes as this session's own decisions.
+
+    Each change is checked against the current plan again; one that no longer
+    applies, or that changes the same thing as another selected change, is not
+    accepted and stays open.
+    """
+
+    state = _refresh(session)
+    ctx = PlanContext(session, session.plan())
+    found, not_accepted = _selection(state, selection)
+    actor, _ = _author(session)
+    decisions: List[Tuple[str, str, Any]] = []
+    suggested: List[Dict[str, Any]] = []
+    notes: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    accepted: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    keys: Dict[Tuple[str, str], int] = {}
+    for _, change in found:
+        if change.get("aspect") != "note":
+            key = (change["subject"], change["aspect"])
+            keys[key] = keys.get(key, 0) + 1
+    at = contract.utc_now()
+    for proposal, change in found:
+        reason = None
+        try:
+            now = normalize_change(change, ctx)
+        except _Invalid as exc:
+            reason = f"It no longer applies to the plan: {exc}"
+        if reason is None and keys.get((change["subject"], change["aspect"]), 0) > 1:
+            reason = "Another selected suggestion changes the same thing; accept one of them."
+        if reason is not None:
+            not_accepted.append(
+                {
+                    "proposal_id": proposal["proposal_id"],
+                    "change_id": change["change_id"],
+                    "reason": reason,
+                }
+            )
+            continue
+        if now["aspect"] == "note":
+            notes.append((proposal, now))
+        else:
+            decisions.append(_decision(now))
+            suggested.append(
+                {
+                    "proposal_id": proposal["proposal_id"],
+                    "change_id": change["change_id"],
+                    "author": proposal.get("author"),
+                    "author_identity": proposal.get("author_identity"),
+                    "provenance": proposal.get("provenance"),
+                    "accepted_by": actor,
+                }
+            )
+        accepted.setdefault(proposal["proposal_id"], {})[change["change_id"]] = {
+            "status": contract.CHANGE_ACCEPTED,
+            "decided_by": actor,
+            "decided_at": at,
+            "decision_note": note,
+        }
+    for proposal, change in notes:
+        add_comment(
+            session,
+            change["subject"],
+            change["value"],
+            author=(proposal.get("author"), proposal.get("author_identity") or {}),
+            provenance=dict(proposal.get("provenance") or {}, accepted_by=actor),
+            save=False,
+        )
+    plan = None
+    if decisions:
+        plan = session.decide_many(
+            decisions,
+            reason=note or "Accepted a suggested change.",
+            suggested=suggested,
+        )
+    if accepted:
+        _close_changes(session, accepted)
+        session._event(
+            "suggestions_accepted",
+            {
+                "changes": sum(len(v) for v in accepted.values()),
+                "proposals": sorted(accepted),
+            },
+        )
+        _save(session, "The review of the suggestions")
+    return {
+        "accepted": sum(len(v) for v in accepted.values()),
+        "not_accepted": not_accepted,
+        "plan_revision": (plan or {}).get("revision"),
+        # The revised plan, for the tool to show without planning again.
+        "plan": plan,
+    }
+
+
+def reject_changes(
+    session: Any, selection: Iterable[Tuple[str, str]], reason: Optional[str] = None
+) -> Dict[str, Any]:
+    """Reject suggested changes; the plan is unchanged and the record is kept."""
+
+    state = _refresh(session)
+    found, missing = _selection(state, selection)
+    actor, _ = _author(session)
+    at = contract.utc_now()
+    rejected: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for proposal, change in found:
+        rejected.setdefault(proposal["proposal_id"], {})[change["change_id"]] = {
+            "status": contract.CHANGE_REJECTED,
+            "decided_by": actor,
+            "decided_at": at,
+            "decision_note": reason,
+        }
+    if rejected:
+        _close_changes(session, rejected)
+        session._event(
+            "suggestions_rejected",
+            {
+                "changes": sum(len(v) for v in rejected.values()),
+                "proposals": sorted(rejected),
+                "reason": reason,
+            },
+        )
+        _save(session, "The review of the suggestions")
+    return {"rejected": sum(len(v) for v in rejected.values()), "not_rejected": missing}
+
+
+def withdraw_proposal(session: Any, proposal_id: str) -> Dict[str, Any]:
+    """Withdraw the open changes of a proposal (by anyone who can update the state)."""
+
+    state = _refresh(session)
+    proposal = state.get("proposals", proposal_id)
+    if proposal is None:
+        raise ValueError(f"No proposal {proposal_id!r}.")
+    changes = [
+        (
+            dict(c, status=contract.CHANGE_WITHDRAWN)
+            if c.get("status") == contract.CHANGE_OPEN
+            else c
+        )
+        for c in proposal.get("changes") or []
+    ]
+    state.update(
+        "proposals", proposal_id, changes=changes, status=contract.PROPOSAL_WITHDRAWN
+    )
+    session._event("proposal_withdrawn", {"proposal_id": proposal_id})
+    _save(session, "The withdrawal")
+    return proposal_summary(state.get("proposals", proposal_id))
+
+
+# ---------------------------------------------------------------------------
+# Comments and review requests
+# ---------------------------------------------------------------------------
+def add_comment(
+    session: Any,
+    subject: str,
+    text: str,
+    kind: str = "comment",
+    author: Optional[Tuple[Optional[str], Dict[str, Any]]] = None,
+    provenance: Optional[Dict[str, Any]] = None,
+    save: bool = True,
+) -> Dict[str, Any]:
+    """Add a comment (or a review request) on an operation, object, proposal or
+    the whole migration (``subject="migration"``). Secrets in the text are redacted."""
+
+    if kind not in COMMENT_KINDS:
+        raise ValueError(f"kind must be one of {', '.join(COMMENT_KINDS)}.")
+    try:
+        subject = _text(subject, "The subject")
+        text = _text(text, "The comment")
+    except _Invalid as exc:
+        raise ValueError(str(exc)) from None
+    state = session._require_connected()
+    name, identity = author or _author(session)
+    record = contract.make_comment(
+        state.migration["migration_id"],
+        subject,
+        redact_text(text)[0],
+        name,
+        identity,
+        provenance if provenance is not None else session.provenance,
+        kind=kind,
+    )
+    state.put("comments", record)
+    if kind == "review_request":
+        session._event(
+            "review_requested", {"comment_id": record["comment_id"], "subject": subject}
+        )
+    if save:
+        _save(session, "The comment")
+    return record
+
+
+def comments_by_subject(
+    state: contract.MigrationState,
+) -> Dict[str, List[Dict[str, Any]]]:
+    result: Dict[str, List[Dict[str, Any]]] = {}
+    for comment in sorted(
+        state.records("comments"), key=lambda c: c.get("created_at") or ""
+    ):
+        result.setdefault(comment["subject"], []).append(comment)
+    return result
+
+
+def open_review_requests(state: contract.MigrationState) -> List[Dict[str, Any]]:
+    return sorted(
+        (
+            c
+            for c in state.records("comments")
+            if c.get("kind") == "review_request" and not c.get("resolved_by")
+        ),
+        key=lambda c: c.get("created_at") or "",
+        reverse=True,
+    )
+
+
+def resolve_review_request(session: Any, comment_id: str) -> Dict[str, Any]:
+    state = _refresh(session)
+    if state.get("comments", comment_id) is None:
+        raise ValueError(f"No review request {comment_id!r}.")
+    actor, _ = _author(session)
+    record = state.update(
+        "comments", comment_id, resolved_by=actor, resolved_at=contract.utc_now()
+    )
+    _save(session, "The review request")
+    return record
+
+
+def comment_view(comment: Dict[str, Any]) -> Dict[str, Any]:
+    provenance = comment.get("provenance") or {}
+    return {
+        "comment_id": comment["comment_id"],
+        "subject": comment["subject"],
+        "kind": comment.get("kind"),
+        "text": comment.get("text"),
+        "author": comment.get("author"),
+        "agent": provenance.get("agent"),
+        "via": provenance.get("via"),
+        "created_at": comment.get("created_at"),
+        "resolved_by": comment.get("resolved_by"),
+    }

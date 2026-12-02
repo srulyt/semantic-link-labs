@@ -174,6 +174,9 @@ class MigrationSession:
         self._last_inventory_save = 0.0
         # approval_id -> {op_id: fingerprint} of approvals given in this session.
         self._own_approvals: Dict[str, Dict[str, str]] = {}
+        # How this session's actor declared it works (e.g. through an AI agent);
+        # recorded with every decision and event as audit metadata, never checked.
+        self.provenance: Optional[Dict[str, Any]] = None
 
     # ------------------------------------------------------------------
     # FR-01 Connect
@@ -414,6 +417,8 @@ class MigrationSession:
         state = self.state
         if state is None or state.migration is None:
             return
+        if self.provenance:
+            properties = dict(properties, via=self.provenance)
         state.put(
             "events",
             contract.make_event(
@@ -1194,6 +1199,7 @@ class MigrationSession:
         self,
         decisions: Iterable[Tuple[str, str, Any]],
         reason: Optional[str] = None,
+        suggested: Optional[List[Optional[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
         """Record several ``(subject, aspect, value)`` decisions at once (see :meth:`decide`).
 
@@ -1217,7 +1223,7 @@ class MigrationSession:
         except Exception:
             pass
         known = Decisions(state)
-        for subject, aspect, value in decisions:
+        for index, (subject, aspect, value) in enumerate(decisions):
             previous = known.record(subject, aspect)
             decision = contract.make_decision(
                 state.migration["migration_id"],
@@ -1229,6 +1235,11 @@ class MigrationSession:
                 reason=reason,
             )
             decision["based_on"] = (previous or {}).get("decision_id")
+            if self.provenance:
+                decision["provenance"]["via"] = self.provenance
+            if suggested and index < len(suggested) and suggested[index]:
+                # A person accepted a suggestion: who suggested it, how, and where.
+                decision["provenance"]["suggested"] = suggested[index]
             state.put("decisions", decision)
         try:
             self.store.save(state)

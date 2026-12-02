@@ -24,6 +24,9 @@ from ._direct_lake_to_import import (
 from ._purview_to_fabric._widget import (
     purview_to_fabric,
 )
+from ._purview_to_fabric._agent import (
+    purview_to_fabric_session,
+)
 
 __all__ = [
     "create_pqt_file",
@@ -36,4 +39,5 @@ __all__ = [
     "refresh_calc_tables",
     "migrate_direct_lake_to_import",
     "purview_to_fabric",
+    "purview_to_fabric_session",
 ]

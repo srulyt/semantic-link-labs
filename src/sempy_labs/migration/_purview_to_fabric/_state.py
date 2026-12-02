@@ -19,7 +19,7 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from uuid import UUID
 
 from sempy_labs.migration._purview_to_fabric._contract import (
@@ -190,6 +190,36 @@ class StateStore:
 
         raise NotImplementedError
 
+    def write_read_model(
+        self,
+        name: str,
+        migration_id: str,
+        rows: List[Dict[str, Any]],
+        schema: Dict[str, str],
+    ) -> str:
+        """Replace this migration's rows of a derived read model; returns where.
+
+        Read models are flattened copies for querying (SQL, Spark, pandas). They
+        are never read back as migration state.
+        """
+
+        raise NotImplementedError(f"The {self.description} has no read models.")
+
+    def load_collections(
+        self, migration_id: str, names: List[str]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """The latest saved records of only some collections (cheap re-reads of
+        small collections, such as suggestions and comments, written by others)."""
+
+        state = self.load(migration_id)
+        return {n: state.records(n) for n in names} if state else {}
+
+
+def _safe_id(migration_id: str) -> str:
+    if not migration_id or not all(c.isalnum() or c in "-_" for c in migration_id):
+        raise ValueError(f"Unexpected migration ID {migration_id!r}.")
+    return migration_id
+
 
 class MemoryStateStore(StateStore):
     """Keeps migration documents in memory."""
@@ -203,6 +233,15 @@ class MemoryStateStore(StateStore):
         self._lock = threading.Lock()
         # Tests set this to simulate unavailable storage (FR-37).
         self.fail_saves = False
+        self.read_models: Dict[tuple, List[Dict[str, Any]]] = {}
+
+    def write_read_model(self, name, migration_id, rows, schema):
+        self.read_models[(_safe_id(migration_id), name)] = copy.deepcopy(rows)
+        return f"memory:v_{name}"
+
+    def load_collections(self, migration_id, names):
+        document = self.documents.get(migration_id) or {}
+        return {n: copy.deepcopy(document.get(n, [])) for n in names}
 
     def claim(self, migration_id, op_id, owner, actor, ttl_seconds=900):
         with self._lock:
@@ -353,6 +392,28 @@ class JsonFileStateStore(StateStore):
     def _sidecar(path: str, name: str) -> str:
         return path[: -len(".json")] + f".{name}.json"
 
+    def write_read_model(self, name, migration_id, rows, schema):
+        os.makedirs(self.folder, exist_ok=True)
+        path = self._sidecar(self._path(_safe_id(migration_id)), f"v_{name}")
+        self._write(path, rows, None)
+        return path
+
+    def load_collections(self, migration_id, names):
+        path = self._path(migration_id)
+        if not os.path.exists(path):
+            return {}
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+        result = {}
+        for name in names:
+            side = self._sidecar(path, name)
+            if name in SIDECAR_COLLECTIONS and os.path.exists(side):
+                with open(side, encoding="utf-8") as handle:
+                    result[name] = json.load(handle)
+            else:
+                result[name] = document.get(name, [])
+        return result
+
     @staticmethod
     def _signature(path: str):
         stat = os.stat(path)
@@ -488,7 +549,12 @@ class LakehouseStateStore(StateStore):
         The workspace of the lakehouse.
     """
 
-    def __init__(self, lakehouse: str | UUID, workspace: Optional[str | UUID] = None):
+    def __init__(
+        self,
+        lakehouse: str | UUID,
+        workspace: Optional[str | UUID] = None,
+        onelake_token: Optional[Callable[[], str]] = None,
+    ):
         from sempy_labs._helper_functions import (
             resolve_lakehouse_name_and_id,
             resolve_workspace_name_and_id,
@@ -505,8 +571,52 @@ class LakehouseStateStore(StateStore):
         )
         self._schema: Optional[str] = None
         self._lease_table_ready = False
+        # Outside Fabric the tables are read and written through OneLake with
+        # deltalake and this storage token (``https://storage.azure.com``).
+        self.onelake_token = onelake_token
+
+    @property
+    def _direct(self) -> bool:
+        return getattr(self, "onelake_token", None) is not None
+
+    def _storage_options(self) -> Optional[Dict[str, str]]:
+        if not self._direct:
+            return None
+        return {"bearer_token": self.onelake_token(), "use_fabric_endpoint": "true"}
+
+    def _delta_writer(self):
+        try:
+            from deltalake import write_deltalake
+        except ImportError as exc:
+            raise ImportError(
+                "Using the migration state outside a Fabric notebook needs the "
+                "'deltalake' package: pip install deltalake"
+            ) from exc
+        return write_deltalake
+
+    def _exists(self, path: str) -> bool:
+        if self._direct:
+            self._delta_writer()
+            from deltalake import DeltaTable
+
+            try:
+                DeltaTable(path, storage_options=self._storage_options())
+                return True
+            except Exception as exc:
+                if (
+                    type(exc).__name__ == "TableNotFoundError"
+                    or "not found" in str(exc).lower()
+                ):
+                    return False
+                raise
+        import notebookutils
+
+        return notebookutils.fs.exists(path)
 
     def _path(self, collection: str) -> str:
+        return self._table_path(table_name(collection))
+
+    def _table_path(self, table: str) -> str:
         from sempy_labs._helper_functions import create_abfss_path
         from sempy_labs.lakehouse._schemas import is_schema_enabled
 
@@ -519,22 +629,39 @@ class LakehouseStateStore(StateStore):
                 )
                 else ""
             )
+        if self._direct:
+            schema = f"{self._schema}/" if self._schema else ""
+            return (
+                f"abfss://{self.workspace_id}@onelake.dfs.fabric.microsoft.com/"
+                f"{self.lakehouse_id}/Tables/{schema}{table}"
+            )
         return create_abfss_path(
             lakehouse_id=self.lakehouse_id,
             lakehouse_workspace_id=self.workspace_id,
-            delta_table_name=table_name(collection),
+            delta_table_name=table,
             schema=self._schema or None,
         )
 
     def _read_rows(
         self, collection: str, migration_id: Optional[str]
     ) -> List[Dict[str, Any]]:
-        import notebookutils
+        path = self._path(collection)
+        if not self._exists(path):
+            return []
+        if self._direct:
+            from deltalake import DeltaTable
+
+            table = DeltaTable(path, storage_options=self._storage_options())
+            frame = table.to_pandas(
+                filters=(
+                    [("migration_id", "=", migration_id)]
+                    if migration_id is not None
+                    else None
+                )
+            )
+            return frame.to_dict(orient="records")
         from sempy_labs._helper_functions import _read_delta_table
 
-        path = self._path(collection)
-        if not notebookutils.fs.exists(path):
-            return []
         frame = _read_delta_table(path)
         if hasattr(frame, "toPandas"):
             if migration_id is not None:
@@ -570,6 +697,9 @@ class LakehouseStateStore(StateStore):
     def list_migrations(self) -> List[Dict[str, Any]]:
         return self._latest(self._read_rows("migration", None))
 
+    def load_collections(self, migration_id, names):
+        return {n: self._latest(self._read_rows(n, migration_id)) for n in names}
+
     def latest_record(self, migration_id, collection, record_id):
         rows = [
             r
@@ -583,6 +713,11 @@ class LakehouseStateStore(StateStore):
     def _spark(self):
         from sempy_labs._helper_functions import _pure_python_notebook
 
+        if self._direct:
+            raise LeaseUnavailableError(
+                "Execution runs in a Fabric notebook; outside Fabric the migration "
+                "state can be read and planned, not executed."
+            )
         if _pure_python_notebook():
             raise LeaseUnavailableError(
                 "Coordinated execution needs a PySpark notebook: the lakehouse lease "
@@ -717,10 +852,10 @@ class LakehouseStateStore(StateStore):
 
         frame = pd.DataFrame(rows, columns=list(_ROW_SCHEMA))
         path = self._path(collection)
-        if _pure_python_notebook():
+        if self._direct or _pure_python_notebook():
             import pyarrow as pa
-            from deltalake import write_deltalake
 
+            write_deltalake = self._delta_writer()
             schema = pa.schema(
                 [
                     (name, pa.int64() if kind == "long" else pa.string())
@@ -731,6 +866,7 @@ class LakehouseStateStore(StateStore):
                 path,
                 pa.Table.from_pandas(frame, schema=schema, preserve_index=False),
                 mode="append",
+                storage_options=self._storage_options(),
             )
             return
         from pyspark.sql.types import LongType, StringType, StructField, StructType
@@ -771,3 +907,62 @@ class LakehouseStateStore(StateStore):
             with quiet_output():
                 self._append(collection, rows)
         state.mark_saved()
+
+    def write_read_model(self, name, migration_id, rows, schema):
+        """Replace this migration's rows of ``purview_migration_v_<name>``."""
+
+        from sempy_labs._helper_functions import _pure_python_notebook
+
+        table = f"{TABLE_PREFIX}v_{name}"
+        path = self._table_path(table)
+        predicate = f"migration_id = '{_safe_id(migration_id)}'"
+        exists = self._exists(path)
+        values = [tuple(row.get(c) for c in schema) for row in rows]
+        if self._direct or _pure_python_notebook():
+            import pyarrow as pa
+
+            types = {"long": pa.int64(), "boolean": pa.bool_()}
+            arrow = pa.schema(
+                [(c, types.get(k, pa.string())) for c, k in schema.items()]
+            )
+            data = pa.Table.from_pylist(
+                [dict(zip(schema, v)) for v in values], schema=arrow
+            )
+            with quiet_output():
+                self._delta_writer()(
+                    path,
+                    data,
+                    mode="overwrite" if exists else "append",
+                    predicate=predicate if exists else None,
+                    storage_options=self._storage_options(),
+                )
+            return table
+        from pyspark.sql.types import (
+            BooleanType,
+            LongType,
+            StringType,
+            StructField,
+            StructType,
+        )
+        from sempy_labs._helper_functions import _create_spark_session
+
+        types = {"long": LongType(), "boolean": BooleanType()}
+        struct = StructType(
+            [
+                StructField(c, types.get(k, StringType()), True)
+                for c, k in schema.items()
+            ]
+        )
+        writer = (
+            _create_spark_session()
+            .createDataFrame(values, struct)
+            .write.format("delta")
+        )
+        writer = (
+            writer.mode("overwrite").option("replaceWhere", predicate)
+            if exists
+            else writer.mode("append")
+        )
+        with quiet_output():
+            writer.save(path)
+        return table

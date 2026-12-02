@@ -58,6 +58,7 @@ VIEWS = (
     "history",
     "assets",
     "undo",
+    "suggestions",
 )  # Minimum seconds between progress messages of one phase sent to the browser.
 PROGRESS_INTERVAL = 0.5
 
@@ -182,7 +183,7 @@ function render({ model, el }) {
     const TABS = [
         ["connect", "Connect", I.link], ["inventory", "Inventory", I.scan], ["definitions", "Definitions", I.book],
         ["data", "Data", I.database], ["associations", "Associations", I.workflow], ["tasks", "Tasks & waves", I.users],
-        ["execute", "Execute", I.play], ["history", "History", I.history], ["readiness", "Readiness", I.check],
+        ["suggestions", "Suggestions", I.sync], ["execute", "Execute", I.play], ["history", "History", I.history], ["readiness", "Readiness", I.check],
     ];
     const DISPOSITION_CLASS = { "Execute": "d-execute", "Guided": "d-guided", "Preserve/defer": "d-preserve", "Gap": "d-gap", "Stretch": "d-stretch" };
     const RESULT_CLASS = { authorized: "good", denied: "bad", unknown: "warn" };
@@ -192,7 +193,7 @@ function render({ model, el }) {
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
     const pill = (text, cls) => `<span class="slls-p2f-pill ${cls || ""}">${esc(text)}</span>`;
     const label = (value) => String(value || "").replace(/_/g, " ");
-    const s = { tab: model.get("tab") || "connect", objectQuery: "", form: Object.assign({}, model.get("form") || {}) };
+    const s = { tab: model.get("tab") || "connect", objectQuery: "", sugSelect: {}, form: Object.assign({}, model.get("form") || {}) };
     // A click is only a request: in Fabric each action runs as a notebook statement.
     // Until the notebook reports it busy, the widget says the request is waiting, and
     // after a while that the notebook has not picked it up (seen live: a stopped
@@ -396,11 +397,12 @@ function render({ model, el }) {
         const progress = busy && (prog.total || prog.phase) ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * Math.min(1, share))}%"></div></div><div class="slls-p2f-progress-label">${esc(prog.phase || "Reading")}${prog.phase && prog.phase !== "Reading" ? "" : where}${counter}${stepText} \u00b7 <span data-elapsed>${clock(Date.now() - (s.busySince || Date.now()))}</span></div></div>` : "";
         const conn = model.get("connection") || {};
         const timeoutHint = conn.session_timeout_minutes ? ` This notebook's Spark session stops after ${esc(conn.session_timeout_minutes)} idle minutes between steps (change it from the session status at the bottom left of the notebook, or in Workspace settings \u2192 Data Engineering/Science \u2192 Spark settings \u2192 Jobs); an interrupted inventory continues where it stopped.` : " An interrupted inventory continues where it stopped.";
+        const agentNote = `<p class="slls-p2f-hint">${I.sync} ${AGENT_NOTE}</p>`;
         const cov = coverage();
         const vis = cov.visibility || {};
         const counts = Object.entries(snap.counts || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${pill(`${label(k)}: ${v}`)} `).join("");
         const changes = snap.changes_since_previous ? `<div class="slls-p2f-hint" style="margin-top:10px">Since the previous snapshot: ${esc(snap.changes_since_previous.new)} new, ${esc(snap.changes_since_previous.changed)} changed, ${esc(snap.changes_since_previous.not_seen)} not seen, ${esc(snap.changes_since_previous.unchanged)} unchanged.</div>` : "";
-        const header = card(I.scan, "Inventory", `<p class="slls-p2f-hint">Reads the accessible Data Map and Unified Catalog metadata into a new snapshot. Nothing is written to Purview or Fabric. Progress is saved while it runs, so an interrupted inventory is never mistaken for a complete one.${timeoutHint}</p>` + progress +
+        const header = card(I.scan, "Inventory", `<p class="slls-p2f-hint">Reads the accessible Data Map and Unified Catalog metadata into a new snapshot. Nothing is written to Purview or Fabric. Progress is saved while it runs, so an interrupted inventory is never mistaken for a complete one.${timeoutHint}</p>` + agentNote + progress +
             (snap.snapshot_id ? facts([["Snapshot", snap.snapshot_id, true], ["Status", statusText], ["Started", snap.started_at], ["Completed", snap.completed_at], ["Secrets redacted", snap.redactions]]) + `<div style="margin-top:12px">${counts}</div>` + changes : ""),
             `${snap.status ? pill(statusText, statusClass) : ""}<button class="slls-p2f-btn primary" data-inventory ${busy ? "disabled" : ""}>${I.play}<span>${snap.snapshot_id ? "Run again" : "Run inventory"}</span></button>`);
         const visBanner = vis.statement ? banner(vis.complete ? "success" : "error", vis.complete ? I.check : I.alert, esc(vis.statement)) : "";
@@ -520,7 +522,7 @@ function render({ model, el }) {
             <td>${esc(op.source_label)}</td><td>${esc(op.destination_label)}</td>
             <td><span class="slls-p2f-muted">${esc(fmt(op.before))}</span> \u2192 ${esc(fmt(op.after))}</td>
             <td>${esc(op.requires || "No write")}</td><td>${pill(op.disposition, DISPOSITION_CLASS[op.disposition])}</td>
-            <td>${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${op.drifted ? pill("Changed in Fabric", "warn") : ""} ${approval}${notes}${opControls(op)}${landingControls(op)}${outcome}</td></tr>`;
+            <td>${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${op.drifted ? pill("Changed in Fabric", "warn") : ""} ${approval}${notes}${opControls(op)}${landingControls(op)}${outcome}${commentsBlock(op)}</td></tr>`;
     }
     const planTable = (phase) => pager(phase, true, "Search operations") + table(["", "Operation", "Source", "Destination", "Before \u2192 after", "Requires", "Disposition", "Status"], viewRows(phase).map(opRow), (view(phase).params || {}).query ? "No operations match the search." : "No operations in this phase.");
     const planButtons = () => `<span class="slls-p2f-muted">Plan revision ${esc(plan().revision)}</span><button class="slls-p2f-btn" data-plan ${busyAttr()}>${I.refresh}<span>Refresh plan</span></button>`;
@@ -579,6 +581,51 @@ function render({ model, el }) {
             (ready ? card(I.check, `What 'Approve ${num(ready)}' covers`, `<p class="slls-p2f-hint">It covers all ${esc(num(ready))} ready operations listed below, exactly as listed (a search only narrows what is shown). If the plan changes before you approve, nothing is approved and the list is refreshed for another review.</p>` +
                 pager("ready", true, "Search ready operations") + table(["Operation", "Destination", "Before \u2192 after", "Requires", "Wave", "Approval"], readyRows, "No ready operations match the search.")) : "") +
             card(I.history, "Outcomes", (st.outcomes ? pager("outcomes", true, "Search outcomes") : "") + table(["Operation", "Outcome", "Detail", "Actor", "When"], outcomes, "Nothing has been executed yet."));
+    }
+    // ---------------------------------------------------------------- Suggestions from people and AI agents
+    const AGENT_NOTE = "An AI agent (Fabric Copilot in this notebook, or a coding agent using Python) can read the inventory and plan and suggest or make changes for your review. Approving and executing stay with you.";
+    const INTENT_LABEL = { include: "Include", choice: "Choice", value: "Value", description: "Description", input: "Input", match: "Match", wave: "Wave", priority: "Priority", assign: "Assignment", note: "Note" };
+    const pendingReviews = () => { const sg = model.get("suggestions") || {}; return (sg.open_total || 0) + (sg.review_total || 0); };
+    const who = (x) => `${esc(x.author || "someone")}${x.agent ? ` <span class="slls-p2f-muted">via ${esc(x.agent)}${x.model ? ` (${esc(x.model)})` : ""}</span>` : x.via === "python" ? ' <span class="slls-p2f-muted">via Python</span>' : ""}`;
+    function commentsBlock(op) {
+        const list = (op.comments || []).map((c) => `<div class="slls-p2f-note">${who(c)} <span class="slls-p2f-muted">${esc(c.created_at)}</span><div>${esc(c.text)}</div></div>`).join("");
+        const n = op.comments_total || 0;
+        const more = n > (op.comments || []).length ? `<div class="slls-p2f-muted">The latest ${esc((op.comments || []).length)} of ${esc(n)}.</div>` : "";
+        return `<details class="slls-p2f-inline" ${s.openComments === op.op_id ? "open" : ""} data-comments="${esc(op.op_id)}"><summary>Comments (${esc(n)})${op.open_suggestions ? ` \u00b7 ${esc(op.open_suggestions)} open suggestion(s)` : ""}</summary>${more}${list}<div class="slls-p2f-row slls-p2f-inline"><input class="slls-p2f-input" data-comment-input="${esc(op.op_id)}" placeholder="Add a comment" aria-label="Comment"><button class="slls-p2f-btn" data-comment-save="${esc(op.op_id)}" ${busyAttr()}>Add</button></div></details>`;
+    }
+    function drawSuggestions() {
+        const box = pane("suggestions");
+        if (needPlan(box)) return;
+        const sg = model.get("suggestions") || {};
+        s.sugSelect = s.sugSelect || {};
+        const sv = view("suggestions"), sp = sv.params || {};
+        const reviews = (sg.review_requests || []).map((r) => banner("", I.info, `<strong>Review requested</strong> by ${who(r)}: ${esc(r.text)} <span class="slls-p2f-muted">${esc(r.created_at)}</span> <button class="slls-p2f-btn" data-review-seen="${esc(r.comment_id)}" ${busyAttr()}>Mark as seen</button>`)).join("");
+        const props = (sg.proposals || []).map((p) => `<tr><td><strong>${esc(p.title || "Suggested changes")}</strong><div class="slls-p2f-muted">${esc(p.rationale)}</div>${p.evidence ? `<div class="slls-p2f-muted">Evidence: ${esc(p.evidence)}</div>` : ""}</td><td>${who(p)}</td><td class="num">${esc(num(p.open))}</td><td>${esc(p.created_at)}</td>
+            <td><div class="slls-p2f-row"><button class="slls-p2f-btn" data-proposal-accept="${esc(p.proposal_id)}" data-digest="${esc(p.open_digest)}" ${busyAttr()}>${I.check}<span>Accept ${esc(num(p.open))}</span></button><button class="slls-p2f-btn" data-proposal-reject="${esc(p.proposal_id)}" data-digest="${esc(p.open_digest)}" ${busyAttr()}>Reject ${esc(num(p.open))}</button><button class="slls-p2f-btn" data-proposal-filter="${esc(p.proposal_id)}">Show</button></div></td></tr>`);
+        const rows = (sv.rows || []).map((c) => {
+            const key = `${c.proposal_id}|${c.change_id}`;
+            const notes = [
+                c.problem ? `<div class="slls-p2f-note bad">No longer applies: ${esc(c.problem)}</div>` : "",
+                c.conflict ? `<div class="slls-p2f-note warn">Another open suggestion changes the same thing; accept only one.</div>` : "",
+                c.unchanged ? `<div class="slls-p2f-note">The plan already has this value.</div>` : "",
+                c.changed_since && !c.problem && !c.unchanged ? `<div class="slls-p2f-note warn">The plan changed since this was suggested.</div>` : "",
+            ].join("");
+            return `<tr><td><input type="checkbox" data-sug-select="${esc(key)}" ${s.sugSelect[key] ? "checked" : ""} ${busyAttr()} aria-label="Select suggestion"></td>
+                <td><strong>${esc(KIND_LABEL[c.kind] || label(c.kind || "source object"))}</strong><div class="slls-p2f-muted">${esc(c.title)}</div></td>
+                <td>${esc(INTENT_LABEL[c.intent] || c.intent)}${c.aspect && c.aspect !== c.intent ? ` <span class="slls-p2f-muted">(${esc(label(c.aspect))})</span>` : ""}</td>
+                <td><span class="slls-p2f-muted">${esc(fmt(c.current))}</span> \u2192 <strong>${esc(fmt(c.proposed))}</strong>${notes}</td>
+                <td>${esc(c.rationale)}</td><td>${who(c)}</td>
+                <td><div class="slls-p2f-row"><button class="slls-p2f-btn" data-sug-accept="${esc(key)}" ${c.problem ? "disabled" : busyAttr()}>Accept</button><button class="slls-p2f-btn" data-sug-reject="${esc(key)}" ${busyAttr()}>Reject</button></div></td></tr>`;
+        });
+        const selected = Object.keys(s.sugSelect).filter((k) => s.sugSelect[k]);
+        const dis = selected.length ? busyAttr() : "disabled";
+        const filterNote = sp.proposal_id ? `<span class="slls-p2f-muted">One proposal shown.</span><button class="slls-p2f-btn" data-proposal-filter="">Show all</button>` : "";
+        const bulk = `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-sug-accept-selected ${dis}>${I.check}<span>Accept ${esc(selected.length)} selected</span></button><button class="slls-p2f-btn" data-sug-reject-selected ${dis}><span>Reject ${esc(selected.length)} selected</span></button><input class="slls-p2f-input" style="width:16em" data-sug-reason placeholder="Reason for rejecting (optional)" aria-label="Reason for rejecting" value="${esc(s.sugReason || "")}">${filterNote}</div>`;
+        box.innerHTML = card(I.sync, "Suggestions", `<p class="slls-p2f-hint">${esc(AGENT_NOTE)} Suggested changes wait here until you accept or reject them. An accepted change becomes your decision, recorded with who suggested it; like any change, it voids affected approvals.</p>` + reviews +
+                ((sg.proposals || []).length ? table(["Proposal", "From", "Open", "When", ""], props, "") + (sg.proposals_total > (sg.proposals || []).length ? `<p class="slls-p2f-hint">The latest ${esc(num(sg.proposals.length))} of ${esc(num(sg.proposals_total))} proposals are listed; every change is in the list below.</p>` : "") : ""),
+                planButtons()) +
+            card(I.workflow, "Suggested changes", (sg.open_total ? bulk + pager("suggestions", true, "Search suggestions") : "") +
+                table(["", "Operation", "Change", "Now \u2192 suggested", "Why", "From", ""], rows, sg.open_total ? "No suggestions match the search." : "No suggestions are waiting for review."));
     }
     // ---------------------------------------------------------------- Tasks, waves and priorities (FR-44, FR-52, FR-53)
     const PRIORITY_CLASS = { critical: "bad", high: "warn", medium: "", low: "" };
@@ -682,7 +729,7 @@ function render({ model, el }) {
             table(["Check", "Status", "Evidence", "Source", "Record evidence"], checks, ""));
         box.innerHTML = banner("", I.info, esc(r.statement)) + card(I.check, "Retirement readiness checklist", facts([["Generated", r.generated_at], ["All known tasks complete", r.all_known_tasks_complete ? "yes (not a retirement verdict)" : "no"]]),
             refresh + `<button class="slls-p2f-btn" data-readiness-download>${I.download}<span>Download</span></button>`) + sourceCard + gapsCard + workCard + checksCard;
-    }    function drawLater() { drawDefinitions(); drawData(); drawAssociations(); drawTasks(); drawExecute(); drawHistory(); }
+    }    function drawLater() { drawDefinitions(); drawData(); drawAssociations(); drawTasks(); drawSuggestions(); drawExecute(); drawHistory(); }
     const PROVENANCE = { original: ["Original", ""], superseding: ["Superseding", "warn"], undo: ["Undo", "bad"] };
     const statCards = (pairs) => `<div class="slls-p2f-cards">${pairs.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(v)}</div></div>`).join("")}</div>`;
     function undoRow(op) {
@@ -774,7 +821,7 @@ function render({ model, el }) {
     }, 1000);
     function drawTabs() {
         const ok = connected();
-        $(".slls-p2f-tabs").innerHTML = TABS.map(([key, text, icon], index) => `<button class="slls-p2f-tab ${s.tab === key ? "active" : ""}" data-tab="${key}" role="tab" ${key !== "connect" && !ok ? "disabled" : ""}>${icon}<span>${text}</span><span class="slls-p2f-step">${index + 1}</span></button>`).join("");
+        $(".slls-p2f-tabs").innerHTML = TABS.map(([key, text, icon], index) => `<button class="slls-p2f-tab ${s.tab === key ? "active" : ""}" data-tab="${key}" role="tab" ${key !== "connect" && !ok ? "disabled" : ""}>${icon}<span>${text}</span>${key === "suggestions" && pendingReviews() ? `<span class="slls-p2f-pill warn" title="Waiting for your review">${esc(pendingReviews())}</span>` : ""}<span class="slls-p2f-step">${index + 1}</span></button>`).join("");
         root.querySelectorAll("[data-pane]").forEach((p) => p.classList.toggle("active", p.dataset.pane === s.tab));
         const c = model.get("connection") || {};
         $("[data-subtitle]").textContent = c.purview_account ? `${c.purview_account} \u2192 ${c.workspace_name || "Fabric"}${c.migration_id ? ` \u00b7 migration ${c.migration_id.slice(0, 8)}` : ""}` : "Inventory, plan and migrate Microsoft Purview metadata into Fabric OneLake Catalog";
@@ -794,7 +841,7 @@ function render({ model, el }) {
         if (tab && !tab.disabled) {
             s.tab = tab.dataset.tab; model.set("tab", s.tab); model.save_changes(); draw();
             if (s.tab === "readiness" && !(model.get("readiness") || {}).generated_at && !model.get("busy")) dispatch("readiness");
-            if (["definitions", "data", "associations", "tasks", "execute"].includes(s.tab) && !plan().plan_id && (model.get("snapshot") || {}).snapshot_id && !model.get("busy")) dispatch("plan");
+            if (["definitions", "data", "associations", "tasks", "suggestions", "execute"].includes(s.tab) && !plan().plan_id && (model.get("snapshot") || {}).snapshot_id && !model.get("busy")) dispatch("plan");
             return;
         }
         if (event.target.closest("[data-inventory]")) { dispatch("inventory"); return; }
@@ -812,6 +859,40 @@ function render({ model, el }) {
         if (event.target.closest("[data-reassess]")) { dispatch("reassess"); return; }
         if (event.target.closest("[data-readiness-refresh]")) { dispatch("readiness"); return; }
         if (event.target.closest("[data-device-sign-in]")) { dispatch("device_sign_in", { form: Object.assign({}, s.form) }); return; }
+        const sugKey = event.target.closest("[data-sug-accept],[data-sug-reject]");
+        if (sugKey) {
+            const accept = sugKey.hasAttribute("data-sug-accept");
+            const item = accept ? sugKey.dataset.sugAccept : sugKey.dataset.sugReject;
+            delete s.sugSelect[item];
+            dispatch(accept ? "suggestion_accept" : "suggestion_reject", { items: [item], reason: s.sugReason || "" });
+            return;
+        }
+        const sugBulk = event.target.closest("[data-sug-accept-selected],[data-sug-reject-selected]");
+        if (sugBulk) {
+            const items = Object.keys(s.sugSelect || {}).filter((k) => s.sugSelect[k]);
+            s.sugSelect = {};
+            dispatch(sugBulk.hasAttribute("data-sug-accept-selected") ? "suggestion_accept" : "suggestion_reject", { items, reason: s.sugReason || "" });
+            return;
+        }
+        const propBtn = event.target.closest("[data-proposal-accept],[data-proposal-reject]");
+        if (propBtn) {
+            // Exactly the proposal's open changes as summarized on screen.
+            const accept = propBtn.hasAttribute("data-proposal-accept");
+            dispatch(accept ? "suggestion_accept" : "suggestion_reject", { proposal_id: accept ? propBtn.dataset.proposalAccept : propBtn.dataset.proposalReject, digest: propBtn.dataset.digest, reason: s.sugReason || "" });
+            return;
+        }
+        const propFilter = event.target.closest("[data-proposal-filter]");
+        if (propFilter) { dispatch("view", { view: "suggestions", proposal_id: propFilter.dataset.proposalFilter }); return; }
+        const seen = event.target.closest("[data-review-seen]");
+        if (seen) { dispatch("review_seen", { comment_id: seen.dataset.reviewSeen }); return; }
+        const commentSave = event.target.closest("[data-comment-save]");
+        if (commentSave) {
+            const subject = commentSave.dataset.commentSave;
+            const input = root.querySelector(`[data-comment-input="${CSS.escape(subject)}"]`);
+            s.openComments = subject;
+            dispatch("comment", { subject, text: input ? input.value : "" });
+            return;
+        }
         if (event.target.closest("[data-unlock]")) { model.set("busy", false); s.busySince = null; s.heardAt = Date.now(); draw(); return; }
         const orgBtn = event.target.closest("[data-org-assign],[data-org-wave],[data-org-priority]");
         if (orgBtn) {
@@ -901,9 +982,16 @@ function render({ model, el }) {
     });
     root.addEventListener("input", (event) => {
         if (event.target.matches("input[data-org]")) { s.org = s.org || {}; s.org[event.target.dataset.org] = event.target.value; }
+        if (event.target.matches("[data-sug-reason]")) { s.sugReason = event.target.value; }
     });
     root.addEventListener("change", (event) => {
         if (event.target.matches("[data-view-search]")) { dispatch("view", { view: event.target.dataset.viewSearch, query: event.target.value.trim() }); return; }
+        if (event.target.matches("[data-sug-select]")) {
+            s.sugSelect = s.sugSelect || {};
+            s.sugSelect[event.target.dataset.sugSelect] = event.target.checked;
+            drawSuggestions();
+            return;
+        }
         if (event.target.matches("[data-task-select-all]")) {
             s.taskSelect = s.taskSelect || {}; s.taskAll = null;
             viewRows("tasks").forEach((o) => { s.taskSelect[o.op_id] = event.target.checked; });
@@ -970,14 +1058,14 @@ function render({ model, el }) {
     // the update that ends the step; the controls can then be unlocked here. A step
     // that is still running keeps its order: the notebook runs one action at a time.
     s.heardAt = Date.now();
-    ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "device_code", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
+    ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "device_code", "suggestions", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
     model.on("change:form", () => {
         s.form = Object.assign({}, s.form, model.get("form") || {});
         connectPane.querySelectorAll("[data-form]").forEach((input) => { input.value = s.form[input.dataset.form] || ""; });
         draw();
     });
     model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
-    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, draw));
+    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, draw));
     draw();
     if (model.get("auto_connect") && !connected()) {
         model.set("auto_connect", false);
@@ -1037,12 +1125,21 @@ def _snapshot_summaries(state: contract.MigrationState) -> List[Dict[str, Any]]:
     ]
 
 
+def _actor_label(event: Dict[str, Any]) -> Optional[str]:
+    """The actor of an event, with the agent it declared it worked through."""
+
+    via = (event.get("properties") or {}).get("via") or {}
+    if isinstance(via, dict) and via.get("agent"):
+        return f"{event.get('actor')} via {via['agent']}"
+    return event.get("actor")
+
+
 def _event_rows(state: contract.MigrationState) -> List[Dict[str, Any]]:
     events = sorted(
         state.records("events"), key=lambda e: e.get("at") or "", reverse=True
     )
     return [
-        {"at": e.get("at"), "kind": e.get("kind"), "actor": e.get("actor")}
+        {"at": e.get("at"), "kind": e.get("kind"), "actor": _actor_label(e)}
         for e in events[:200]
     ]
 
@@ -1158,7 +1255,7 @@ def _history(state: contract.MigrationState, undoable: List[str]) -> Dict[str, A
         {
             "at": e.get("at"),
             "what": e.get("kind"),
-            "actor": e.get("actor"),
+            "actor": _actor_label(e),
             "detail": None,
         }
         for e in state.records("events")
@@ -1231,6 +1328,18 @@ _SEARCHED = {
     "history": ("title", "kind", "actor"),
 }
 _OP_SEARCHED = ("title", "kind", "source_label", "destination_label")
+_SEARCHED["suggestions"] = ("title", "rationale", "agent", "author", "proposal_title")
+# Paged operation lists whose rows carry their comments.
+_OP_VIEWS = ("definitions", "associations", "data", "ready", "tasks")
+COMMENTS_SHOWN = 5
+
+
+def proposal_digest(rows: Iterable[Dict[str, Any]]) -> str:
+    """Identifies exactly which open suggested changes a summary stands for."""
+
+    return contract.payload_hash(
+        sorted(f"{r['proposal_id']}|{r['change_id']}" for r in rows)
+    )
 
 
 def is_ready(row: Dict[str, Any]) -> bool:
@@ -1371,6 +1480,9 @@ class MigrationController:
         self._people_cache: Optional[Dict[str, Any]] = None
         # Every operation row of the published plan; the browser gets pages of it.
         self.rows: List[Dict[str, Any]] = []
+        self._ctx: Any = None
+        self._comments: Dict[str, List[Dict[str, Any]]] = {}
+        self._open_by_op: Dict[str, int] = {}
         self._lists: Dict[str, List[Dict[str, Any]]] = {v: [] for v in VIEWS}
         self._view_params: Dict[str, Dict[str, Any]] = {v: {"offset": 0} for v in VIEWS}
 
@@ -1434,6 +1546,8 @@ class MigrationController:
         rows = self._lists[name]
         if name == "assets" and params.get("disposition"):
             rows = [a for a in rows if a.get("disposition") == params["disposition"]]
+        if name == "suggestions" and params.get("proposal_id"):
+            rows = [r for r in rows if r.get("proposal_id") == params["proposal_id"]]
         fields = _SEARCHED.get(name)
         if fields and query:
             rows = [r for r in rows if _matches_query(r, fields, query)]
@@ -1446,8 +1560,185 @@ class MigrationController:
         if name == "tasks":
             by_id = {r["op_id"]: r for r in self.rows}
             page["rows"] = [dict(r, waits=self._waits(r, by_id)) for r in page["rows"]]
+        if name in _OP_VIEWS:
+            # Comments travel with the operations on the page only.
+            page["rows"] = [self._with_comments(r) for r in page["rows"]]
         page["params"] = {k: v for k, v in params.items() if k != "offset"}
         setattr(self.widget, f"view_{name}", page)
+
+    def _with_comments(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        from sempy_labs.migration._purview_to_fabric._proposals import comment_view
+
+        comments = self._comments.get(row["op_id"]) or []
+        return dict(
+            row,
+            comments=[comment_view(c) for c in comments[-COMMENTS_SHOWN:]],
+            comments_total=len(comments),
+            open_suggestions=self._open_by_op.get(row["op_id"], 0),
+        )
+
+    # -- suggestions, comments and review requests ---------------------------------
+    def _annotate(self) -> None:
+        """Refresh comments, open suggestions and review requests from the state."""
+
+        from sempy_labs.migration._purview_to_fabric import _proposals as proposals
+        from sempy_labs.migration._purview_to_fabric._proposals import (
+            comment_view,
+            comments_by_subject,
+            inbox_rows,
+            open_review_requests,
+            refresh_reviews,
+        )
+
+        session = self.session
+        if session is None or session.state is None:
+            return
+        refresh_reviews(session)
+        state = session.state
+        self._comments = comments_by_subject(state)
+        rows = inbox_rows(session, self._ctx) if self._ctx is not None else []
+        self._lists["suggestions"] = rows
+        self._open_by_op = {}
+        by_proposal: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            by_proposal.setdefault(row["proposal_id"], []).append(row)
+            if row.get("op_id"):
+                self._open_by_op[row["op_id"]] = (
+                    self._open_by_op.get(row["op_id"], 0) + 1
+                )
+        summaries = []
+        for proposal in sorted(
+            state.records("proposals"),
+            key=lambda p: p.get("created_at") or "",
+            reverse=True,
+        ):
+            open_rows = by_proposal.get(proposal["proposal_id"])
+            if not open_rows:
+                continue
+            provenance = proposal.get("provenance") or {}
+            summaries.append(
+                {
+                    k: proposal.get(k)
+                    for k in (
+                        "proposal_id",
+                        "title",
+                        "rationale",
+                        "evidence",
+                        "author",
+                        "created_at",
+                    )
+                }
+                | {
+                    "agent": provenance.get("agent"),
+                    "model": provenance.get("model"),
+                    "via": provenance.get("via"),
+                    "open": len(open_rows),
+                    "open_digest": proposal_digest(open_rows),
+                }
+            )
+        reviews = open_review_requests(state)
+        self.widget.suggestions = {
+            "open_total": len(rows),
+            "proposals": summaries[:LIST_CAP],
+            "proposals_total": len(summaries),
+            "review_requests": [comment_view(c) for c in reviews[:20]],
+            "review_total": len(reviews),
+            "intents": list(proposals.INTENTS),
+        }
+        self._publish_view("suggestions")
+
+    def _republish_annotations(self) -> None:
+        self._annotate()
+        for name in _OP_VIEWS:
+            self._publish_view(name)
+
+    def _suggestion_items(self, data: Dict[str, Any]) -> Optional[List[tuple]]:
+        """The selected ``(proposal_id, change_id)`` pairs, or None when the browser's
+        summary of a proposal no longer matches its open changes."""
+
+        if data.get("proposal_id"):
+            rows = [
+                r
+                for r in self._lists["suggestions"]
+                if r["proposal_id"] == data["proposal_id"]
+            ]
+            if proposal_digest(rows) != data.get("digest"):
+                self._republish_annotations()
+                self._status(
+                    "The suggestion changed since it was shown, so nothing was done. "
+                    "Review it again.",
+                    "error",
+                )
+                return None
+            return [(r["proposal_id"], r["change_id"]) for r in rows]
+        items = []
+        for key in data.get("items") or []:
+            proposal_id, _, change_id = str(key).partition("|")
+            if proposal_id and change_id:
+                items.append((proposal_id, change_id))
+        return items
+
+    def suggestion_accept(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric._proposals import accept_changes
+
+        session = self._require_session()
+        items = self._suggestion_items(data)
+        if items is None:
+            return
+        if not items:
+            self._status("Select the suggestions to accept first.", "error")
+            return
+        result = accept_changes(session, items)
+        self._publish_plan(result.get("plan"))
+        refused = result["not_accepted"]
+        self._status(
+            f"Accepted {result['accepted']} suggestion(s) as your decisions"
+            + (
+                f"; {len(refused)} not accepted: {refused[0]['reason']}"
+                if refused
+                else ". Affected approvals must be renewed; nothing has been changed in Fabric."
+            ),
+            "error" if refused else "success",
+        )
+
+    def suggestion_reject(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric._proposals import reject_changes
+
+        session = self._require_session()
+        items = self._suggestion_items(data)
+        if items is None:
+            return
+        if not items:
+            self._status("Select the suggestions to reject first.", "error")
+            return
+        result = reject_changes(
+            session, items, reason=(data.get("reason") or "").strip() or None
+        )
+        self._republish_annotations()
+        self._status(
+            f"Rejected {result['rejected']} suggestion(s); the plan is unchanged.",
+            "success",
+        )
+
+    def comment(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric._proposals import add_comment
+
+        text = (data.get("text") or "").strip()
+        if not text:
+            self._status("Write a comment first.", "error")
+            return
+        add_comment(self._require_session(), str(data.get("subject") or ""), text)
+        self._republish_annotations()
+        self._status("Comment added.", "success")
+
+    def review_seen(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric._proposals import (
+            resolve_review_request,
+        )
+
+        resolve_review_request(self._require_session(), str(data.get("comment_id")))
+        self._annotate()
+        self._status("Marked as seen.", "success")
 
     @staticmethod
     def _waits(
@@ -1480,7 +1771,7 @@ class MigrationController:
         if name not in VIEWS:
             return
         params = dict(self._view_params[name])
-        for key in ("query", "actor", "scope", "wave", "disposition"):
+        for key in ("query", "actor", "scope", "wave", "disposition", "proposal_id"):
             if key in data:
                 params[key] = str(data.get(key) or "")
                 params["offset"] = 0
@@ -1554,6 +1845,10 @@ class MigrationController:
             "readiness": self.readiness,
             "continuity": self.continuity,
             "device_sign_in": self.device_sign_in,
+            "suggestion_accept": self.suggestion_accept,
+            "suggestion_reject": self.suggestion_reject,
+            "comment": self.comment,
+            "review_seen": self.review_seen,
         }
         handler = handlers.get(action)
         if action == "view":
@@ -1801,6 +2096,11 @@ class MigrationController:
         ]
         self._publish_tasks(plan, operations)
         self.rows = operations
+        from sempy_labs.migration._purview_to_fabric._proposals import PlanContext
+
+        self._ctx = PlanContext(session, plan)
+        self._ctx.people = lambda: self._people()["people"]
+        self._annotate()
         self.widget.plan = {
             "plan_id": plan["plan_id"],
             "revision": plan["revision"],
@@ -2366,6 +2666,7 @@ def _widget_class():
             readiness = traitlets.Dict(default_value={}).tag(sync=True)
             readiness_md = traitlets.Unicode("").tag(sync=True)
             device_code = traitlets.Dict(default_value={}).tag(sync=True)
+            suggestions = traitlets.Dict(default_value={}).tag(sync=True)
             pending_action = traitlets.Dict(default_value={}).tag(sync=True)
             run = traitlets.Int(0).tag(sync=True)
 

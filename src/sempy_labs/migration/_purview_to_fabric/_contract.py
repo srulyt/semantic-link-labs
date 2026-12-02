@@ -31,6 +31,10 @@ COLLECTIONS = (
     "approvals",
     "tasks",
     "events",
+    # Added in this release; earlier releases keep them untouched (JSON stores
+    # carry unknown collections through, lakehouse stores never read their tables).
+    "proposals",
+    "comments",
 )
 
 # ---------------------------------------------------------------------------
@@ -416,6 +420,80 @@ def make_event(
         "actor": actor,
         "at": utc_now(),
         "properties": properties,
+    }
+
+
+PROPOSAL_OPEN = "open"
+PROPOSAL_DONE = "closed"
+PROPOSAL_WITHDRAWN = "withdrawn"
+CHANGE_OPEN = "open"
+CHANGE_ACCEPTED = "accepted"
+CHANGE_REJECTED = "rejected"
+CHANGE_WITHDRAWN = "withdrawn"
+
+
+def make_proposal(
+    migration_id: str,
+    plan_revision: Optional[int],
+    changes: List[Dict[str, Any]],
+    author: Optional[str],
+    author_identity: Optional[Dict[str, Any]],
+    provenance: Optional[Dict[str, Any]],
+    title: Optional[str] = None,
+    rationale: Optional[str] = None,
+    evidence: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Suggested plan changes awaiting a person's review.
+
+    ``author`` is the Fabric identity that recorded it; ``provenance`` is what
+    the author declared about how it was produced (for example an AI agent and
+    model). Provenance is audit metadata only and grants nothing.
+    """
+
+    proposal_id = new_id()
+    return {
+        "record_id": proposal_id,
+        "proposal_id": proposal_id,
+        "migration_id": migration_id,
+        "plan_revision": plan_revision,
+        "title": title,
+        "rationale": rationale,
+        "evidence": evidence,
+        "changes": changes,
+        "author": author,
+        "author_identity": author_identity,
+        "provenance": provenance,
+        "status": PROPOSAL_OPEN,
+        "created_at": utc_now(),
+    }
+
+
+def make_comment(
+    migration_id: str,
+    subject: str,
+    text: str,
+    author: Optional[str],
+    author_identity: Optional[Dict[str, Any]],
+    provenance: Optional[Dict[str, Any]],
+    kind: str = "comment",
+) -> Dict[str, Any]:
+    """A note on an operation, source object, proposal or the migration (``kind``
+    ``comment``), or a request for a person's review (``review_request``)."""
+
+    comment_id = new_id()
+    return {
+        "record_id": comment_id,
+        "comment_id": comment_id,
+        "migration_id": migration_id,
+        "subject": subject,
+        "kind": kind,
+        "text": text,
+        "author": author,
+        "author_identity": author_identity,
+        "provenance": provenance,
+        "created_at": utc_now(),
+        "resolved_by": None,
+        "resolved_at": None,
     }
 
 
