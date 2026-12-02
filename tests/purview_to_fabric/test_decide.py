@@ -279,3 +279,184 @@ def test_large_estates_reach_the_browser_in_small_messages():
     assert biggest[1] < 1_000_000, biggest
     assert len(widget.view_groups["rows"]) <= 20
     assert all(len(g["subs"]) <= 25 for g in widget.view_groups["rows"])
+
+
+def _group_with(controller, widget, aspect):
+    page = _queue(controller, widget, "needs")
+    return next(
+        g
+        for g in page["rows"]
+        if any(d["aspect"] == aspect for d in g.get("decisions") or [])
+    )
+
+
+def test_a_rule_records_exactly_what_its_preview_showed_and_keeps_exceptions():
+    controller, widget, session, _ = _controller()
+    group = _group_with(controller, widget, "connection")
+    members = [
+        r
+        for r in controller.rows
+        if r["queue"] == "needs" and r["kind"] == group["kind"]
+    ]
+    exception = members[0]["op_id"]
+    controller.handle(
+        {
+            "action": "decide",
+            "subject": exception,
+            "aspect": "connection",
+            "value": "own-conn",
+        }
+    )
+    group = _group_with(controller, widget, "connection")
+    scope = {"group": group["key"], "sub": "", "count": group["count"]}
+    action = {"intent": "input", "aspect": "connection", "value": "rule-conn"}
+    controller.handle(
+        {
+            "action": "rule_preview",
+            "scope": scope,
+            "name": "Mirrors use rule-conn",
+            "rule_action": action,
+        }
+    )
+    preview = widget.decide["rule_preview"]
+    assert (
+        preview["count"] >= 1 and preview["rule"]["criteria"]["kind"] == group["kind"]
+    )
+    controller.handle({"action": "rule_save", "count": preview["count"] + 1})
+    assert "not the" in widget.status["message"]
+    controller.handle(
+        {
+            "action": "rule_preview",
+            "scope": scope,
+            "name": "Mirrors use rule-conn",
+            "rule_action": action,
+        }
+    )
+    preview = widget.decide["rule_preview"]
+    controller.handle({"action": "rule_save", "count": preview["count"]})
+    assert f"recorded {preview['count']} decision(s)" in widget.status["message"]
+    rule = widget.decide["rules"][0]
+    assert rule["covers"] == preview["count"] and rule["pending"] == 0
+    decisions = session.state.records("decisions")
+    by_rule = [
+        d
+        for d in decisions
+        if (d["provenance"].get("rule") or {}).get("id") == rule["id"]
+        and d["choice"] != "rule"
+    ]
+    assert len(by_rule) == preview["count"]
+    own = [
+        d
+        for d in decisions
+        if d["source_key"] == exception and d["choice"] == "connection"
+    ]
+    assert own[-1]["destination"]["value"] == "own-conn"
+    covered = [r for r in controller.rows if r.get("rule") == rule["name"]]
+    assert len(covered) == preview["count"] and all(
+        r["op_id"] != exception for r in covered
+    )
+    controller.handle({"action": "rule_remove", "rule_id": rule["id"]})
+    assert widget.decide["rules"] == []
+
+
+def test_an_agent_can_propose_a_rule_that_a_person_accepts():
+    from sempy_labs.migration._purview_to_fabric._agent import PurviewToFabricSession
+
+    controller, widget, session, _ = _controller()
+    agent = PurviewToFabricSession(session, agent="Rule Agent")
+    agent.plan()
+    kind = next(r["kind"] for r in controller.rows if r["queue"] == "ready")
+    proposal = agent.propose(
+        [
+            {
+                "intent": "rule",
+                "value": {
+                    "name": "Ready work in Wave 1",
+                    "criteria": {"kind": kind},
+                    "action": {"intent": "wave", "value": "Wave 1"},
+                },
+            }
+        ],
+        rationale="Group the ready work.",
+    )
+    session.provenance = None
+    controller.handle({"action": "plan"})
+    row = widget.view_suggestions["rows"][0]
+    controller.handle(
+        {
+            "action": "suggestion_accept",
+            "items": [f"{row['proposal_id']}|{row['change_id']}"],
+        }
+    )
+    waved = [r for r in controller.rows if r["kind"] == kind]
+    assert waved and all(r["wave"] == "Wave 1" for r in waved)
+    rule_decision = next(
+        d
+        for d in session.state.records("decisions")
+        if d["choice"] == "wave" and d["provenance"].get("rule")
+    )
+    assert (
+        rule_decision["provenance"]["suggested"]["provenance"]["agent"] == "Rule Agent"
+    )
+    assert proposal["changes"] == 1
+
+
+def test_saved_views_are_shared_through_the_migration_state():
+    controller, widget, session, _ = _controller()
+    kind = widget.decide["facets"]["kind"][0][0]
+    controller.handle(
+        {
+            "action": "view",
+            "view": "groups",
+            "queue": "needs",
+            "kind": kind,
+            "query": "a",
+        }
+    )
+    controller.handle({"action": "view_save", "name": "My backlog"})
+    view = widget.decide["views"][0]
+    assert view["name"] == "My backlog" and view["params"]["kind"] == kind
+    controller.handle({"action": "view", "view": "groups", "queue": "ready"})
+    controller.handle({"action": "view_open", "id": view["id"]})
+    assert (
+        widget.view_groups["params"]["kind"] == kind
+        and widget.view_groups["params"]["queue"] == "needs"
+    )
+    other = _widget.MigrationController(
+        _stand_in(), lambda form: session, lambda: [], lambda ws: []
+    )
+    other.session = session
+    other._publish_plan()
+    assert other.widget.decide["views"][0]["name"] == "My backlog"
+    controller.handle({"action": "view_delete", "id": view["id"]})
+    assert widget.decide["views"] == []
+
+
+def test_operations_from_new_or_changed_sources_are_flagged():
+    controller, widget, session, _ = _controller()
+    controller.handle({"action": "inventory"})
+    state = session.state
+    latest = state.latest_snapshot()
+    row = next(
+        r for r in controller.rows if controller._ctx.ops[r["op_id"]].get("source_keys")
+    )
+    key = controller._ctx.ops[row["op_id"]]["source_keys"][0]
+    record = state.get("source_objects", f"{latest['snapshot_id']}|{key}")
+    state.update("source_objects", record["record_id"], payload_hash="edited")
+    controller.handle({"action": "plan"})
+    flagged = [r for r in controller.rows if r.get("changed")]
+    assert row["op_id"] in {r["op_id"] for r in flagged} and widget.decide[
+        "changed"
+    ] == len(flagged)
+    controller.handle(
+        {"action": "view", "view": "groups", "queue": "", "changed": True}
+    )
+    assert widget.view_groups["rows_total"] == len(
+        [r for r in flagged if r["queue"] != "hidden"]
+    )
+
+
+def test_the_connections_a_person_can_use_are_offered():
+    controller, widget, *_ = _controller()
+    controller.handle({"action": "load_connections"})
+    assert widget.connections and {"id", "name", "type"} <= set(widget.connections[0])

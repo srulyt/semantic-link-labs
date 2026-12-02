@@ -511,6 +511,18 @@ class FakeFabric(FabricAdapter):
                 item["tags"] = [t for t in item["tags"] if t["id"] != tag_id]
 
     # -- phase 4: connections, mirrors, shortcuts ---------------------------------------
+    def list_connections(self):
+        return [
+            {
+                "id": cid,
+                "name": c.get("displayName"),
+                "type": (c.get("connectionDetails") or {}).get("type"),
+                "path": (c.get("connectionDetails") or {}).get("path"),
+            }
+            for cid, c in self.connections.items()
+            if cid not in self.connection_denied
+        ]
+
     def get_connection(self, connection_id):
         self._maybe_fail("get_connection")
         if connection_id in self.connection_denied:

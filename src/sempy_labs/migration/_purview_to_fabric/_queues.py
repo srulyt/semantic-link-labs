@@ -218,6 +218,8 @@ def matching(
             ok = False
         if ok and params.get("resurfaced") and not row.get("resurfaced"):
             ok = False
+        if ok and params.get("changed") and not row.get("changed"):
+            ok = False
         if ok:
             result.append(row)
     return result

@@ -191,6 +191,9 @@ select.slls-p2f-inline, button.slls-p2f-inline { max-width:100%; }
 .slls-p2f-items { padding:0 12px 10px 34px; }
 .slls-p2f-groupform { padding:0 12px 10px 34px; display:flex; flex-direction:column; gap:6px; }
 .slls-p2f-table tr.sel td { background:var(--ui-accent-soft); }
+.slls-p2f-railhead { margin:12px 10px 4px; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--ui-text-tertiary); }
+.slls-p2f-rules { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+.slls-p2f-rule { font-size:12px; padding:4px 8px; border:1px solid var(--ui-border); border-radius:8px; background:var(--ui-bg-secondary); }
 .slls-p2f-detail { border:1px solid var(--ui-border); border-radius:8px; background:var(--ui-bg); padding:12px 14px; position:sticky; top:0; max-height:80vh; overflow:auto; }
 .slls-p2f-dsec { border-top:1px solid var(--ui-border); margin-top:10px; padding-top:10px; }
 .slls-p2f-dsec h4 { margin:0 0 6px; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--ui-text-tertiary); }
@@ -484,7 +487,7 @@ function render({ model, el }) {
                 if (input.kind === "multi") {
                     html += `<div class="slls-p2f-inline"><div class="slls-p2f-muted">${esc(input.label)}</div>${(input.options || []).map((o) => `<label class="slls-p2f-check"><input type="checkbox" data-multi="${id}" data-aspect="${aspect}" value="${esc(o.value)}" ${(input.value || []).includes(o.value) ? "checked" : ""} ${busyAttr()}><span>${esc(o.label)}</span></label>`).join("")}</div>`;
                 } else {
-                    html += `<div class="slls-p2f-row slls-p2f-inline"><input class="slls-p2f-input" placeholder="${esc(input.label)}" title="${esc(input.label)}" aria-label="${esc(input.label)}" data-input="${id}" data-aspect="${aspect}" value="${esc(input.value)}"><button class="slls-p2f-btn" data-input-save="${id}" data-aspect="${aspect}" ${busyAttr()}>Save</button></div>`;
+                    html += `<div class="slls-p2f-row slls-p2f-inline"><input class="slls-p2f-input" placeholder="${esc(input.label)}" title="${esc(input.label)}" aria-label="${esc(input.label)}" data-input="${id}" data-aspect="${aspect}" value="${esc(input.value)}" ${input.aspect === "connection" ? 'list="slls-p2f-connections"' : ""}><button class="slls-p2f-btn" data-input-save="${id}" data-aspect="${aspect}" ${busyAttr()}>Save</button></div>`;
                 }
             });
         }
@@ -571,7 +574,16 @@ function render({ model, el }) {
     function bulkPayload(op, selection, extra = {}) { return Object.assign({ op, selection }, extra); }
     function askConfirm(text, payload) { s.confirm = { text, payload }; drawDecide(); }
     function decideRail(qs, q) {
-        return `<div class="slls-p2f-rail" role="tablist" aria-label="Work queues">${QUEUES.map(([k, t]) => `<button class="slls-p2f-queue ${q === k ? "active" : ""}" data-queue="${k}">${esc(t)}<span class="n">${esc(num(qs[k]))}</span></button>`).join("")}</div>`;
+        const views = (decideView().views || []).map((v) => `<div class="slls-p2f-row"><button class="slls-p2f-queue" style="flex:1" data-view-open="${esc(v.id)}" title="Saved by ${esc(v.by)}">${esc(v.name)}</button><button class="slls-p2f-caret" data-view-delete="${esc(v.id)}" aria-label="Delete the view ${esc(v.name)}" title="Delete">×</button></div>`).join("");
+        return `<div class="slls-p2f-rail" role="tablist" aria-label="Work queues">${QUEUES.map(([k, t]) => `<button class="slls-p2f-queue ${q === k ? "active" : ""}" data-queue="${k}">${esc(t)}<span class="n">${esc(num(qs[k]))}</span></button>`).join("")}
+            <div class="slls-p2f-railhead">Saved views</div>${views || '<div class="slls-p2f-muted" style="padding:0 10px">None yet.</div>'}
+            <div class="slls-p2f-row" style="padding:4px 0"><input class="slls-p2f-input" data-view-name placeholder="Name this view" aria-label="View name"><button class="slls-p2f-btn" data-view-save ${busyAttr()}>Save</button></div></div>`;
+    }
+    function rulesHtml(dv) {
+        const preview = dv.rule_preview;
+        const pv = preview ? banner("", I.workflow, `<strong>Rule '${esc(preview.rule.name)}'</strong> would record <strong>${esc(num(preview.count))}</strong> decision(s): ${esc(fmt(preview.rule.action))}, for operations matching ${esc(fmt(preview.rule.criteria))}. ${esc(num(preview.exceptions))} keep their own decision, ${esc(num(preview.already))} already have it${preview.skipped_total ? `, ${esc(num(preview.skipped_total))} do not accept it (${esc((preview.skipped[0] || {}).reason)})` : ""}. <button class="slls-p2f-btn primary" data-rule-save data-count="${esc(preview.count)}" ${busyAttr()}>Save the rule and record ${esc(num(preview.count))}</button> <button class="slls-p2f-btn" data-rule-cancel>Cancel</button>`) : "";
+        const list = (dv.rules || []).map((r) => `<span class="slls-p2f-rule" title="${esc(fmt(r.criteria))} → ${esc(fmt(r.action))}"><strong>${esc(r.name)}</strong> · covers ${esc(num(r.covers))}${r.exceptions ? ` · ${esc(num(r.exceptions))} exception(s)` : ""}${r.pending ? ` · <button class="slls-p2f-link" data-rule-apply="${esc(r.id)}" data-count="${esc(r.pending)}">apply to ${esc(num(r.pending))} new</button>` : ""} <button class="slls-p2f-caret" data-rule-remove="${esc(r.id)}" aria-label="Remove the rule ${esc(r.name)}" title="Remove the rule (its decisions stay)">×</button></span>`).join("");
+        return pv + (list ? `<div class="slls-p2f-rules"><span class="slls-p2f-muted">Rules:</span>${list}</div>` : "");
     }
     function facetBar(dv) {
         const p = dv.params || {};
@@ -584,7 +596,7 @@ function render({ model, el }) {
         return `<div class="slls-p2f-toolbar"><div class="slls-p2f-search">${I.search}<input class="slls-p2f-input" data-decide-search placeholder="Search operations, sources, qualified names (press Enter)" aria-label="Search" value="${esc(p.query || "")}"></div>
             <label class="slls-p2f-check" style="margin:0"><input type="checkbox" data-show-hidden ${p.show_hidden ? "checked" : ""}><span>Show hidden (${esc(num(dv.hidden))})</span></label></div>
             <div class="slls-p2f-toolbar">${Object.keys(FACET_LABEL).map(sel).join("")}
-            <button class="slls-p2f-chip ${p.suggested ? "on" : ""}" data-chip="suggested">Agent-suggested</button><button class="slls-p2f-chip ${p.resurfaced ? "on" : ""}" data-chip="resurfaced">Changed since hidden</button>
+            <button class="slls-p2f-chip ${p.suggested ? "on" : ""}" data-chip="suggested">Agent-suggested</button><button class="slls-p2f-chip ${p.resurfaced ? "on" : ""}" data-chip="resurfaced">Changed since hidden</button>${dv.changed ? `<button class="slls-p2f-chip ${p.changed ? "on" : ""}" data-chip="changed">Changed since the last inventory (${esc(num(dv.changed))})</button>` : ""}
             <span class="slls-p2f-muted">${esc(num(dv.rows_total))} operation(s)</span>${dv.rows_total ? `<button class="slls-p2f-link" data-all-matching>Select all ${esc(num(dv.rows_total))} matching</button>` : ""}</div>`;
     }
     function selectionCount() {
@@ -611,13 +623,15 @@ function render({ model, el }) {
         const pick = list.length > 1 ? `<select class="slls-p2f-input" style="width:auto" data-group-aspect aria-label="What to decide">${list.map((x) => option(x.aspect, x.label, d.aspect)).join("")}</select>` : "";
         const field = d.intent === "choice"
             ? `<select class="slls-p2f-input" data-group-value aria-label="Decision"><option value="">Choose\u2026</option>${d.options.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("")}</select>`
-            : `<input class="slls-p2f-input" data-group-value placeholder="${esc(d.label)}" aria-label="${esc(d.label)}">`;
-        return `<div class="slls-p2f-groupform" data-group-form="${esc(key)}"><div class="slls-p2f-row">${pick}</div><div class="slls-p2f-muted">${esc(d.label)} for all ${esc(num(count))} operation(s). Each is checked again in the notebook; one that does not accept the value is skipped and reported.</div><div class="slls-p2f-row">${field}<button class="slls-p2f-btn primary" data-group-save="${esc(key)}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" data-count="${esc(count)}" ${busyAttr()}>Record for ${esc(num(count))}</button><button class="slls-p2f-btn" data-group-cancel>Cancel</button></div></div>`;
+            : `<input class="slls-p2f-input" data-group-value placeholder="${esc(d.label)}" aria-label="${esc(d.label)}" ${d.aspect === "connection" ? 'list="slls-p2f-connections"' : ""}>${d.aspect === "connection" ? ` <button class="slls-p2f-link" data-load-connections>List my connections</button>` : ""}`;
+        return `<div class="slls-p2f-groupform" data-group-form="${esc(key)}"><div class="slls-p2f-row">${pick}</div><div class="slls-p2f-muted">${esc(d.label)} for all ${esc(num(count))} operation(s). Each is checked again in the notebook; one that does not accept the value is skipped and reported.</div><div class="slls-p2f-row">${field}<button class="slls-p2f-btn primary" data-group-save="${esc(key)}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" data-count="${esc(count)}" ${busyAttr()}>Record for ${esc(num(count))}</button><button class="slls-p2f-btn" data-group-cancel>Cancel</button></div>
+            <div class="slls-p2f-row"><input class="slls-p2f-input" data-rule-name placeholder="Rule name, e.g. 'ADLS account p2fsadlsgen200 uses connection X'" aria-label="Rule name"><button class="slls-p2f-btn" data-rule-preview="${esc(key)}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" ${busyAttr()}>Save as a rule…</button></div>
+            <div class="slls-p2f-muted">A rule also covers operations that match later (they are listed as pending until you apply it again); an operation with its own decision keeps it.</div></div>`;
     }
     function itemRows() {
         const v = view("items");
         const rows = (v.rows || []).map((o) => {
-            const flags = [o.review && o.review.status ? pill(REVIEW_LABEL[o.review.status] || o.review.status) : "", o.resurfaced ? pill("changed since hidden", "warn") : "", o.suggested ? `<span class="slls-p2f-badge" title="Open agent suggestions">${I.sync}${esc(o.suggested)}</span>` : "", o.drifted ? pill("changed in Fabric", "warn") : "", approvalPill(o)].join(" ");
+            const flags = [o.rule ? pill(`rule: ${o.rule}`) : "", o.changed ? pill(o.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : "", o.review && o.review.status ? pill(REVIEW_LABEL[o.review.status] || o.review.status) : "", o.resurfaced ? pill("changed since hidden", "warn") : "", o.suggested ? `<span class="slls-p2f-badge" title="Open agent suggestions">${I.sync}${esc(o.suggested)}</span>` : "", o.drifted ? pill("changed in Fabric", "warn") : "", approvalPill(o)].join(" ");
             return `<tr class="${s.detailOp === o.op_id ? "sel" : ""}"><td><input type="checkbox" data-item-pick="${esc(o.op_id)}" ${(s.pick || {})[o.op_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)}"></td>
                 <td><button class="slls-p2f-link" data-detail="${esc(o.op_id)}">${esc(o.title)}</button><div class="slls-p2f-muted slls-p2f-mono">${esc(o.source_qn || o.destination_label)}</div></td>
                 <td>${pill(label(o.status), OP_STATUS_CLASS[o.status])} ${flags}</td><td>${o.wave ? esc(o.wave) : ""}${o.priority ? ` ${pill(o.priority, PRIORITY_CLASS[o.priority] || "")}` : ""}</td></tr>`;
@@ -675,13 +689,13 @@ function render({ model, el }) {
         const notes = [...(op.blockers || []).map((b) => `<div class="slls-p2f-note bad">${esc(b)}</div>`), ...(op.warnings || []).map((w) => `<div class="slls-p2f-note">${esc(w)}</div>`), ...(op.irreversible || []).map((w) => `<div class="slls-p2f-note warn">${esc(w)}</div>`)].join("");
         const sec = (title, html) => html ? `<div class="slls-p2f-dsec"><h4>${esc(title)}</h4>${html}</div>` : "";
         return `<aside class="slls-p2f-detail" aria-label="Operation details"><div class="slls-p2f-row"><strong style="margin-right:auto">${esc(op.title)}</strong><button class="slls-p2f-btn" data-detail-close>Close</button></div>
-            <div style="margin-top:6px">${pill(kindText(op.kind))} ${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${op.disposition ? pill(op.disposition, DISPOSITION_CLASS[op.disposition]) : ""} ${approvalPill(op)}</div>
+            <div style="margin-top:6px">${pill(kindText(op.kind))} ${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${op.disposition ? pill(op.disposition, DISPOSITION_CLASS[op.disposition]) : ""} ${approvalPill(op)} ${op.rule ? pill(`covered by rule: ${op.rule}`) : ""} ${op.changed ? pill(op.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : ""}</div>${(op.inputs || []).some((i) => i.aspect === "connection") ? `<button class="slls-p2f-link" data-load-connections>List my connections</button>` : ""}
             ${sec("Source \u2192 Fabric", `<div class="slls-p2f-diff"><div><div class="slls-p2f-muted">${esc(op.source || "Purview")}</div>${esc(op.source_label)}</div><div><div class="slls-p2f-muted">Fabric</div>${esc(op.destination_label)}<div><span class="slls-p2f-muted">${esc(fmt(op.before))}</span> \u2192 <strong>${esc(fmt(op.after))}</strong></div></div></div>`)}
             ${sec("Why", notes + (op.requires ? `<div class="slls-p2f-note">Requires: ${esc(op.requires)}</div>` : ""))}
             ${sec("Decide or edit", opControls(op) + landingControls(op))}
             ${sec("Agent suggestions", sugg)}
             ${sec("Review status", review)}
-            ${sec("Organize", `<div class="slls-p2f-row"><input class="slls-p2f-input" data-detail-wave placeholder="Wave" aria-label="Wave" value="${esc(op.wave || "")}"><button class="slls-p2f-btn" data-detail-set="wave" ${busyAttr()}>Set wave</button></div><div class="slls-p2f-row" style="margin-top:6px"><select class="slls-p2f-input" data-detail-level aria-label="Priority">${option("", "No priority", op.priority || "")}${["critical", "high", "medium", "low"].map((l) => option(l, l, op.priority || "")).join("")}</select><button class="slls-p2f-btn" data-detail-set="priority" ${busyAttr()}>Set priority</button></div><div class="slls-p2f-muted" style="margin-top:4px">Assign people in Organize.</div>`)}
+            ${sec("Organize", `<div class="slls-p2f-row"><input class="slls-p2f-input" data-detail-wave placeholder="Wave" aria-label="Wave" value="${esc(op.wave || "")}"><button class="slls-p2f-btn" data-detail-set="wave" ${busyAttr()}>Set wave</button></div><div class="slls-p2f-row" style="margin-top:6px"><select class="slls-p2f-input" data-detail-level aria-label="Priority">${option("", "No priority", op.priority || "")}${["critical", "high", "medium", "low"].map((l) => option(l, l, op.priority || "")).join("")}</select><button class="slls-p2f-btn" data-detail-set="priority" ${busyAttr()}>Set priority</button></div><div class="slls-p2f-row" style="margin-top:6px"><input class="slls-p2f-input" data-detail-assignee list="slls-p2f-people" placeholder="Assignee: name or email" aria-label="Assignee" value="${esc(op.assigned_actor || "")}"><button class="slls-p2f-btn" data-detail-assign="${esc(op.op_id)}" ${busyAttr()}>Assign</button></div>`)}
             ${sec("Source objects", objs)}${sec("Waits for", deps)}${sec("History", hist || '<div class="slls-p2f-muted">No decisions yet.</div>')}
             <div class="slls-p2f-dsec"><h4>Comments</h4>${commentsBlock(Object.assign({}, op, { comments: d.comments, comments_total: (d.comments || []).length }))}</div></aside>`;
     }
@@ -695,10 +709,11 @@ function render({ model, el }) {
         else if (q === "matching") main = matchingHtml();
         else {
             const confirm = s.confirm ? banner("", I.alert, `${esc(s.confirm.text)} <button class="slls-p2f-btn primary" data-confirm ${busyAttr()}>Confirm</button> <button class="slls-p2f-btn" data-confirm-cancel>Cancel</button>`) : "";
-            main = confirm + bulkBar() + facetBar(dv) + groupsHtml();
+            main = confirm + rulesHtml(dv) + bulkBar() + facetBar(dv) + groupsHtml();
         }
         const detail = detailHtml();
-        box.innerHTML = `<div class="slls-p2f-decide ${detail ? "with-detail" : ""}">${decideRail(dv.queues || {}, q)}<div class="slls-p2f-decide-main">${main}</div>${detail}</div>`;
+        const conns = `<datalist id="slls-p2f-connections">${(model.get("connections") || []).map((c) => `<option value="${esc(c.id)}" label="${esc(`${c.name || ""} (${c.type || ""})`)}">`).join("")}</datalist>`;
+        box.innerHTML = conns + `<div class="slls-p2f-decide ${detail ? "with-detail" : ""}">${decideRail(dv.queues || {}, q)}<div class="slls-p2f-decide-main">${main}</div>${detail}</div>`;
     }
     function drawExecute() {
         const box = pane("execute");
@@ -1005,6 +1020,34 @@ function render({ model, el }) {
         if (event.target.closest("[data-reassess]")) { dispatch("reassess"); return; }
         if (event.target.closest("[data-readiness-refresh]")) { dispatch("readiness"); return; }
         if (event.target.closest("[data-device-sign-in]")) { dispatch("device_sign_in", { form: Object.assign({}, s.form) }); return; }
+        const rulePrev = event.target.closest("[data-rule-preview]");
+        if (rulePrev) {
+            const form = rulePrev.closest("[data-group-form]");
+            const value = ((form && form.querySelector("[data-group-value]")) || {}).value || "";
+            const name = ((form && form.querySelector("[data-rule-name]")) || {}).value || "";
+            if (!value.trim() || !name.trim()) { model.set("status", { message: "Give the rule a name and a value first.", kind: "error" }); drawStatus(); return; }
+            const scope = JSON.parse(rulePrev.dataset.rulePreview);
+            s.groupForm = null;
+            dispatch("rule_preview", { scope, name: name.trim(), rule_action: { intent: rulePrev.dataset.intent, aspect: rulePrev.dataset.aspect, value: value.trim() } });
+            return;
+        }
+        const ruleSave = event.target.closest("[data-rule-save]");
+        if (ruleSave) { dispatch("rule_save", { count: Number(ruleSave.dataset.count) }); return; }
+        if (event.target.closest("[data-rule-cancel]")) { dispatch("rule_preview", {}); return; }
+        const ruleApply = event.target.closest("[data-rule-apply]");
+        if (ruleApply) { dispatch("rule_save", { rule_id: ruleApply.dataset.ruleApply, count: Number(ruleApply.dataset.count) }); return; }
+        const ruleRemove = event.target.closest("[data-rule-remove]");
+        if (ruleRemove) { dispatch("rule_remove", { rule_id: ruleRemove.dataset.ruleRemove }); return; }
+        const viewOpen = event.target.closest("[data-view-open]");
+        if (viewOpen) { s.pick = {}; s.allSel = null; dispatch("view_open", { id: viewOpen.dataset.viewOpen }); return; }
+        const viewDelete = event.target.closest("[data-view-delete]");
+        if (viewDelete) { dispatch("view_delete", { id: viewDelete.dataset.viewDelete }); return; }
+        if (event.target.closest("[data-view-save]")) {
+            const name = (root.querySelector("[data-view-name]") || {}).value || "";
+            if (name.trim()) dispatch("view_save", { name: name.trim() });
+            return;
+        }
+        if (event.target.closest("[data-load-connections]")) { dispatch("load_connections"); return; }
         const queueBtn = event.target.closest("[data-queue]");
         if (queueBtn) { s.pick = {}; s.allSel = null; s.confirm = null; s.groupForm = null; s.expanded = null; dispatch("view", { view: "groups", queue: queueBtn.dataset.queue }); return; }
         const chip = event.target.closest("[data-chip]");
@@ -1061,6 +1104,12 @@ function render({ model, el }) {
             const reason = (root.querySelector("[data-detail-reason]") || {}).value || "";
             if (!reason.trim()) { s.confirm = null; model.set("status", { message: "Give a reason to exclude it.", kind: "error" }); drawStatus(); return; }
             dispatch("bulk", bulkPayload("exclude", { op_ids: [exBtn.dataset.detailExclude] }, { reason }));
+            return;
+        }
+        const assignBtn = event.target.closest("[data-detail-assign]");
+        if (assignBtn) {
+            const actor = (root.querySelector("[data-detail-assignee]") || {}).value || "";
+            dispatch("organize", { op_ids: [assignBtn.dataset.detailAssign], field: "assign", actor: actor.trim(), scope: "" });
             return;
         }
         const setBtn = event.target.closest("[data-detail-set]");
@@ -1292,7 +1341,7 @@ function render({ model, el }) {
         draw();
     });
     model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
-    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, draw));
+    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "connections", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, draw));
     draw();
     if (model.get("auto_connect") && !connected()) {
         model.set("auto_connect", false);
@@ -2014,6 +2063,8 @@ class MigrationController:
         return {a["object_key"]: a for a in assets}
 
     def _publish_groups(self) -> None:
+        from sempy_labs.migration._purview_to_fabric import _rules as rules
+
         params = self._view_params["groups"]
         rows = queues.matching(self.rows, params)
         found = queues.groups(rows)
@@ -2052,6 +2103,17 @@ class MigrationController:
                 for r in self.rows
                 if r["queue"] == "hidden" and r["home_queue"] == params.get("queue")
             ),
+            "changed": sum(1 for r in self.rows if r.get("changed")),
+            "rules": [
+                dict(r, **(getattr(self, "_rule_stats", {}).get(r["id"]) or {}))
+                for r in getattr(self, "_rules", [])
+            ][:LIST_CAP],
+            "views": (
+                rules.saved_views(self._ctx.decisions)[:LIST_CAP]
+                if self._ctx is not None
+                else []
+            ),
+            "rule_preview": getattr(self, "_rule_preview", None),
         }
 
     def _selection_rows(self, data: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
@@ -2189,6 +2251,191 @@ class MigrationController:
             "error" if reasons else "success",
         )
 
+    # -- P2: rules, saved views, connections, changed since the previous inventory ---------
+    def _changed_keys(self) -> Dict[str, str]:
+        """Source objects new or changed in the latest inventory, by object key."""
+
+        state = self.session.state
+        complete = [s for s in state.snapshots() if s.get("status") != "in_progress"]
+        if len(complete) < 2:
+            return {}
+        latest, previous = complete[-1]["snapshot_id"], complete[-2]["snapshot_id"]
+        cached = getattr(self, "_changed_cache", None)
+        if cached and cached[0] == (latest, previous):
+            return cached[1]
+        before = {
+            o["object_key"]: o.get("payload_hash")
+            for o in state.records("source_objects", snapshot_id=previous)
+        }
+        changed = {}
+        for obj in state.records("source_objects", snapshot_id=latest):
+            old = before.get(obj["object_key"])
+            if old is None:
+                changed[obj["object_key"]] = "new"
+            elif old != obj.get("payload_hash"):
+                changed[obj["object_key"]] = "changed"
+        self._changed_cache = ((latest, previous), changed)
+        return changed
+
+    def _annotate_rules(self) -> None:
+        from sempy_labs.migration._purview_to_fabric import _rules as rules
+
+        changed = self._changed_keys()
+        for row in self.rows:
+            row.pop("rule", None)
+            keys = (self._ctx.ops.get(row["op_id"]) or {}).get("source_keys") or []
+            marks = {changed[k] for k in keys if k in changed}
+            row["changed"] = "new" if "new" in marks else ("changed" if marks else None)
+        self._rules = rules.active_rules(self._ctx.decisions)
+        self._rule_stats = rules.covered_by(self.rows, self._rules, self._ctx)
+
+    def _refresh_decisions(self) -> None:
+        """Re-read decisions recorded without a new plan (views, removed rules)."""
+
+        if self._ctx is not None:
+            self._ctx._decisions = None
+            self._annotate_rules()
+        self._publish_view("groups")
+
+    def _scope_rows(self, scope: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return queues.in_group(
+            queues.matching(self.rows, self._view_params["groups"]),
+            scope.get("group") or None,
+            scope.get("sub") or None,
+        )
+
+    def rule_preview(self, data: Dict[str, Any]) -> None:
+        """Show how many operations a rule would change before it is saved."""
+
+        from sempy_labs.migration._purview_to_fabric import _rules as rules
+        from sempy_labs.migration._purview_to_fabric._proposals import _Invalid
+
+        self._require_session()
+        if not data.get("rule_action"):
+            self._rule_preview = None
+            self._publish_view("groups")
+            return
+        scope_rows = self._scope_rows(data.get("scope") or {})
+        try:
+            rule = rules.normalize_rule(
+                {
+                    "name": data.get("name"),
+                    "criteria": rules.criteria_for(
+                        scope_rows, self._view_params["groups"]
+                    ),
+                    "action": data.get("rule_action"),
+                }
+            )
+        except _Invalid as exc:
+            self._status(str(exc), "error")
+            return
+        self._rule_preview = {"rule": rule, **rules.preview(self.rows, rule, self._ctx)}
+        self._publish_view("groups")
+
+    def rule_save(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric import _rules as rules
+
+        session = self._require_session()
+        preview = getattr(self, "_rule_preview", None)
+        existing = next(
+            (r for r in getattr(self, "_rules", []) if r["id"] == data.get("rule_id")),
+            None,
+        )
+        rule = existing or (preview or {}).get("rule")
+        if rule is None:
+            self._status("Preview the rule first.", "error")
+            return
+        try:
+            result = rules.apply_rule(
+                session,
+                self.rows,
+                rule,
+                self._ctx,
+                expected=data.get("count"),
+                record_rule=existing is None,
+            )
+        except ValueError as exc:
+            self._rule_preview = None
+            self._publish_view("groups")
+            self._status(str(exc), "error")
+            return
+        self._rule_preview = None
+        self._publish_plan(result.get("plan"))
+        self._status(
+            f"Rule '{rule['name']}' recorded {result['recorded']:,} decision(s); "
+            f"{result['exceptions']:,} operation(s) keep their own decision. Approvals of "
+            "changed operations no longer apply; nothing changed in Fabric.",
+            "success",
+        )
+
+    def rule_remove(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric import _rules as rules
+
+        rules.remove_rule(self._require_session(), str(data.get("rule_id")))
+        self._refresh_decisions()
+        self._status(
+            "Rule removed. The decisions it recorded stay; change them individually or with another rule.",
+            "success",
+        )
+
+    def view_save(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric import _rules as rules
+        from sempy_labs.migration._purview_to_fabric._proposals import _Invalid
+
+        session = self._require_session()
+        try:
+            decision = rules.view_decision(
+                data.get("name"), self._view_params["groups"], session._actor_name()
+            )
+        except _Invalid as exc:
+            self._status(str(exc), "error")
+            return
+        session.decide_many([decision], replan=False)
+        self._refresh_decisions()
+        self._status(
+            f"Saved the view '{decision[2]['name']}' for everyone on this migration.",
+            "success",
+        )
+
+    def view_open(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric import _rules as rules
+
+        found = next(
+            (
+                v
+                for v in rules.saved_views(self._ctx.decisions)
+                if v["id"] == data.get("id")
+            ),
+            None,
+        )
+        if found is None:
+            return
+        self._view_params["groups"] = dict(found.get("params") or {}, offset=0)
+        self._view_params["items"] = {"offset": 0}
+        self._publish_view("items")
+        self._publish_view("groups")
+
+    def view_delete(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        session.decide_many([(f"view|{data.get('id')}", "view", None)], replan=False)
+        self._refresh_decisions()
+
+    def load_connections(self, data: Dict[str, Any]) -> None:
+        session = self._require_session()
+        lister = getattr(session.fabric, "list_connections", None)
+        try:
+            rows = lister() if callable(lister) else []
+        except Exception as exc:
+            self._status(
+                f"Your connections cannot be listed ({safe_detail(str(exc), 200)}); type the connection ID.",
+                "error",
+            )
+            return
+        self.widget.connections = rows[:LIST_CAP]
+        self._status(
+            f"{len(rows):,} connection(s) you can use are listed in the connection boxes."
+        )
+
     def detail(self, data: Dict[str, Any]) -> None:
         self._detail_op = str(data.get("op_id") or "") or None
         self._publish_detail()
@@ -2216,6 +2463,9 @@ class MigrationController:
         if name not in VIEWS:
             return
         params = dict(self._view_params[name])
+        if name == "groups" and "queue" in data:
+            # Another queue starts without the previous queue's facets.
+            params = {k: params[k] for k in ("query", "show_hidden") if k in params}
         keys = ("query", "actor", "scope", "wave", "disposition", "proposal_id", "all")
         if name == "groups":
             keys = ("query", "queue") + queues.FACETS
@@ -2225,16 +2475,11 @@ class MigrationController:
             if key in data:
                 params[key] = str(data.get(key) or "")
                 params["offset"] = 0
-        for key in ("show_hidden", "suggested", "resurfaced"):
+        for key in ("show_hidden", "suggested", "resurfaced", "changed"):
             if key in data:
                 params[key] = bool(data.get(key))
                 params["offset"] = 0
-        if name == "groups" and "queue" in data:
-            # Another queue starts without the previous queue's facets.
-            params = {
-                k: params[k] for k in ("queue", "query", "show_hidden") if k in params
-            }
-            params["offset"] = 0
+        params.setdefault("offset", 0)
         if "offset" in data:
             params["offset"] = int(data.get("offset") or 0)
         self._view_params[name] = params
@@ -2310,6 +2555,13 @@ class MigrationController:
             "device_sign_in": self.device_sign_in,
             "suggestion_accept": self.suggestion_accept,
             "bulk": self.bulk,
+            "rule_preview": self.rule_preview,
+            "rule_save": self.rule_save,
+            "rule_remove": self.rule_remove,
+            "view_save": self.view_save,
+            "view_open": self.view_open,
+            "view_delete": self.view_delete,
+            "load_connections": self.load_connections,
             "suggestion_reject": self.suggestion_reject,
             "comment": self.comment,
             "review_seen": self.review_seen,
@@ -2572,6 +2824,8 @@ class MigrationController:
             self._asset_index(),
             self._open_by_op,
         )
+        self.rows = operations
+        self._annotate_rules()
         self.widget.plan = {
             "plan_id": plan["plan_id"],
             "revision": plan["revision"],
@@ -3134,6 +3388,7 @@ def _widget_class():
             suggestions = traitlets.Dict(default_value={}).tag(sync=True)
             decide = traitlets.Dict(default_value={}).tag(sync=True)
             detail = traitlets.Dict(default_value={}).tag(sync=True)
+            connections = traitlets.List(default_value=[]).tag(sync=True)
             pending_action = traitlets.Dict(default_value={}).tag(sync=True)
             run = traitlets.Int(0).tag(sync=True)
 

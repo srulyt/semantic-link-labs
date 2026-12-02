@@ -42,6 +42,7 @@ INTENTS = (
     "assign",
     "note",
     "review",
+    "rule",
 )
 REVIEW_STATUSES = ("deferred", "excluded", "acknowledged")
 MAX_TEXT = 4000
@@ -268,6 +269,15 @@ def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
             aspect="match",
             value=value,
             current={"status": match.get("status"), "item_id": item.get("id")},
+        )
+        return result
+
+    if intent == "rule":
+        from sempy_labs.migration._purview_to_fabric._rules import normalize_rule
+
+        rule = normalize_rule(value)
+        result.update(
+            subject=f"rule|{rule['id']}", aspect="rule", value=rule, current=None
         )
         return result
 
@@ -589,7 +599,13 @@ def apply_direct(
             reasons,
         )
     notes = [c for c in valid if c["aspect"] == "note"]
-    decisions = [d for c in valid if c["aspect"] != "note" for d in _decisions_of(c)]
+    rules = [c for c in valid if c["aspect"] == "rule"]
+    decisions = [
+        d
+        for c in valid
+        if c["aspect"] not in ("note", "rule")
+        for d in _decisions_of(c)
+    ]
     for note in notes:
         add_comment(session, note["subject"], note["value"], save=False)
     plan = (
@@ -597,6 +613,8 @@ def apply_direct(
         if decisions
         else (_save(session, "The notes") or session.plan())
     )
+    for change in rules:
+        plan = _apply_rule_change(session, change["value"], None) or plan
     session._event("changes_recorded", {"changes": len(valid), "rationale": rationale})
     _save(session, "The change record")
     return {
@@ -608,6 +626,21 @@ def apply_direct(
         # The revised plan, for the tool to show without planning again.
         "plan": plan,
     }
+
+
+def _apply_rule_change(
+    session: Any, rule: Dict[str, Any], suggested: Optional[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """Record a rule and the decisions it makes on the current plan."""
+
+    from sempy_labs.migration._purview_to_fabric import _rules
+
+    plan = session.plan()
+    ctx = PlanContext(session, plan)
+    result = _rules.apply_rule(
+        session, _rules.rows_for(session, plan, ctx), rule, ctx, suggested=suggested
+    )
+    return result.get("plan")
 
 
 def propose(
@@ -841,6 +874,7 @@ def accept_changes(
     decisions: List[Tuple[str, str, Any]] = []
     suggested: List[Dict[str, Any]] = []
     notes: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    rule_changes: List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
     accepted: Dict[str, Dict[str, Dict[str, Any]]] = {}
     keys: Dict[Tuple[str, str], int] = {}
     for _, change in found:
@@ -867,6 +901,8 @@ def accept_changes(
             continue
         if now["aspect"] == "note":
             notes.append((proposal, now))
+        elif now["aspect"] == "rule":
+            rule_changes.append((proposal, change, now))
         else:
             for decision in _decisions_of(now):
                 decisions.append(decision)
@@ -901,6 +937,21 @@ def accept_changes(
             decisions,
             reason=note or "Accepted a suggested change.",
             suggested=suggested,
+        )
+    for proposal, change, now in rule_changes:
+        plan = (
+            _apply_rule_change(
+                session,
+                now["value"],
+                {
+                    "proposal_id": proposal["proposal_id"],
+                    "change_id": change["change_id"],
+                    "author": proposal.get("author"),
+                    "provenance": proposal.get("provenance"),
+                    "accepted_by": actor,
+                },
+            )
+            or plan
         )
     if accepted:
         _close_changes(session, accepted)

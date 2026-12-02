@@ -448,6 +448,11 @@ class FabricAdapter:
         raise NotImplementedError
 
     # -- Phase 4: connections, mirrors, shortcuts (FR-21..FR-24) -------------------------
+    def list_connections(self) -> List[Dict[str, Any]]:
+        """``[{id, name, type, path}]`` of the connections the identity can use."""
+
+        return []
+
     def get_connection(self, connection_id: str) -> Dict[str, Any]:
         """``{id, displayName, connectivityType, connectionDetails: {type, path}}``.
 
@@ -1065,6 +1070,22 @@ class SemanticLinkFabricAdapter(FabricAdapter):
         self._call(lambda: delete_tag(tag_id), write=True)
 
     # -- Phase 4 -------------------------------------------------------------
+    def list_connections(self):
+        """Connections the current identity can use (for choosing one; read only)."""
+
+        from sempy_labs.connection import list_connections
+
+        frame = self._call(list_connections)
+        return [
+            {
+                "id": str(row.get("Connection Id")),
+                "name": row.get("Connection Name"),
+                "type": row.get("Connection Type"),
+                "path": row.get("Connection Path"),
+            }
+            for row in frame.to_dict(orient="records")
+        ]
+
     def get_connection(self, connection_id):
         from sempy_labs._helper_functions import _base_api
 

@@ -1200,6 +1200,8 @@ class MigrationSession:
         decisions: Iterable[Tuple[str, str, Any]],
         reason: Optional[str] = None,
         suggested: Optional[List[Optional[Dict[str, Any]]]] = None,
+        rule: Optional[Dict[str, Any]] = None,
+        replan: bool = True,
     ) -> Dict[str, Any]:
         """Record several ``(subject, aspect, value)`` decisions at once (see :meth:`decide`).
 
@@ -1240,6 +1242,9 @@ class MigrationSession:
             if suggested and index < len(suggested) and suggested[index]:
                 # A person accepted a suggestion: who suggested it, how, and where.
                 decision["provenance"]["suggested"] = suggested[index]
+            if rule:
+                # Recorded by a group rule; an individual decision is an exception to it.
+                decision["provenance"]["rule"] = rule
             state.put("decisions", decision)
         try:
             self.store.save(state)
@@ -1250,7 +1255,9 @@ class MigrationSession:
             )
             raise MigrationBlockedError(self.persistence_error) from exc
         # Before the first inventory there is nothing to plan (e.g. readiness evidence).
-        return self.plan() if state.latest_snapshot() is not None else {}
+        if not replan or state.latest_snapshot() is None:
+            return {}
+        return self.plan()
 
     # ------------------------------------------------------------------
     # FR-44, FR-52, FR-53 Assignment, priorities and waves
