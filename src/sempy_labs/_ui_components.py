@@ -2893,6 +2893,8 @@ def design_tokens_css(
 
 _KIT_CSS = """
 __R__ :focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; border-radius: var(--ui-r-sm); }
+__R__ { position: relative; }
+__R__:focus { outline: none; }
 __R__ { font-size: var(--ui-fs-md); }
 __R__ [data-tone] { --tone-fg: var(--ui-text-secondary); --tone-bg: var(--ui-bg-secondary); --tone-bar: var(--ui-text-tertiary); }
 __TONES__
@@ -2994,6 +2996,7 @@ __R__ .ui-sheet dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 16
 __R__ .ui-sheet dd { margin: 0; }
 __R__ .ui-tour { position: absolute; top: var(--ui-sp-2); right: var(--ui-sp-2); width: min(340px, calc(100% - 32px)); z-index: 40; padding: var(--ui-sp-2);
   border-radius: var(--ui-r-lg); background: var(--ui-bg); color: var(--ui-text); border: 1px solid var(--ui-accent); box-shadow: var(--ui-elev-3); animation: ui-pop .22s var(--ui-ease); }
+__R__ .ui-tour.ui-tour-inline { position: static; width: auto; max-width: 560px; margin: 0 0 var(--ui-sp-2); box-shadow: var(--ui-elev-1); }
 __R__ .ui-tour h4 { margin: 0 0 4px; font-size: var(--ui-fs-lg); }
 __R__ .ui-tour p { margin: 0 0 var(--ui-sp-2); color: var(--ui-text-secondary); line-height: 1.5; }
 __R__ .ui-tour-foot { display: flex; gap: var(--ui-sp-1); align-items: center; }
@@ -3242,11 +3245,25 @@ function sllsKit(root, opt) {
     let i = 0, hit = null;
     const card = document.createElement("div");
     card.className = "ui-tour"; card.setAttribute("role", "dialog"); card.setAttribute("aria-label", "Quick tour");
-    root.appendChild(card);
-    const end = (remember) => { if (hit) hit.classList.remove("ui-tour-hit"); card.remove(); if (remember) K.set(key, true); };
+    // In a container, the card takes its place in the flow and never covers the tool.
+    const inline = !!(o.container && root.contains(o.container));
+    if (inline) { card.classList.add("ui-tour-inline"); o.container.prepend(card); } else root.appendChild(card);
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); end(true); } };
+    const onDown = (e) => { if (!card.contains(e.target)) end(true); };
+    const end = (remember) => {
+      if (hit) hit.classList.remove("ui-tour-hit");
+      card.remove();
+      root.removeEventListener("keydown", onKey, true);
+      root.removeEventListener("mousedown", onDown, true);
+      K.tourClose = null;
+      if (remember) K.set(key, true);
+    };
+    root.addEventListener("keydown", onKey, true);
+    root.addEventListener("mousedown", onDown, true);
+    K.tourClose = () => end(true);
     // Inside the tool, next to what it describes; a notebook page has no fixed corner of its own.
     const place = () => {
-      try { if (window.getComputedStyle(root).position === "static") root.style.position = "relative"; } catch (e) {}
+      if (inline) return;
       const rr = root.getBoundingClientRect(), w = card.offsetWidth || 340;
       const hr = hit ? hit.getBoundingClientRect() : null;
       if (!hr || !rr.width) { card.style.top = ""; card.style.left = ""; card.style.right = ""; return; }
@@ -3259,7 +3276,7 @@ function sllsKit(root, opt) {
       if (hit) hit.classList.remove("ui-tour-hit");
       const s = steps[i];
       hit = s.sel ? root.querySelector(s.sel) : null;
-      if (hit) { hit.classList.add("ui-tour-hit"); if (hit.scrollIntoView) hit.scrollIntoView({ block: "nearest" }); }
+      if (hit) { hit.classList.add("ui-tour-hit"); if (!inline && hit.scrollIntoView) hit.scrollIntoView({ block: "nearest" }); }
       card.innerHTML = `<h4>${esc(s.title)}</h4><p>${esc(s.text)}</p><div class="ui-tour-foot"><span class="n">${i + 1} of ${steps.length}</span><button type="button" data-t="skip">Skip ` +
           `tour</button>${i ? '<button type="button" data-t="back">Back</button>' : ""}<button type="button" class="go" data-t="next">${i === steps.length - 1 ? "Done" : "Next"}</button></div>`;
       place();
@@ -3271,20 +3288,27 @@ function sllsKit(root, opt) {
       else if (t.dataset.t === "back") { i = Math.max(0, i - 1); show(); }
       else if (i === steps.length - 1) end(true); else { i += 1; show(); }
     });
-    card.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); end(true); } });
     show();
     return true;
   };
 
   // ---- keyboard: handler(name, event); Ctrl+K -> "palette"; ignores typing in fields ----
   K.keys = (handler) => {
+    if (!root.hasAttribute("tabindex")) root.setAttribute("tabindex", "-1");
+    root.addEventListener("mousedown", () => {
+      setTimeout(() => {
+        const a = document.activeElement;
+        if (!a || a === document.body || !root.contains(a)) { try { root.focus({ preventScroll: true }); } catch (e) {} }
+      }, 0);
+    });
+    const handled = (e, r) => { if (r) { e.preventDefault(); e.stopPropagation(); } };
     root.addEventListener("keydown", (e) => {
       if (e.target && e.target.closest && e.target.closest(".ui-modal,.ui-tour")) return;
       const typing = e.target && e.target.closest && e.target.closest("input,textarea,select,[contenteditable]");
       if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === "k") { e.preventDefault(); handler("palette", e); return; }
       if (typing) { if (e.key === "Escape") handler("escape", e); return; }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      handler(e.key, e);
+      handled(e, handler(e.key, e));
     });
   };
 
