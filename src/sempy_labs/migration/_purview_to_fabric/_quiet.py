@@ -4,17 +4,67 @@ Helpers such as ``save_as_delta_table`` and ``apply_tags`` print a status line
 per call. The tool makes hundreds of those calls per action and reports outcomes
 in its own widget, so the lines would push the widget out of view. Errors are
 raised as exceptions and are not affected.
+
+Semantic Link logs every failed REST call with its traceback. In a Fabric notebook
+those records go to Fabric's telemetry; elsewhere (a workstation) its logger has no
+handler, so Python prints them to stderr, including expected answers the tool
+handles, such as 404 for an item that no longer exists. While the tool works, such
+records are dropped when nothing but that stderr fallback would receive them.
 """
 
 import io
+import logging
 import sys
 import threading
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Iterator
 
 _LOCK = threading.Lock()
 _DEPTH = 0
 _SAVED = None
+_LOG_DEPTH = 0
+SEMPY_LOGGER = "SemPy"
+
+
+class _Drop(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return False
+
+
+_DROP = _Drop()
+
+
+def _only_last_resort(logger: logging.Logger) -> bool:
+    """Whether the logger's records reach no handler but Python's stderr fallback."""
+
+    current: Any = logger
+    while current is not None:
+        if current.handlers:
+            return False
+        if not current.propagate:
+            return True
+        current = current.parent
+    return True
+
+
+@contextmanager
+def quiet_logs() -> Iterator[None]:
+    """Drop Semantic Link's log records while inside, when they would only be printed
+    to stderr (never when a handler, such as Fabric telemetry, receives them)."""
+
+    global _LOG_DEPTH
+    logger = logging.getLogger(SEMPY_LOGGER)
+    with _LOCK:
+        if _LOG_DEPTH == 0 and _only_last_resort(logger):
+            logger.addFilter(_DROP)
+        _LOG_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _LOCK:
+            _LOG_DEPTH -= 1
+            if _LOG_DEPTH == 0:
+                logger.removeFilter(_DROP)
 
 
 class _Sink(io.TextIOBase):
@@ -38,7 +88,8 @@ def quiet_output() -> Iterator[None]:
             sys.stdout = _Sink()
         _DEPTH += 1
     try:
-        yield
+        with quiet_logs():
+            yield
     finally:
         with _LOCK:
             _DEPTH -= 1

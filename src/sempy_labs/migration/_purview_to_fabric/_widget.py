@@ -1,6 +1,7 @@
 # flake8: noqa: E501
 """Interactive Purview to Fabric migration tool (anywidget)."""
 
+import contextlib
 import json
 import re
 import time
@@ -305,6 +306,20 @@ function render({ model, el }) {
         model.set("run", Number(model.get("run") || 0) + 1);
         model.save_changes();
         if (typeof drawStatus === "function") drawStatus();
+    };
+    // Suggestions and comments other sessions (agents, colleagues) save are noticed with
+    // a version check in the notebook: on a tab switch, when the page regains focus, and
+    // every few minutes while someone is using the tool. It never re-plans, and it does
+    // not keep an unattended Spark session awake.
+    const POLL_MIN_MS = 15000, POLL_EVERY_MS = 120000, POLL_ACTIVE_MS = 900000;
+    const pollReviews = () => {
+        if (!connected() || model.get("busy") || s.pending || !plan().plan_id) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        if (Date.now() - (s.polledAt || 0) < POLL_MIN_MS) return;
+        s.polledAt = Date.now();
+        model.set("pending_action", { action: "poll_reviews" });
+        model.set("run", Number(model.get("run") || 0) + 1);
+        model.save_changes();
     };
     const PENDING_STALL_MS = 20000;
     const KERNEL_SILENT_MS = 180000;
@@ -1144,12 +1159,31 @@ function render({ model, el }) {
         const elapsed = busy ? ` <span class="slls-p2f-muted">(<span data-elapsed>${clock(Date.now() - s.busySince)}</span>)</span>` : "";
         const silent = busy && Date.now() - (s.heardAt || Date.now()) > KERNEL_SILENT_MS;
         const unlock = silent ? `<div class="slls-p2f-note warn">No update from the notebook for ${clock(Date.now() - s.heardAt)}. If the notebook shows no cell or step running, the message that ends this step may have been lost. <button class="slls-p2f-btn" data-unlock>Unlock the controls</button></div>` : "";
-        $("[data-status]").innerHTML = message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : "", st.kind === "error" ? I.alert : I.info, esc(message) + elapsed + unlock) : "";
+        $("[data-status]").innerHTML = (message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : "", st.kind === "error" ? I.alert : I.info, esc(message) + elapsed + unlock) : "") + (busy ? "" : reviewNotice());
+    }
+    function reviewNotice() {
+        const n = (model.get("suggestions") || {}).notice;
+        if (!n || !n.id || s.noticeSeen === n.id) return "";
+        const parts = [];
+        if (n.suggestions) parts.push(`${num(n.suggestions)} new suggestion${n.suggestions === 1 ? "" : "s"}${(n.from || []).length ? ` from ${esc((n.from || []).join(", "))}` : ""}`);
+        if (n.requests) parts.push(`${num(n.requests)} new review request${n.requests === 1 ? "" : "s"}`);
+        return `<div data-testid="review-notice" data-review-notice="${esc(n.id)}">${banner("success", I.sync, `${parts.join(" and ")}. <button class="slls-p2f-btn" data-home-go="decide" data-home-queue="suggestions">Show</button> <button class="slls-p2f-link" data-notice-dismiss>Dismiss</button>`)}</div>`;
     }
     // Elapsed times tick in the browser, so a long step never looks frozen even
     // between progress messages from the notebook.
+    s.activeAt = Date.now();
+    ["click", "keydown"].forEach((name) => root.addEventListener(name, () => { s.activeAt = Date.now(); }, true));
+    const onFocus = () => { if (root.isConnected) pollReviews(); };
+    window.addEventListener("focus", onFocus);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onFocus);
     const ticker = setInterval(() => {
-        if (!root.isConnected) { clearInterval(ticker); return; }
+        if (!root.isConnected) {
+            clearInterval(ticker);
+            window.removeEventListener("focus", onFocus);
+            if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onFocus);
+            return;
+        }
+        if (Date.now() - (s.polledAt || 0) > POLL_EVERY_MS && Date.now() - s.activeAt < POLL_ACTIVE_MS) pollReviews();
         if (s.pending && Date.now() - s.pending.at > PENDING_STALL_MS && !root.querySelector("[data-status] .error")) { drawStatus(); return; }
         if (model.get("busy") && Date.now() - (s.heardAt || Date.now()) > KERNEL_SILENT_MS && !root.querySelector("[data-unlock]")) { drawStatus(); return; }
         const start = s.pending ? s.pending.at : s.busySince;
@@ -1315,8 +1349,12 @@ function render({ model, el }) {
             if (s.tab === "readiness" && !(model.get("readiness") || {}).generated_at && !model.get("busy")) dispatch("readiness");
             if (s.tab === "inventory" && plan().plan_id && !(model.get("explore") || {}).rows) dispatch("explore", { path: [] });
             if (["decide", "tasks", "execute"].includes(s.tab) && !plan().plan_id && (model.get("snapshot") || {}).snapshot_id && !model.get("busy")) dispatch("plan");
+            pollReviews();
             return;
         }
+        const notice = event.target.closest("[data-review-notice]");
+        if (notice) s.noticeSeen = notice.dataset.reviewNotice;
+        if (event.target.closest("[data-notice-dismiss]")) { drawStatus(); return; }
         if (event.target.closest("[data-inventory]")) { dispatch("inventory"); return; }
         if (event.target.closest("[data-preflight-run]")) { dispatch("preflight"); return; }
         if (event.target.closest("[data-plan]")) { dispatch("plan"); return; }
@@ -2408,6 +2446,61 @@ class MigrationController:
         }
         self._publish_view("suggestions")
 
+    def poll_reviews(self, data: Dict[str, Any]) -> None:
+        """Notice suggestions, comments and review requests other sessions (people or
+        agents) saved since the last look.
+
+        A version check of the proposals and comments tables only; when they changed,
+        only those collections are read again. Nothing is planned, and the queues,
+        counts and Home are updated with a notice of what is new.
+        """
+
+        session = self.session
+        if session is None or session.state is None or self._ctx is None:
+            return
+        try:
+            token = session.store.review_versions(
+                session.state.migration["migration_id"]
+            )
+        except Exception:
+            return
+        if token is not None and token == getattr(self, "_review_token", None):
+            return
+        self._review_token = token
+        known = {
+            (r["proposal_id"], r["change_id"])
+            for r in self._lists.get("suggestions") or []
+        }
+        requests_before = (self.widget.suggestions or {}).get("review_total", 0)
+        self._republish_annotations()
+        self._publish_view("groups")
+        self._publish_home()
+        rows = self._lists.get("suggestions") or []
+        new = [r for r in rows if (r["proposal_id"], r["change_id"]) not in known]
+        requests = max(
+            0, (self.widget.suggestions or {}).get("review_total", 0) - requests_before
+        )
+        if not new and not requests:
+            return
+        authors = sorted(
+            {str(r.get("agent") or r.get("author") or "another session") for r in new}
+        )
+        self.widget.suggestions = dict(
+            self.widget.suggestions,
+            notice={
+                "id": contract.payload_hash(
+                    sorted(
+                        f"{p}|{c}"
+                        for p, c in {(r["proposal_id"], r["change_id"]) for r in new}
+                    )
+                    + [str(token), str(requests)]
+                ),
+                "suggestions": len(new),
+                "requests": requests,
+                "from": authors[:3],
+            },
+        )
+
     def _republish_annotations(self) -> None:
         self._annotate()
         for name in _OP_VIEWS:
@@ -3419,8 +3512,14 @@ class MigrationController:
     def handle(self, data: Dict[str, Any]) -> None:
         status_before = getattr(self.widget, "status", None)
         failed = False
+        from sempy_labs.migration._purview_to_fabric._quiet import quiet_logs
+
+        store = getattr(self.session, "store", None)
+        hold = getattr(store, "hold_maintenance", None)
         try:
-            failed = self._handle(data) is False
+            # Background table maintenance waits until the action ends (the tool idle).
+            with quiet_logs(), hold() if callable(hold) else contextlib.nullcontext():
+                failed = self._handle(data) is False
         finally:
             seq = (data or {}).get("seq")
             if seq is not None:
@@ -3477,12 +3576,16 @@ class MigrationController:
             "review_seen": self.review_seen,
         }
         handler = handlers.get(action)
-        if action in ("view", "detail", "explore"):
-            # Paging, drilling down and opening details are instant and never lock the controls.
+        if action in ("view", "detail", "explore", "poll_reviews"):
+            # Paging, drilling down, opening details and checking for others' suggestions
+            # are instant and never lock the controls.
             try:
-                {"view": self.view, "detail": self.detail, "explore": self.explore}[
-                    action
-                ](data)
+                {
+                    "view": self.view,
+                    "detail": self.detail,
+                    "explore": self.explore,
+                    "poll_reviews": self.poll_reviews,
+                }[action](data)
             except Exception as exc:
                 self._status(
                     f"{type(exc).__name__}: {safe_detail(str(exc), 500)}", "error"

@@ -138,3 +138,75 @@ def test_without_purview_the_tool_points_to_a_service_principal_or_device_code()
     agent = PurviewToFabricSession(ren, agent="Test Agent")
     with pytest.raises(MigrationBlockedError, match="purview_auth='device_code'"):
         agent.inventory()
+
+
+def test_suggestions_from_another_session_are_noticed_without_planning():
+    from tests.purview_to_fabric.test_agent import _connect, _shared
+
+    agent, controller, widget, store, _ = _shared()
+    _connect(controller)
+    assert widget.suggestions["open_total"] == 0
+    controller.handle({"action": "poll_reviews"})  # nothing new
+    assert "notice" not in widget.suggestions
+    session = controller.session
+
+    def no_planning(*args, **kwargs):
+        raise AssertionError("noticing suggestions must not plan")
+
+    session.plan = session._replan = no_planning
+    agent.plan()
+    ready = agent.query("operations", filters={"status": "ready"})["rows"][0]
+    agent.propose(
+        [{"intent": "wave", "op_id": ready["op_id"], "value": "Wave 1"}],
+        rationale="Board report first.",
+    )
+    agent.request_review("Please look at the wave.")
+    controller.handle({"action": "poll_reviews"})
+    notice = widget.suggestions["notice"]
+    assert widget.suggestions["open_total"] == 1
+    assert notice["suggestions"] == 1 and notice["requests"] == 1
+    assert notice["from"] == ["Test Agent"]
+    assert widget.decide["queues"]["suggestions"] == 1
+    assert widget.busy is False
+    # Unchanged tables: a version check only, no records read.
+    reads = []
+    real = store.load_collections
+    store.load_collections = lambda *a, **k: reads.append(a) or real(*a, **k)
+    controller.handle({"action": "poll_reviews"})
+    assert reads == []
+
+
+def test_handled_rest_failures_print_no_traceback_outside_fabric(capfd, monkeypatch):
+    import logging
+
+    # A workstation: no logging handler anywhere (pytest adds one to the root logger).
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+
+    from sempy._utils._log import log
+
+    from sempy_labs.migration._purview_to_fabric._fabric import (
+        FabricOperationError,
+        SemanticLinkFabricAdapter,
+    )
+
+    @log
+    def get_missing_item():
+        raise RuntimeError(
+            "404 EntityNotFound: The requested resource could not be found"
+        )
+
+    logger = logging.getLogger("SemPy")
+    assert not logger.handlers  # outside Fabric: only Python's stderr fallback
+    with pytest.raises(FabricOperationError):
+        SemanticLinkFabricAdapter._call(get_missing_item)
+    session, _ = fakes.make_session(fabric=fakes.FakeFabric(), fabric_assets=True)
+    agent = PurviewToFabricSession(session, agent="Test Agent")
+    session.fabric.tenant_id = get_missing_item
+    with pytest.raises(RuntimeError):
+        agent.connect()
+    captured = capfd.readouterr()
+    assert "Traceback" not in captured.err + captured.out
+    # Outside the tool, Semantic Link's own logging is unchanged.
+    with pytest.raises(RuntimeError):
+        get_missing_item()
+    assert "Traceback" in capfd.readouterr().err

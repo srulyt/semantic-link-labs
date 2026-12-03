@@ -26,6 +26,7 @@ from sempy_labs.migration._purview_to_fabric._delegation import (
     op_scope,
 )
 from sempy_labs.migration._purview_to_fabric._planning import Decisions
+from sempy_labs.migration._purview_to_fabric._quiet import quiet_logs
 from sempy_labs.migration._purview_to_fabric._redaction import redact
 
 DEFAULT_LIMIT = 100
@@ -1340,6 +1341,32 @@ def _blocked_error():
 
 
 PurviewToFabricSession.BlockedError = _blocked_error()
+
+
+def _without_log_tracebacks(cls):
+    """Run every public method inside quiet_logs(): Semantic Link's tracebacks of
+    failed REST calls the tool handles (e.g. 404 for a removed item) stay out of the
+    output; errors still reach the caller as exceptions."""
+
+    import functools
+
+    for name, member in list(vars(cls).items()):
+        if name.startswith("_") or not callable(member) or isinstance(member, type):
+            continue
+
+        def wrap(method):
+            @functools.wraps(method)
+            def quiet(*args, **kwargs):
+                with quiet_logs():
+                    return method(*args, **kwargs)
+
+            return quiet
+
+        setattr(cls, name, wrap(member))
+    return cls
+
+
+_without_log_tracebacks(PurviewToFabricSession)
 
 
 def _azure_credential_token(credential: Any, scope: str) -> Callable[[], str]:

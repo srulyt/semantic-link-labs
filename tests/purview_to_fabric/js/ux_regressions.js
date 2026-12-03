@@ -134,6 +134,17 @@ const live = require("./live.js");
   const savedBanner = $('[data-testid="saved-snapshot"]');
   out(!!savedBanner && /Saved snapshot from .*not refreshed/.test(savedBanner.textContent) && /Key Vault/.test(savedBanner.textContent), "the saved snapshot is labeled and says how to read Purview");
   out(/\(saved\)/.test(t.el.textContent), "the snapshot status says (saved)");
+  // Suggestions from other sessions: a focus check is sent quietly, and a notice offers them.
+  t.apply({ connection: Object.assign({}, t.traits.connection, { source_access: { available: true } }) });
+  await click($('[data-tab="home"]') || $('[data-tab="connect"]'));
+  t.W.dispatchEvent(new t.W.Event("focus")); await t.settle();
+  out(t.sent.some((a) => a.action === "poll_reviews" && a.seq === undefined) && !/Sent to the notebook/.test(($("[data-status]") || {}).textContent || ""), "a tab switch or focus checks for suggestions without a pending status");
+  t.apply({ suggestions: Object.assign({}, t.traits.suggestions, { notice: { id: "n1", suggestions: 2, requests: 1, from: ["Test Agent"] } }) });
+  await t.settle();
+  const notice = $('[data-testid="review-notice"]');
+  out(!!notice && /2 new suggestions from Test Agent and 1 new review request/.test(notice.textContent), "the notice says what is new and from whom");
+  await click(notice.querySelector("[data-home-go]"));
+  out(t.traits.tab === "decide" && !$('[data-testid="review-notice"]') && t.sent.some((a) => a.action === "view" && a.queue === "suggestions"), "Show opens the Agent suggestions queue and the notice goes away");
   console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
   t.close(); process.exit(results.every(Boolean) && !errors.length ? 0 : 1);
 })().catch((e) => { console.log("HARNESS", e.stack); process.exit(1); });

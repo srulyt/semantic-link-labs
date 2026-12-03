@@ -180,6 +180,8 @@ def _file_lock(path: str, timeout: float = 30.0, stale_after: float = 120.0):
 
 
 SIDECAR_COLLECTIONS = ("source_objects", "relationships", "plans")
+# What other sessions (people and agents) add for review.
+REVIEW_TABLES = ("proposals", "comments")
 
 
 def merge_documents(stored: Dict[str, Any], state: MigrationState) -> Dict[str, Any]:
@@ -326,6 +328,18 @@ class StateStore:
             f"The {self.description} cannot read plan operations."
         )
 
+    @contextlib.contextmanager
+    def hold_maintenance(self):
+        """Defer background maintenance of the store while the tool works."""
+
+        yield
+
+    def review_versions(self, migration_id: str) -> Any:
+        """A cheap token that changes when proposals or comments are saved by any
+        session (no records are read), or None when the store cannot tell cheaply."""
+
+        return None
+
     def load_plan_operation_index(
         self, migration_id: str, plan_ids: List[str]
     ) -> List[Dict[str, Any]]:
@@ -365,6 +379,16 @@ class MemoryStateStore(StateStore):
     def load_collections(self, migration_id, names):
         document = self.documents.get(migration_id) or {}
         return {n: copy.deepcopy(document.get(n, [])) for n in names}
+
+    def review_versions(self, migration_id):
+        document = self.documents.get(migration_id) or {}
+        return tuple(
+            sorted(
+                (r["record_id"], r.get("revision"))
+                for name in REVIEW_TABLES
+                for r in document.get(name) or []
+            )
+        )
 
     def load_plan_operations(self, migration_id, plan_ids, op_ids=None):
         document = self.documents.get(migration_id) or {}
@@ -541,6 +565,11 @@ class JsonFileStateStore(StateStore):
         path = self._sidecar(self._path(_safe_id(migration_id)), f"v_{name}")
         self._write(path, rows, None)
         return path
+
+    def review_versions(self, migration_id):
+        # Proposals and comments are kept in the main document.
+        path = self._path(migration_id)
+        return self._signature(path) if os.path.exists(path) else None
 
     def _plan_file(self, migration_id: str, plan_id: str) -> str:
         """Each plan revision's rows are one file, written once with that revision."""
@@ -773,6 +802,18 @@ def _checkpoint_version(snapshot: Any) -> Optional[int]:
 # table is this many commits past its last one; that also keeps reads fast (5 s
 # with 60 commits to replay, 1.7 s after a checkpoint).
 CHECKPOINT_IN_BACKGROUND_AFTER = 25
+# A table is maintained at most this often (also when its checkpoint keeps failing).
+MAINTENANCE_MIN_SECONDS = 300
+# deltalake compaction rewrites only files smaller than this: the many tiny files of
+# single commits, not the large files an inventory writes.
+SMALL_FILE_BYTES = 8 * 1024 * 1024
+# Spark rewrites every file it compacts, so only tables up to this size are compacted
+# (in seconds); larger ones (an inventory's objects) are only checkpointed.
+COMPACT_MAX_BYTES = 64 * 1024 * 1024
+# Fabric's "fast optimize" skips bins of small files (seen: 40 single-row files left
+# as they were); it is turned off for the tool's own compaction.
+_FABRIC_FAST_OPTIMIZE = "spark.microsoft.delta.optimize.fast.enabled"
+_SPARK_OPTIMIZE_LOCK = threading.Lock()
 # Delta's own interval stays only as a safety net, far beyond that.
 CHECKPOINT_INTERVAL = 1000
 _TABLE_CONFIGURATION = {"delta.checkpointInterval": str(CHECKPOINT_INTERVAL)}
@@ -1097,6 +1138,13 @@ class LakehouseStateStore(StateStore):
         if table_version is not None:
             cache[key] = (table_version, (latest, full, version))
         return self._latest(list(full.values())), version
+
+    def review_versions(self, migration_id):
+        """The Delta versions of the proposals and comments tables (one log listing
+        each; no rows are read)."""
+
+        versions = tuple(self._version(self._path(n)) for n in REVIEW_TABLES)
+        return None if None in versions else versions
 
     def load_plan_operation_index(self, migration_id, plan_ids):
         if not plan_ids:
@@ -1470,22 +1518,58 @@ class LakehouseStateStore(StateStore):
             with self._cache_lock:
                 self._benign_versions.setdefault(path, set()).update(versions)
 
+    @contextlib.contextmanager
+    def hold_maintenance(self):
+        """Defer background table maintenance while the tool works (an inventory, a
+        plan, any widget action): it competes with the work's own Delta writes for
+        Spark (seen in Fabric: a 1 s write took up to 8.6 s during a compaction).
+        What came due runs when the last hold ends."""
+
+        self._cache()
+        with self._cache_lock:
+            self._holds = getattr(self, "_holds", 0) + 1
+        try:
+            yield
+        finally:
+            with self._cache_lock:
+                self._holds -= 1
+                due = (
+                    list(getattr(self, "_deferred", {}).items())
+                    if self._holds == 0
+                    else []
+                )
+                if self._holds == 0:
+                    self._deferred = {}
+            for path, spark in due:
+                self._maintain_in_background(spark, path)
+
     def _maintain_in_background(self, spark: Any, path: str) -> None:
         """Compact the table's small files and write its checkpoint on one background
-        worker (once at a time per table): each commit adds a file, and reads slow
-        down as they pile up (seen in Fabric: 25 s for 141 files of a few rows)."""
+        worker (once at a time per table, at most every few minutes): each commit adds
+        a file, and reads slow down as they pile up (seen in Fabric: 25 s for 141 files
+        of a few rows). Only files under SMALL_FILE_BYTES are rewritten, so the large
+        files of an inventory are left alone."""
 
         self._cache()
         with self._cache_lock:
             busy = getattr(self, "_checkpointing", None)
             if busy is None:
                 busy = self._checkpointing = set()
+                self._maintained_at = {}
                 self._maintenance = concurrent.futures.ThreadPoolExecutor(
                     1, thread_name_prefix="p2f-state-maintenance"
                 )
-            if path in busy:
+            if getattr(self, "_holds", 0) > 0:
+                self._deferred = getattr(self, "_deferred", {})
+                self._deferred[path] = spark
+                return
+            if path in busy or (
+                time.monotonic() - self._maintained_at.get(path, -1e9)
+                < MAINTENANCE_MIN_SECONDS
+            ):
                 return
             busy.add(path)
+            self._maintained_at[path] = time.monotonic()
 
         def maintain():
             try:
@@ -1498,16 +1582,27 @@ class LakehouseStateStore(StateStore):
                         # left to Spark; deltalake does not rewrite them.
                         return
                     since = table.version()
-                    table.optimize.compact()
+                    table.optimize.compact(target_size=SMALL_FILE_BYTES)
                     table = DeltaTable(path, storage_options=self._storage_options())
                     self._benign(path, table.history(10), since)
                     table.create_checkpoint()
                 else:
                     from delta.tables import DeltaTable
 
-                    since = int(self._jvm_snapshot(spark, path).version())
+                    snapshot = self._jvm_snapshot(spark, path)
+                    since = int(snapshot.version())
                     table = DeltaTable.forPath(spark, path)
-                    table.optimize().executeCompaction()
+                    if int(snapshot.sizeInBytes()) <= COMPACT_MAX_BYTES:
+                        with _SPARK_OPTIMIZE_LOCK:
+                            previous = spark.conf.get(_FABRIC_FAST_OPTIMIZE, None)
+                            spark.conf.set(_FABRIC_FAST_OPTIMIZE, "false")
+                            try:
+                                table.optimize().executeCompaction()
+                            finally:
+                                if previous is None:
+                                    spark.conf.unset(_FABRIC_FAST_OPTIMIZE)
+                                else:
+                                    spark.conf.set(_FABRIC_FAST_OPTIMIZE, previous)
                     history = [
                         r.asDict()
                         for r in table.history(10)

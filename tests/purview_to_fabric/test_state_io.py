@@ -193,6 +193,7 @@ class _FakeJvmSpark:
         self.tables = tables  # path -> (version, {property: value})
         self.checkpoints = checkpoints or {}  # path -> last checkpoint version
         self.checkpointed = []
+        self.sizes = {}
         self.statements = []
         outer = self
 
@@ -202,6 +203,9 @@ class _FakeJvmSpark:
 
             def version(self):
                 return outer.tables.get(self.path, (-1, {}))[0]
+
+            def sizeInBytes(self):
+                return outer.sizes.get(self.path, 1000)
 
             def logSegment(self):
                 version = outer.checkpoints.get(self.path, -1)
@@ -239,6 +243,12 @@ class _FakeJvmSpark:
             scala=SimpleNamespace(Option=SimpleNamespace(empty=lambda: None)),
         )
         self._jsparkSession = None
+        self.settings = {}
+        self.conf = SimpleNamespace(
+            get=lambda k, d=None: self.settings.get(k, d),
+            set=lambda k, v: self.settings.__setitem__(k, v),
+            unset=lambda k: self.settings.pop(k, None),
+        )
 
     def sql(self, text):
         self.statements.append(text)
@@ -301,15 +311,35 @@ def test_tables_far_past_their_checkpoint_are_maintained_in_the_background(
     monkeypatch.setitem(sys.modules, "delta.tables", delta.tables)
 
     spark = _FakeJvmSpark(
-        {"busy": (45, {}), "fresh": (20, {})}, checkpoints={"busy": 10, "fresh": 0}
+        {"busy": (45, {}), "fresh": (20, {}), "objects": (60, {}), "held": (60, {})},
+        checkpoints={"busy": 10, "fresh": 0, "objects": 0, "held": 0},
+    )
+    spark.sizes["objects"] = 500 * 1024 * 1024
+    fast = "spark.microsoft.delta.optimize.fast.enabled"
+    spark.settings[fast] = "true"
+    seen = []
+    FakeDeltaTable.optimize = lambda self: SimpleNamespace(
+        executeCompaction=lambda: (
+            compacted.append(self.path),
+            seen.append(spark.settings.get(fast)),
+        )
     )
     store = object.__new__(LakehouseStateStore)
     store._after_spark_append(spark, "decisions", "fresh", [])
     store._after_spark_append(spark, "decisions", "busy", [])
-    store._after_spark_append(spark, "decisions", "busy", [])
+    store._after_spark_append(spark, "decisions", "busy", [])  # at most every 5 min
+    store._after_spark_append(spark, "source_objects", "objects", [])
+    with store.hold_maintenance():
+        store._after_spark_append(spark, "events", "held", [])
+        store._maintenance.shutdown(wait=True)
+        assert "held" not in spark.checkpointed  # deferred while the tool works
+        store._maintenance = concurrent.futures.ThreadPoolExecutor(1)
     store._maintenance.shutdown(wait=True)
-    assert spark.checkpointed in (["busy"], ["busy", "busy"])
-    assert "fresh" not in spark.checkpointed and "busy" in compacted
+    assert sorted(spark.checkpointed) == ["busy", "held", "objects"]
+    # Fabric's fast optimize is off while compacting and restored after; large
+    # tables (an inventory's objects) are only checkpointed.
+    assert sorted(compacted) == ["busy", "held"] and seen == ["false", "false"]
+    assert spark.settings[fast] == "true"
     assert store._benign_versions["busy"] == {46}
 
 

@@ -2650,3 +2650,23 @@ class MigrationSession:
             self.read_cache.invalidate(
                 targets | _ids_in([op.get("destination") for op in operations])
             )
+
+
+def _holding_maintenance(method: Callable) -> Callable:
+    """Run a long step with the store's background maintenance deferred until it ends."""
+
+    import functools
+
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        hold = getattr(self.store, "hold_maintenance", None)
+        with hold() if callable(hold) else contextlib.nullcontext():
+            return method(self, *args, **kwargs)
+
+    return run
+
+
+for _name in ("connect", "inventory", "plan", "execute"):
+    setattr(
+        MigrationSession, _name, _holding_maintenance(getattr(MigrationSession, _name))
+    )
