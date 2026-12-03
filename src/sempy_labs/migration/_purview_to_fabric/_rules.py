@@ -282,6 +282,8 @@ def covered_by(
             by_rule = ((record or {}).get("provenance") or {}).get("rule") or {}
             if record is not None and by_rule.get("id") != rule["id"]:
                 exceptions += 1
+                # The operation keeps its own value; the rule no longer covers it.
+                row.setdefault("rule_exceptions", []).append(rule["name"])
                 continue
             if record is not None:
                 covers += 1

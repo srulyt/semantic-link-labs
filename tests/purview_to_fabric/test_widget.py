@@ -620,6 +620,7 @@ def _run_draw_status(state):
         "const I = { info: '', alert: '' };\n"
         "const slot = { innerHTML: '' };\n"
         "const $ = () => slot;\n"
+        "const markState = () => {};\n"
         + consts
         + clock
         + "\n"

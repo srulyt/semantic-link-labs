@@ -880,3 +880,74 @@ def test_after_saving_a_rule_decide_lists_what_it_covers_in_every_queue():
         }
     )
     assert widget.decide["rows_total"] >= 1
+
+
+def test_overriding_a_rule_makes_an_exception_and_removing_the_rule_ends_its_list():
+    controller, widget, session, _ = _controller()
+    group = _group_with(controller, widget, "connection")
+    scope = {"group": group["key"], "count": group["count"], "digest": group["digest"]}
+    controller.handle(
+        {
+            "action": "rule_preview",
+            "scope": scope,
+            "name": "Conn rule",
+            "rule_action": {
+                "intent": "input",
+                "aspect": "connection",
+                "value": "88888888-0000-0000-0000-000000000001",
+            },
+        }
+    )
+    preview = widget.decide["rule_preview"]
+    controller.handle(
+        {"action": "rule_save", "count": preview["count"], "digest": preview["digest"]}
+    )
+    op = next(r for r in controller.rows if "Conn rule" in (r.get("rules") or []))
+    controller.handle({"action": "detail", "op_id": op["op_id"]})
+    # A valid connection of its own: an exception, shown on the operation.
+    controller.handle(
+        {
+            "action": "decide",
+            "subject": op["op_id"],
+            "aspect": "connection",
+            "value": "88888888-0000-0000-0000-000000000002",
+            "seq": 7,
+        }
+    )
+    assert widget.done == {"seq": 7, "action": "decide", "ok": True}
+    shown = widget.detail["operation"]
+    assert not shown.get("rule") and shown["rule_exceptions"] == ["Conn rule"]
+    assert "rule 'Conn rule' no longer covers it" in widget.status["message"]
+    assert widget.decide["rules"][0]["exceptions"] == 1
+    # A connection that cannot be used is recorded, and the status says it blocks the work.
+    controller.handle(
+        {
+            "action": "decide",
+            "subject": op["op_id"],
+            "aspect": "connection",
+            "value": "88888888-0000-0000-0000-000000000009",
+        }
+    )
+    assert widget.status["kind"] == "warning"
+    assert "It is blocked: Connection 88888888" in widget.status["message"]
+    # Removing the rule ends the 'Covered by rule' list.
+    assert widget.decide["params"].get("rule") == "Conn rule"
+    controller.handle(
+        {"action": "rule_remove", "rule_id": widget.decide["rules"][0]["id"], "seq": 8}
+    )
+    assert widget.decide["rules"] == [] and not widget.decide["params"].get("rule")
+    assert widget.decide["params"]["queue"] == "needs"
+    assert widget.done["seq"] == 8 and widget.done["ok"]
+
+
+def test_a_failed_request_is_reported_as_done_with_an_error():
+    controller, widget, *_ = _controller()
+    controller.handle(
+        {
+            "action": "bulk",
+            "op": "exclude",
+            "selection": {"op_ids": [controller.rows[0]["op_id"]]},
+            "seq": 3,
+        }
+    )
+    assert widget.done == {"seq": 3, "action": "bulk", "ok": False}

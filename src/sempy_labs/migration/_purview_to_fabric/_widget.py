@@ -300,7 +300,8 @@ function render({ model, el }) {
     // session left a click with no visible effect).
     const dispatch = (action, payload = {}) => {
         s.pending = { action, at: Date.now() };
-        model.set("pending_action", { action, ...payload });
+        s.seq = Number(model.get("run") || 0) + 1;
+        model.set("pending_action", { action, ...payload, seq: s.seq });
         model.set("run", Number(model.get("run") || 0) + 1);
         model.save_changes();
         if (typeof drawStatus === "function") drawStatus();
@@ -785,7 +786,7 @@ function render({ model, el }) {
     function itemRows() {
         const v = view("items");
         const rows = (v.rows || []).map((o) => {
-            const flags = [o.rule ? `<span class="slls-p2f-pill" data-testid="rule-badge">rule: ${esc((o.rules || [o.rule]).join(", "))}</span>` : "", o.changed ? pill(o.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : "", o.review && o.review.status ? pill(REVIEW_LABEL[o.review.status] || o.review.status) : "", o.resurfaced ? pill("changed since hidden", "warn") : "", o.suggested ? `<span class="slls-p2f-badge" title="Open agent suggestions">${I.sync}${esc(o.suggested)}</span>` : "", o.drifted ? pill("changed in Fabric", "warn") : "", approvalPill(o)].join(" ");
+            const flags = [o.rule ? `<span class="slls-p2f-pill" data-testid="rule-badge">rule: ${esc((o.rules || [o.rule]).join(", "))}</span>` : "", (o.rule_exceptions || []).length ? `<span class="slls-p2f-pill warn" data-testid="rule-exception">own value, not rule: ${esc(o.rule_exceptions.join(", "))}</span>` : "", o.changed ? pill(o.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : "", o.review && o.review.status ? pill(REVIEW_LABEL[o.review.status] || o.review.status) : "", o.resurfaced ? pill("changed since hidden", "warn") : "", o.suggested ? `<span class="slls-p2f-badge" title="Open agent suggestions">${I.sync}${esc(o.suggested)}</span>` : "", o.drifted ? pill("changed in Fabric", "warn") : "", approvalPill(o)].join(" ");
             return `<tr class="${s.detailOp === o.op_id ? "sel" : ""}"><td><input type="checkbox" data-item-pick="${esc(o.op_id)}" ${(s.pick || {})[o.op_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)}"></td>
                 <td><button class="slls-p2f-link" data-detail="${esc(o.op_id)}">${esc(o.title)}</button><div class="slls-p2f-muted slls-p2f-mono">${esc(o.source_qn || o.destination_label)}</div></td>
                 <td>${pill(label(o.status), OP_STATUS_CLASS[o.status])} ${flags}</td><td>${o.wave ? esc(o.wave) : ""}${o.priority ? ` ${pill(o.priority, PRIORITY_CLASS[o.priority] || "")}` : ""}</td></tr>`;
@@ -843,7 +844,7 @@ function render({ model, el }) {
         const notes = [...(op.blockers || []).map((b) => `<div class="slls-p2f-note bad">${esc(b)}</div>`), ...(op.warnings || []).map((w) => `<div class="slls-p2f-note">${esc(w)}</div>`), ...(op.irreversible || []).map((w) => `<div class="slls-p2f-note warn">${esc(w)}</div>`)].join("");
         const sec = (title, html) => html ? `<div class="slls-p2f-dsec"><h4>${esc(title)}</h4>${html}</div>` : "";
         return `<aside class="slls-p2f-detail" aria-label="Operation details"><div class="slls-p2f-row"><strong style="margin-right:auto">${esc(op.title)}</strong><button class="slls-p2f-btn" data-detail-close>Close</button></div>
-            <div style="margin-top:6px">${pill(kindText(op.kind))} ${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${op.disposition ? pill(op.disposition, DISPOSITION_CLASS[op.disposition]) : ""} ${approvalPill(op)} ${op.rule ? pill(`covered by rule: ${op.rule}`) : ""} ${op.changed ? pill(op.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : ""}</div>${(op.inputs || []).some((i) => i.aspect === "connection") ? `<button class="slls-p2f-link" data-load-connections>List my connections</button>` : ""}
+            <div style="margin-top:6px">${pill(kindText(op.kind))} ${pill(label(op.status), OP_STATUS_CLASS[op.status])} ${op.disposition ? pill(op.disposition, DISPOSITION_CLASS[op.disposition]) : ""} ${approvalPill(op)} ${op.rule ? `<span class="slls-p2f-pill" data-testid="rule-badge">covered by rule: ${esc((op.rules || [op.rule]).join(", "))}</span>` : ""} ${(op.rule_exceptions || []).length ? `<span class="slls-p2f-pill warn" data-testid="rule-exception" title="Its own decision overrides the rule">own value, not rule: ${esc(op.rule_exceptions.join(", "))}</span>` : ""} ${op.changed ? pill(op.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : ""}</div>${(op.inputs || []).some((i) => i.aspect === "connection") ? `<button class="slls-p2f-link" data-load-connections>List my connections</button>` : ""}
             ${sec("Source \u2192 Fabric", `<div class="slls-p2f-diff"><div><div class="slls-p2f-muted">${esc(op.source || "Purview")}</div>${esc(op.source_label)}</div><div><div class="slls-p2f-muted">Fabric</div>${esc(op.destination_label)}<div><span class="slls-p2f-muted">${esc(fmt(op.before))}</span> \u2192 <strong>${esc(fmt(op.after))}</strong></div></div></div>`)}
             ${sec("Why", notes + (op.requires ? `<div class="slls-p2f-note">Requires: ${esc(op.requires)}</div>` : ""))}
             ${sec("Decide or edit", opControls(op) + landingControls(op))}
@@ -1106,7 +1107,20 @@ function render({ model, el }) {
             card(I.history, "Timeline", table(["When", "What", "Actor", "Detail"], timeline, "No activity yet.")) +
             card(I.history, "Snapshots", table(["Snapshot", "Started", "Status", "Actor", "Objects"], snaps, "No snapshots yet."));
     }
+    // data-state on [data-testid=status]: pending (sent), busy (running), done or error
+    // (the notebook finished request data-seq; data-done-seq is the last one finished).
+    function markState() {
+        const el = $("[data-status]");
+        if (!el) return;
+        const d = model.get("done") || {}, busy = !!model.get("busy");
+        const finished = s.seq && Number(d.seq) >= s.seq;
+        el.dataset.state = !s.seq ? "idle" : finished ? (d.ok ? "done" : "error") : busy ? "busy" : "pending";
+        el.dataset.seq = String(s.seq || 0);
+        el.dataset.doneSeq = String(d.seq || 0);
+        el.dataset.doneAction = d.action || "";
+    }
     function drawStatus() {
+        markState();
         const st = model.get("status") || {};
         const busy = !!model.get("busy");
         if (busy) s.pending = null;
@@ -1692,6 +1706,7 @@ function render({ model, el }) {
         setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
     model.on("change:decide", () => { s.pendingScope = null; });
+    model.on("change:done", () => { s.pending = null; drawStatus(); });
     model.on("change:form", () => {
         s.form = Object.assign({}, s.form, model.get("form") || {});
         connectPane.querySelectorAll("[data-form]").forEach((input) => { input.value = s.form[input.dataset.form] || ""; });
@@ -2814,6 +2829,7 @@ class MigrationController:
         for row in self.rows:
             row.pop("rule", None)
             row.pop("rules", None)
+            row.pop("rule_exceptions", None)
             keys = (self._ctx.ops.get(row["op_id"]) or {}).get("source_keys") or []
             marks = {changed[k] for k in keys if k in changed}
             row["changed"] = "new" if "new" in marks else ("changed" if marks else None)
@@ -2943,7 +2959,15 @@ class MigrationController:
     def rule_remove(self, data: Dict[str, Any]) -> None:
         from sempy_labs.migration._purview_to_fabric import _rules as rules
 
+        removed = next(
+            (r for r in getattr(self, "_rules", []) if r["id"] == data.get("rule_id")),
+            None,
+        )
         rules.remove_rule(self._require_session(), str(data.get("rule_id")))
+        if removed and self._view_params["groups"].get("rule") == removed["name"]:
+            # Its 'Covered by rule' list ends with it.
+            self._view_params["groups"] = {"queue": "needs", "offset": 0}
+            self._view_params["items"] = {"offset": 0}
         self._refresh_decisions()
         self._status(
             "Rule removed. The decisions it recorded stay; change them individually or with another rule.",
@@ -3390,6 +3414,25 @@ class MigrationController:
 
     # -- actions --------------------------------------------------------------
     def handle(self, data: Dict[str, Any]) -> None:
+        status_before = getattr(self.widget, "status", None)
+        failed = False
+        try:
+            failed = self._handle(data) is False
+        finally:
+            seq = (data or {}).get("seq")
+            if seq is not None:
+                status = getattr(self.widget, "status", None) or {}
+                failed = failed or (
+                    status is not status_before and status.get("kind") == "error"
+                )
+                # A stable signal that this request finished (tests and automation wait on it).
+                self.widget.done = {
+                    "seq": seq,
+                    "action": (data or {}).get("action"),
+                    "ok": not failed,
+                }
+
+    def _handle(self, data: Dict[str, Any]) -> Optional[bool]:
         action = (data or {}).get("action")
         handlers = {
             "connect": self.connect,
@@ -4013,15 +4056,31 @@ class MigrationController:
 
     def decide(self, data: Dict[str, Any]) -> None:
         session = self._require_session()
-        plan = session.decide(
-            str(data["subject"]), str(data["aspect"]), data.get("value")
-        )
+        subject = str(data["subject"])
+        before = next((r for r in self.rows if r["op_id"] == subject), None)
+        ruled = list((before or {}).get("rules") or [])
+        plan = session.decide(subject, str(data["aspect"]), data.get("value"))
         self._publish_plan(plan)
-        if str(data["subject"]).startswith("undo|"):
+        if subject.startswith("undo|"):
             self._publish_undo()
             self._status("Review recorded. Approve the undo plan to reverse anything.")
             return
-        self._status("Plan revised. Approvals of changed operations no longer apply.")
+        after = next((r for r in self.rows if r["op_id"] == subject), None)
+        message = "Plan revised. Approvals of changed operations no longer apply."
+        kind = "success"
+        if after is not None:
+            left = [n for n in ruled if n in (after.get("rule_exceptions") or [])]
+            if left:
+                message += (
+                    f" This operation now keeps its own value; rule "
+                    f"'{', '.join(left)}' no longer covers it."
+                )
+            if after.get("status") in ("blocked", "needs_decision") and after.get(
+                "blockers"
+            ):
+                message += f" It is {after['status'].replace('_', ' ')}: {after['blockers'][0]}"
+                kind = "warning"
+        self._status(message, kind)
 
     def approve(self, data: Dict[str, Any]) -> None:
         session = self._require_session()
@@ -4291,6 +4350,8 @@ def _widget_class():
             export = traitlets.Dict(default_value={}).tag(sync=True)
             pending_action = traitlets.Dict(default_value={}).tag(sync=True)
             run = traitlets.Int(0).tag(sync=True)
+            # The browser action the notebook finished last: {seq, action, ok}.
+            done = traitlets.Dict(default_value={}).tag(sync=True)
 
         _WIDGET_CLASS = type(
             "_PurviewToFabricWidget",

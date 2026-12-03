@@ -118,6 +118,14 @@ const live = require("./live.js");
   out($$('[data-testid="rule-covered"]').length >= 1 && $$('[data-testid="rule-chip"]').length >= 1, "groups show they are covered by a rule");
   if (!$("[data-sub-expand]")) await click($("[data-group-toggle]"));
   if (!$(".slls-p2f-items tr")) await click($("[data-sub-expand]"));
-  out($$('[data-testid="rule-badge"]').some((b) => /Into wave 7/.test(b.textContent)), "operations carry the rule badge");  console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
+  out($$('[data-testid="rule-badge"]').some((b) => /Into wave 7/.test(b.textContent)), "operations carry the rule badge");  // A stable "finished" signal: data-state goes pending -> done with the request's seq.
+  const statusEl = $('[data-testid="status"]');
+  await click($('[data-queue="ready"]'));
+  out(statusEl.dataset.state === "done" && statusEl.dataset.doneSeq === statusEl.dataset.seq, `status reports the request done (${statusEl.dataset.state} ${statusEl.dataset.seq}/${statusEl.dataset.doneSeq})`);
+  const raw = $('[data-queue="needs"]');
+  raw.dispatchEvent(new t.W.MouseEvent("click", { bubbles: true }));
+  out(statusEl.dataset.state === "pending" && Number(statusEl.dataset.seq) > Number(statusEl.dataset.doneSeq), "and pending until the notebook answers");
+  await t.settle();
+  out(statusEl.dataset.state === "done", "then done");  console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
   t.close(); process.exit(results.every(Boolean) && !errors.length ? 0 : 1);
 })().catch((e) => { console.log("HARNESS", e.stack); process.exit(1); });
