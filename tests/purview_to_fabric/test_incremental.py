@@ -1,0 +1,292 @@
+"""Incremental re-planning equals a full re-plan for every kind of local change."""
+
+import json
+import os
+import shutil
+
+import pytest
+
+from sempy_labs.migration._purview_to_fabric import _contract as contract
+from sempy_labs.migration._purview_to_fabric import _rules as rules
+from sempy_labs.migration._purview_to_fabric._proposals import (
+    PlanContext,
+    apply_direct,
+)
+from tests.purview_to_fabric import fakes
+
+
+def _session():
+    session, _ = fakes.make_session(fabric=fakes.FakeFabric(), fabric_assets=True)
+    session.connect()
+    session.inventory()
+    session.plan()
+    return session
+
+
+def _ops(plan):
+    return {op["op_id"]: op for op in plan["operations"]}
+
+
+def _same_as_full(session, patched, expect="incremental"):
+    """``patched`` (the plan a change returned) equals a full re-plan of the same state:
+    every operation and field, every fingerprint, the plan fingerprint and signature
+    (a full plan then saves no new revision) and the session's valid approvals."""
+
+    assert session.last_plan_mode == expect
+    full = session.plan()
+    assert session.last_plan_mode == "full"
+    assert contract.canonical_json(patched["operations"]) == contract.canonical_json(
+        full["operations"]
+    )
+    assert patched["fingerprint"] == full["fingerprint"]
+    assert patched["revision"] == full["revision"]
+    assert patched["approved_now"] == full["approved_now"]
+    return full
+
+
+def _first(session, **fields):
+    plan = session.plan()
+    return next(
+        op
+        for op in plan["operations"]
+        if all(op.get(k) == v for k, v in fields.items())
+    )
+
+
+def _direct(session, changes):
+    return apply_direct(session, changes, ctx=PlanContext(session, session._replan()))[
+        "plan"
+    ]
+
+
+def test_organization_changes_are_patched_like_a_full_plan():
+    session = _session()
+    op = _first(session, status="ready")["op_id"]
+    _same_as_full(session, session.assign([op], actor="ren@contoso.com"))
+    _same_as_full(session, session.set_wave([op], "Wave 1"))
+    _same_as_full(session, session.set_priority([op], "high", rationale="Board report"))
+    asset = _first(session, op_id=op)["source_keys"][0]
+    _same_as_full(session, session.set_priority([asset], "critical"))
+    _same_as_full(session, session.assign([op], actor=None))
+
+
+def test_review_statuses_and_notes_are_patched_like_a_full_plan():
+    session = _session()
+    mirror = _first(session, kind="create_mirror")["op_id"]
+    needs = _first(session, status="needs_decision")["op_id"]
+    _same_as_full(
+        session, _direct(session, [{"intent": "note", "op_id": needs, "value": "Hi"}])
+    )
+    _same_as_full(
+        session,
+        _direct(
+            session,
+            [{"intent": "review", "op_id": needs, "value": {"status": "acknowledged"}}],
+        ),
+    )
+    deferred = _same_as_full(
+        session,
+        _direct(
+            session,
+            [
+                {
+                    "intent": "review",
+                    "op_id": mirror,
+                    "value": {"status": "deferred", "until": "Wave 2"},
+                }
+            ],
+        ),
+    )
+    # The deferral holds the work that waits for it, exactly as a full plan does.
+    assert not _ops(deferred)[mirror]["included"]
+    assert any(
+        mirror in op["depends_on"] and op["status"] == "deferred"
+        for op in deferred["operations"]
+    )
+    _same_as_full(
+        session,
+        _direct(session, [{"intent": "review", "op_id": mirror, "value": None}]),
+    )
+    _same_as_full(
+        session,
+        _direct(
+            session,
+            [
+                {
+                    "intent": "review",
+                    "op_id": mirror,
+                    "value": {"status": "excluded", "reason": "Out of scope"},
+                }
+            ],
+        ),
+    )
+
+
+def test_every_include_change_equals_a_full_plan():
+    session = _session()
+    modes = set()
+    for op in list(session.plan()["operations"]):
+        for value in (not op["included"], op["included"]):
+            patched = session.decide(op["op_id"], "include", value)
+            modes.add(session.last_plan_mode)
+            _same_as_full(session, patched, expect=session.last_plan_mode)
+    assert "incremental" in modes
+
+
+def test_every_wave_and_assignment_equals_a_full_plan():
+    session = _session()
+    for op in list(session.plan()["operations"]):
+        _same_as_full(session, session.set_wave([op["op_id"]], "W"))
+        _same_as_full(session, session.assign([op["op_id"]], actor="ren@contoso.com"))
+
+
+def test_a_rule_is_patched_like_a_full_plan():
+    session = _session()
+    plan = session.plan()
+    ctx = PlanContext(session, plan)
+    rows = rules.rows_for(session, plan, ctx)
+    kind = _first(session, status="ready")["kind"]
+    rule = rules.normalize_rule(
+        {
+            "name": "Ready work in Wave 1",
+            "criteria": {"kind": kind},
+            "action": {"intent": "wave", "value": "Wave 1"},
+        }
+    )
+    result = rules.apply_rule(session, rows, rule, ctx)
+    assert result["recorded"] >= 1
+    _same_as_full(session, result["plan"])
+    plan = session.plan()
+    ctx = PlanContext(session, plan)
+    rule = rules.normalize_rule(
+        {
+            "name": "Defer mirrors",
+            "criteria": {"kind": "create_mirror"},
+            "action": {"intent": "review", "value": {"status": "deferred"}},
+        }
+    )
+    result = rules.apply_rule(session, rules.rows_for(session, plan, ctx), rule, ctx)
+    assert result["recorded"] >= 1
+    _same_as_full(session, result["plan"])
+
+
+def test_only_the_changed_operations_lose_their_approval():
+    session = _session()
+    approval = session.approve()
+    approved = set(approval["operations"])
+    assert len(approved) >= 2
+    op = sorted(approved)[0]
+    plan = _same_as_full(session, session.set_wave([op], "Wave 9"))
+    ops = _ops(plan)
+    # An approval holds while the operation's fingerprint is the approved one.
+    valid = {o for o, f in plan["approved_now"].items() if ops[o]["fingerprint"] == f}
+    assert valid == approved - {op}
+
+
+def test_changes_that_are_not_local_plan_in_full():
+    session = _session()
+    needs = _first(session, kind="create_domain")["op_id"]
+    # A value another planning step reads.
+    _same_as_full(session, session.decide(needs, "value", "Renamed"), expect="full")
+    # An include on an operation whose 'included' other planning reads.
+    cache = session._plan_cache
+    for op_id in cache.planner.included_read:
+        _same_as_full(session, session.decide(op_id, "include", False), expect="full")
+    # An outcome recorded by another session changes what planning reads.
+    session.approve()
+    session.execute(max_ops=1)
+    task = session.state.records("tasks")[0]
+    session.state.update("tasks", task["record_id"], status="failed")
+    ready = _first(session, status="ready")["op_id"]
+    session.state.update("tasks", task["record_id"], status="applied")
+    patched = session.decide(ready, "wave", "W2")
+    assert "tasks" in session.last_plan_reason
+    _same_as_full(session, patched, expect="full")
+
+
+def test_a_conflict_appearing_plans_in_full():
+    session = _session()
+    op = _first(session, status="ready")["op_id"]
+    session.set_wave([op], "A")
+    record = session.state.records("decisions")[-1]
+    # Another session's change from the same earlier state: a conflict.
+    sibling = dict(record, record_id="other", decision_id="other")
+    sibling["destination"] = {"value": "B"}
+    session.state.put("decisions", sibling)
+    _same_as_full(session, session.set_priority([op], "low"), expect="full")
+    assert "Conflicting changes" in " ".join(
+        _first(session, op_id=op)["blockers"] + _first(session, op_id=op)["warnings"]
+    )
+
+
+def test_assigning_reuses_the_current_plan():
+    session = _session()
+    op = _first(session, status="ready")["op_id"]
+    calls = []
+    original = session.plan
+    session.plan = lambda *a, **k: calls.append(1) or original(*a, **k)
+    session.assign([op], actor="ren@contoso.com")
+    session.set_wave([op], "W")
+    session.set_priority([op], "low")
+    assert calls == [] and session.last_plan_mode == "incremental"
+
+
+# The real 131k-object state (optional): P2F_REAL_STATE=<folder of a JSON state store>.
+@pytest.mark.skipif(
+    not os.environ.get("P2F_REAL_STATE"), reason="set P2F_REAL_STATE to run"
+)
+def test_incremental_equals_full_on_a_real_estate(tmp_path):
+    from sempy_labs.migration._purview_to_fabric._state import JsonFileStateStore
+
+    source = os.environ["P2F_REAL_STATE"]
+    for name in os.listdir(source):
+        shutil.copy(os.path.join(source, name), tmp_path)
+    migration_id = next(
+        n[:-5]
+        for n in os.listdir(tmp_path)
+        if n.count(".") == 1 and n.endswith(".json")
+    )
+    with open(os.path.join(tmp_path, f"{migration_id}.json"), encoding="utf-8") as f:
+        migration = json.load(f)["migration"][0]
+    fabric = fakes.FakeFabric()
+    fabric._tenant = migration["tenant_id"]
+    session, _ = fakes.make_session(
+        store=JsonFileStateStore(str(tmp_path)),
+        fabric=fabric,
+        token=fakes.FakeTokenProvider(tenant=migration["tenant_id"]),
+        migration_id=migration_id,
+    )
+    session.purview_account = migration["source"]["purview_account"]
+    assert not session.connect().get("blocked")
+    plan = session.plan()
+    shortcut = next(o for o in plan["operations"] if o["kind"] == "create_shortcut")
+    mirror = next(o for o in plan["operations"] if o["kind"] == "create_mirror")
+    _same_as_full(session, session.assign([shortcut["op_id"]], actor="ren@x.com"))
+    _same_as_full(session, session.set_wave([shortcut["op_id"]], "Wave 1"))
+    _same_as_full(session, session.set_priority([shortcut["op_id"]], "high"))
+    for value in (
+        {"status": "acknowledged"},
+        {"status": "deferred", "until": "Wave 2"},
+        None,
+        {"status": "excluded", "reason": "Out of scope"},
+        None,
+    ):
+        _same_as_full(
+            session,
+            _direct(
+                session,
+                [{"intent": "review", "op_id": mirror["op_id"], "value": value}],
+            ),
+        )
+    _same_as_full(session, session.decide(shortcut["op_id"], "include", False))
+    plan = session.plan()
+    ctx = PlanContext(session, plan)
+    rule = rules.normalize_rule(
+        {
+            "name": "Shortcuts in Wave 2",
+            "criteria": {"kind": "create_shortcut"},
+            "action": {"intent": "wave", "value": "Wave 2"},
+        }
+    )
+    result = rules.apply_rule(session, rules.rows_for(session, plan, ctx), rule, ctx)
+    _same_as_full(session, result["plan"])

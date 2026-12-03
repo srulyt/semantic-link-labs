@@ -549,6 +549,14 @@ def _decisions_of(change: Dict[str, Any]) -> List[Tuple[str, str, Any]]:
     ]
 
 
+def _current_plan(session: Any) -> Dict[str, Any]:
+    """The current plan, patched from the last full plan when nothing that needs
+    a full plan changed (see _incremental.py)."""
+
+    replan = getattr(session, "_replan", None)
+    return replan() if callable(replan) else session.plan()
+
+
 def _author(session: Any) -> Tuple[Optional[str], Dict[str, Any]]:
     identity = session._actor_identity()
     return identity.get("name"), {
@@ -601,7 +609,7 @@ def apply_direct(
 ) -> Dict[str, Any]:
     """Record intents as decisions at once (direct mode); all or nothing."""
 
-    ctx = ctx or PlanContext(session, session.plan())
+    ctx = ctx or PlanContext(session, _current_plan(session))
     valid, reasons = check_changes(changes, ctx)
     for index, change in enumerate(changes):
         if isinstance(change, dict) and change.get("intent") == "rule":
@@ -632,7 +640,7 @@ def apply_direct(
     plan = (
         session.decide_many(decisions, reason=rationale)
         if decisions
-        else (_save(session, "The notes") or session.plan())
+        else (_save(session, "The notes") or _current_plan(session))
     )
     session._event("changes_recorded", {"changes": len(valid), "rationale": rationale})
     _save(session, "The change record")
@@ -671,7 +679,7 @@ def propose(
         rationale = _text(rationale, "The rationale")
     except _Invalid as exc:
         raise ProposalError(str(exc), []) from None
-    ctx = ctx or PlanContext(session, session.plan())
+    ctx = ctx or PlanContext(session, _current_plan(session))
     valid, reasons = check_changes(changes, ctx)
     if reasons and (strict or not valid):
         raise ProposalError(
@@ -872,7 +880,7 @@ def accept_changes(
     """
 
     state = _refresh(session)
-    ctx = PlanContext(session, session.plan())
+    ctx = PlanContext(session, _current_plan(session))
     found, not_accepted = _selection(state, selection)
     actor, _ = _author(session)
     decisions: List[Tuple[str, str, Any]] = []

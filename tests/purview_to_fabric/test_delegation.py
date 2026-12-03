@@ -304,10 +304,11 @@ def test_concurrent_changes_from_the_same_state_wait_for_reconciliation():
     ren, _ = _ren(store, fabric)
     adi.decide(SALES, "value", "Sales A")
     # Ren's session read the state before Adi saved and cannot refresh it.
-    stale_load = store.load
+    stale_load, stale_collections = store.load, store.load_collections
     store.load = lambda migration_id: None
+    store.load_collections = lambda migration_id, names: {}
     ren.decide(SALES, "value", "Sales B")
-    store.load = stale_load
+    store.load, store.load_collections = stale_load, stale_collections
     adi.connect()
     op = _ops(adi)[SALES]
     assert op["status"] == "needs_decision"

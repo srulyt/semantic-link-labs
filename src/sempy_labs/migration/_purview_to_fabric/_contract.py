@@ -10,6 +10,7 @@ are carried through a read-modify-save cycle untouched (AC-42.4).
 import copy
 import hashlib
 import json
+import pickle
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -500,6 +501,18 @@ def make_comment(
 # ---------------------------------------------------------------------------
 # State document
 # ---------------------------------------------------------------------------
+
+
+def _copy(value: Any) -> Any:
+    """A deep copy of a state record; a pickle round trip copies JSON-like data the
+    same way as ``copy.deepcopy`` and is several times faster on a large plan."""
+
+    try:
+        return pickle.loads(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL))
+    except Exception:
+        return copy.deepcopy(value)
+
+
 class MigrationState:
     """In-memory view of one migration's state.
 
@@ -529,7 +542,7 @@ class MigrationState:
         record_id = record.get("record_id")
         if not record_id:
             raise ValueError("A state record needs a 'record_id'.")
-        record = copy.deepcopy(record)
+        record = _copy(record)
         current = self.collections[collection].get(record_id)
         if current is not None:
             if canonical_json(_comparable(current)) == canonical_json(
@@ -553,7 +566,7 @@ class MigrationState:
         current = self.collections[collection].get(record_id)
         if current is None:
             raise KeyError(f"No '{collection}' record '{record_id}'.")
-        record = copy.deepcopy(current)
+        record = _copy(current)
         record.update(changes)
         return self.put(collection, record)
 

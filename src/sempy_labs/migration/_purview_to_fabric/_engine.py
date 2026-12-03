@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from sempy_labs.migration._purview_to_fabric import _contract as contract
+from sempy_labs.migration._purview_to_fabric import _incremental as incremental
 from sempy_labs.migration._purview_to_fabric._coverage import (
     compute_coverage,
     normalize_type,
@@ -169,6 +170,11 @@ class MigrationSession:
         self.label_calls: List[float] = []
         self.persistence_error: Optional[str] = None
         self.source_available = True
+        # The last full plan, to patch after provably local decisions (_incremental.py).
+        self._plan_cache: Optional[incremental.PlanCache] = None
+        # "full" or "incremental": how the last plan was made (for tests and reports).
+        self.last_plan_mode: Optional[str] = None
+        self.last_plan_reason: Optional[str] = None
         # During an inventory, small scopes are saved together at most this often.
         self.inventory_save_seconds = 30.0
         self._last_inventory_save = 0.0
@@ -208,6 +214,8 @@ class MigrationSession:
 
         self.blocked_reason = None
         self.persistence_error = None
+        # A new connection plans in full first (the cache holds the previous state).
+        self._plan_cache = None
         fabric_tenant = self.fabric.tenant_id()
         actor = self.fabric.actor() or {}
         workspace_problem = None
@@ -1035,9 +1043,10 @@ class MigrationSession:
         stage("Matching assets to Fabric items")
         matches = self.matches()
         stage("Planning operations and reading the destination")
-        built = Planner(
+        planner = Planner(
             state, snapshot["snapshot_id"], self._planning_fabric, matches
-        ).build()
+        )
+        built = planner.build()
         # Superseding generations read their own decisions; re-plan until the
         # mapping from base operation to generation is stable.
         aliases: Dict[str, str] = {}
@@ -1050,13 +1059,85 @@ class MigrationSession:
             if found == aliases:
                 break
             aliases = found
-            built = Planner(
+            planner = Planner(
                 state, snapshot["snapshot_id"], self._planning_fabric, matches, aliases
-            ).build()
+            )
+            built = planner.build()
         stage("Checking permissions and changes in Fabric")
         self._annotate_permissions(built["operations"])
         self._block_source_dependent(state, snapshot, built["operations"])
-        self._annotate_drift(state, built["operations"])
+        presence: Dict[str, Optional[bool]] = {}
+        self._annotate_drift(state, built["operations"], record=presence)
+        self._plan_cache = None
+        try:
+            self._plan_cache = incremental.PlanCache(
+                planner,
+                built["operations"],
+                built["deferred"],
+                matches,
+                aliases,
+                presence,
+                state,
+                snapshot["snapshot_id"],
+            )
+        except Exception:
+            # Incremental re-planning is an optimization; without it every change plans in full.
+            self._plan_cache = None
+        self.last_plan_mode = "full"
+        self.last_plan_reason = "a full plan was requested"
+        return self._finish_plan(
+            state,
+            snapshot,
+            built["operations"],
+            built["fingerprint"],
+            built["deferred"],
+            matches,
+            stage,
+        )
+
+    def _replan(self) -> Dict[str, Any]:
+        """The plan after recorded decisions: patched from the last full plan when every
+        change is provably local (see _incremental.py), otherwise planned in full."""
+
+        cache = getattr(self, "_plan_cache", None)
+        state = self._require_connected()
+        snapshot = state.latest_snapshot()
+        if cache is None or snapshot is None:
+            return self.plan()
+
+        def post_steps(operations, presence):
+            self._annotate_permissions(operations)
+            self._block_source_dependent(state, snapshot, operations)
+            self._annotate_drift(state, operations, cached=presence)
+
+        try:
+            operations, fingerprint = incremental.patch(cache, state, post_steps)
+        except incremental.NotLocal as exc:
+            plan = self.plan()
+            self.last_plan_reason = str(exc)
+            return plan
+        self.last_plan_mode = "incremental"
+        self.last_plan_reason = None
+        return self._finish_plan(
+            state,
+            snapshot,
+            operations,
+            fingerprint,
+            cache.deferred,
+            cache.matches,
+            lambda text: None,
+        )
+
+    def _finish_plan(
+        self, state, snapshot, operations, fingerprint, deferred, matches, stage
+    ) -> Dict[str, Any]:
+        """Save a changed plan as a new revision and return the plan."""
+
+        built = {
+            "operations": operations,
+            "fingerprint": fingerprint,
+            "deferred": deferred,
+        }
         latest = self.latest_plan()
         signature = contract.payload_hash(
             [
@@ -1123,9 +1204,13 @@ class MigrationSession:
             ),
         }
 
-    def _annotate_drift(self, state, operations) -> None:
+    def _annotate_drift(self, state, operations, record=None, cached=None) -> None:
         """Applied work is re-read in Fabric on every plan; a change made outside the
-        tool since is reported on the operation and kept, never rewritten (AC-31.3)."""
+        tool since is reported on the operation and kept, never rewritten (AC-31.3).
+
+        ``record`` collects each check's result; an incremental plan passes them back
+        as ``cached`` and needs a full plan for a check that was not made.
+        """
 
         applied = {
             t["task_id"]: t
@@ -1136,10 +1221,19 @@ class MigrationSession:
             task = applied.get(op["op_id"])
             if op["status"] in (NOOP, BLOCKED) or task is None:
                 continue
-            try:
-                present = effect_present(self._planning_fabric, task)
-            except Exception:
-                present = None
+            if cached is not None:
+                if op["op_id"] not in cached:
+                    raise incremental.NotLocal(
+                        "an applied operation needs a Fabric read"
+                    )
+                present = cached[op["op_id"]]
+            else:
+                try:
+                    present = effect_present(self._planning_fabric, task)
+                except Exception:
+                    present = None
+                if record is not None:
+                    record[op["op_id"]] = present
             if present is False:
                 op["drifted"] = True
                 op["warnings"].append(
@@ -1218,12 +1312,7 @@ class MigrationSession:
             )
         # Adopt others' recent decisions first, so these are based on the latest
         # known values and a true concurrent conflict is detectable.
-        try:
-            stored = self.store.load(state.migration["migration_id"])
-            if stored is not None:
-                state.merge_from(stored.to_document())
-        except Exception:
-            pass
+        self._adopt_recent(state)
         known = Decisions(state)
         identity = self._actor_identity()
         actor_id = (
@@ -1266,14 +1355,53 @@ class MigrationSession:
         # Before the first inventory there is nothing to plan (e.g. readiness evidence).
         if not replan or state.latest_snapshot() is None:
             return {}
-        return self.plan()
+        return self._replan()
+
+    # Collections other sessions change while this one works; the inventory, the plan
+    # revisions (large, and written only with a plan) and the append-only event log
+    # are not needed to record a decision.
+    _ADOPTED = tuple(
+        c
+        for c in contract.COLLECTIONS
+        if c not in ("source_objects", "relationships", "plans", "events")
+    )
+
+    def _adopt_recent(self, state: contract.MigrationState) -> None:
+        """Adopt other sessions' recent decisions, tasks and reviews before recording.
+
+        Reads only the small collections. A new inventory saved by another session
+        needs its source objects, so the whole state is read then.
+        """
+
+        migration_id = state.migration["migration_id"]
+        try:
+            recent = self.store.load_collections(migration_id, list(self._ADOPTED))
+            known = {s["snapshot_id"] for s in state.records("snapshots")}
+            if any(
+                s.get("snapshot_id") not in known for s in recent.get("snapshots") or []
+            ):
+                stored = self.store.load(migration_id)
+                recent = stored.to_document() if stored is not None else {}
+            if recent:
+                state.merge_from(recent)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # FR-44, FR-52, FR-53 Assignment, priorities and waves
     # ------------------------------------------------------------------
+    def _current_operations(self) -> List[Dict[str, Any]]:
+        """The operations of the current plan, without planning again when the last
+        plan still describes this inventory and these tasks."""
+
+        cache = getattr(self, "_plan_cache", None)
+        state = self._require_connected()
+        if cache is not None and cache.valid_for(state):
+            return cache.operations()
+        return self.plan()["operations"]
+
     def _bases(self, op_ids: Iterable[str]) -> List[str]:
-        plan = self.plan()
-        by_id = {op["op_id"]: op for op in plan["operations"]}
+        by_id = {op["op_id"]: op for op in self._current_operations()}
         return [
             (by_id.get(op_id) or {}).get("base_op") or split_generation(op_id)[0]
             for op_id in op_ids
@@ -1490,8 +1618,7 @@ class MigrationSession:
             if level
             else None
         )
-        plan = self.plan()
-        by_id = {op["op_id"]: op for op in plan["operations"]}
+        by_id = {op["op_id"]: op for op in self._current_operations()}
         entries = [
             ((by_id[s].get("base_op") or s) if s in by_id else s, "priority", value)
             for s in subjects

@@ -191,6 +191,25 @@ def _tag_key(name: str) -> str:
     return re.sub(r"[\s_\-]+", "", str(name).casefold())
 
 
+def set_fingerprint(op: Dict[str, Any]) -> None:
+    """The approval fingerprint: the core fingerprint plus organization."""
+
+    organization = organization_of(op)
+    # Assignment, wave and priority changes need a fresh approval (AC-44.3,
+    # AC-52.5, AC-53.5) but never make applied work look superseded.
+    op["fingerprint"] = (
+        contract.payload_hash(
+            {"core": op["core_fingerprint"], "organization": organization}
+        )
+        if organization
+        else op["core_fingerprint"]
+    )
+
+
+def plan_fingerprint(ops: List[Dict[str, Any]]) -> str:
+    return contract.payload_hash([op["fingerprint"] for op in ops if op["included"]])
+
+
 def fingerprint(op: Dict[str, Any]) -> str:
     return contract.payload_hash(
         {
@@ -358,6 +377,12 @@ class Planner:
         }
         self.ops: List[Dict[str, Any]] = []
         self.deferred: Dict[str, Dict[str, Any]] = {}
+        # For incremental re-planning (_incremental.py): each operation's 'included'
+        # before its include decision applied, the operations whose 'included' other
+        # planning reads, and every operation's state before dependency propagation.
+        self.include_defaults: Dict[str, bool] = {}
+        self.included_read: set = set()
+        self.pre_propagation: Dict[str, Tuple[str, List[str], List[str], bool]] = {}
         self._reads: Dict[str, Any] = {}
         self.tasks = {t["task_id"]: t for t in state.records("tasks")}
         # Generations of each operation: the original, then superseding ones.
@@ -414,6 +439,7 @@ class Planner:
         entry["count"] += count
 
     def _apply_edits(self, op: Dict[str, Any]) -> None:
+        self.include_defaults.setdefault(op["op_id"], op["included"])
         include = self.decisions.get(op["op_id"], "include")
         if include is False:
             op["included"] = False
@@ -464,25 +490,46 @@ class Planner:
         self._plan_deferred()
         self._supersede()
         self._apply_organization()
+        self.pre_propagation = {
+            op["op_id"]: (
+                op["status"],
+                list(op["blockers"]),
+                list(op["warnings"]),
+                op["included"],
+            )
+            for op in self.ops
+        }
         self._propagate_dependencies()
         for op in self.ops:
             op["core_fingerprint"] = fingerprint(op)
-            organization = organization_of(op)
-            # Assignment, wave and priority changes need a fresh approval (AC-44.3,
-            # AC-52.5, AC-53.5) but never make applied work look superseded.
-            op["fingerprint"] = (
-                contract.payload_hash(
-                    {"core": op["core_fingerprint"], "organization": organization}
-                )
-                if organization
-                else op["core_fingerprint"]
-            )
-        included = [op["fingerprint"] for op in self.ops if op["included"]]
+            set_fingerprint(op)
         return {
             "operations": self.ops,
             "deferred": sorted(self.deferred.values(), key=lambda d: d["capability"]),
-            "fingerprint": contract.payload_hash(included),
+            "fingerprint": plan_fingerprint(self.ops),
         }
+
+    def include_is_local(self, op_id: str) -> bool:
+        """Whether an include decision on ``op_id`` changes only that operation's
+        'included' (and, through dependencies, statuses): no later planning step
+        overrode it and no other planning reads it."""
+
+        pre = self.pre_propagation.get(op_id)
+        if pre is None or op_id in self.included_read:
+            return False
+        if op_id not in self.include_defaults:
+            return False
+        return pre[3] == self.edited_included(op_id)
+
+    def edited_included(self, op_id: str) -> bool:
+        """'included' as _apply_edits sets it from the current include decision."""
+
+        include = self.decisions.get(op_id, "include")
+        if include is False:
+            return False
+        if include is True:
+            return True
+        return self.include_defaults[op_id]
 
     # -- domains (FR-19, FR-20) ----------------------------------------------------
     def _plan_domains(self) -> Dict[str, Dict[str, Any]]:
@@ -1182,6 +1229,8 @@ class Planner:
             # Domain tags must be available in the domain the workspace will be in
             # when the tags are applied: after a planned move, the target domain.
             move = workspace_ops.get(workspace_id)
+            if move is not None:
+                self.included_read.add(move["op_id"])
             if (
                 move is not None
                 and move["included"]
@@ -1581,117 +1630,129 @@ class Planner:
         Missing priority or usage information stays unknown, never inferred (AC-52.3).
         """
 
-        rank = {level: i for i, level in enumerate(PRIORITY_LEVELS)}
         for op in self.ops:
-            base = op.get("base_op", op["op_id"])
-            assign = self._org_record(base, "assign")
-            op["assignment"] = (
-                assign["destination"]["value"] if assign else None
-            ) or None
-            # A name-only assignee is matched by the identity it was bound to once
-            # that person connected; the binding is not part of the assignment, so
-            # it never voids an approval.
-            binding = self._assignee_binding(op["assignment"])
-            if binding:
-                op["assignee_binding"] = binding
-            op["assignment_history"] = [
-                {
-                    "value": (r.get("destination") or {}).get("value"),
-                    "by": (r.get("provenance") or {}).get("actor"),
-                    "at": (r.get("provenance") or {}).get("decided_at"),
-                }
-                for r in self.decisions.history(base, "assign")
-            ]
-            wave = self._org_record(base, "wave")
-            op["wave"] = wave["destination"]["value"] if wave else None
-            candidates = []
-            for subject, basis in [(base, "operation")] + [
-                (key, "asset") for key in op.get("source_keys") or []
-            ]:
-                record = self._org_record(subject, "priority")
-                if record is None:
-                    continue
-                value = record["destination"]["value"]
-                level = value.get("level") if isinstance(value, dict) else value
-                if level not in rank:
-                    continue
-                candidates.append(
-                    dict(
-                        value if isinstance(value, dict) else {"level": level},
-                        level=level,
-                        basis=(
-                            basis
-                            if basis == "operation"
-                            else f"asset '{(self.by_key.get(subject) or {}).get('name') or subject}'"
-                        ),
-                        by=(record.get("provenance") or {}).get("actor"),
-                        at=(record.get("provenance") or {}).get("decided_at"),
-                    )
+            self.organize_fields(op)
+            self._organize_conflicts(op)
+
+    def organize_fields(self, op: Dict[str, Any]) -> None:
+        """Assignment, assignee binding, wave and priority of one operation."""
+
+        rank = {level: i for i, level in enumerate(PRIORITY_LEVELS)}
+        base = op.get("base_op", op["op_id"])
+        assign = self._org_record(base, "assign")
+        op["assignment"] = (assign["destination"]["value"] if assign else None) or None
+        # A name-only assignee is matched by the identity it was bound to once
+        # that person connected; the binding is not part of the assignment, so
+        # it never voids an approval.
+        binding = self._assignee_binding(op["assignment"])
+        op.pop("assignee_binding", None)
+        if binding:
+            op["assignee_binding"] = binding
+        op["assignment_history"] = [
+            {
+                "value": (r.get("destination") or {}).get("value"),
+                "by": (r.get("provenance") or {}).get("actor"),
+                "at": (r.get("provenance") or {}).get("decided_at"),
+            }
+            for r in self.decisions.history(base, "assign")
+        ]
+        wave = self._org_record(base, "wave")
+        op["wave"] = wave["destination"]["value"] if wave else None
+        candidates = []
+        for subject, basis in [(base, "operation")] + [
+            (key, "asset") for key in op.get("source_keys") or []
+        ]:
+            record = self._org_record(subject, "priority")
+            if record is None:
+                continue
+            value = record["destination"]["value"]
+            level = value.get("level") if isinstance(value, dict) else value
+            if level not in rank:
+                continue
+            candidates.append(
+                dict(
+                    value if isinstance(value, dict) else {"level": level},
+                    level=level,
+                    basis=(
+                        basis
+                        if basis == "operation"
+                        else f"asset '{(self.by_key.get(subject) or {}).get('name') or subject}'"
+                    ),
+                    by=(record.get("provenance") or {}).get("actor"),
+                    at=(record.get("provenance") or {}).get("decided_at"),
                 )
-            # An operation's own priority wins; otherwise its most critical source asset.
-            explicit = [c for c in candidates if c["basis"] == "operation"]
-            op["priority"] = (
-                explicit or sorted(candidates, key=lambda c: rank[c["level"]]) or [None]
-            )[0]
-            # Includes asset-keyed decisions (match, asset priority) the op depends on.
-            subjects = {base, op["op_id"], *(op.get("source_keys") or [])}
-            conflicts = [
-                (aspect, group)
-                for (subject, aspect), group in self.decisions.conflicts.items()
-                if subject in subjects
-            ]
-            for aspect, group in conflicts:
-                who = ", ".join(
-                    sorted(
-                        {str((r.get("provenance") or {}).get("actor")) for r in group}
-                    )
-                )
-                message = (
-                    f"Conflicting changes to '{aspect}' were made from the same earlier state "
-                    f"(by {who}); neither is applied silently. Record the intended value again."
-                )
-                if op["status"] in (DONE, NOOP):
-                    # Completed work stays complete; the conflict only needs a new record.
-                    op["warnings"].append(message)
-                else:
-                    _block(op, NEEDS_DECISION, message)
+            )
+        # An operation's own priority wins; otherwise its most critical source asset.
+        explicit = [c for c in candidates if c["basis"] == "operation"]
+        op["priority"] = (
+            explicit or sorted(candidates, key=lambda c: rank[c["level"]]) or [None]
+        )[0]
+
+    def _organize_conflicts(self, op: Dict[str, Any]) -> None:
+        base = op.get("base_op", op["op_id"])
+        # Includes asset-keyed decisions (match, asset priority) the op depends on.
+        subjects = {base, op["op_id"], *(op.get("source_keys") or [])}
+        conflicts = [
+            (aspect, group)
+            for (subject, aspect), group in self.decisions.conflicts.items()
+            if subject in subjects
+        ]
+        for aspect, group in conflicts:
+            who = ", ".join(
+                sorted({str((r.get("provenance") or {}).get("actor")) for r in group})
+            )
+            message = (
+                f"Conflicting changes to '{aspect}' were made from the same earlier state "
+                f"(by {who}); neither is applied silently. Record the intended value again."
+            )
+            if op["status"] in (DONE, NOOP):
+                # Completed work stays complete; the conflict only needs a new record.
+                op["warnings"].append(message)
+            else:
+                _block(op, NEEDS_DECISION, message)
 
     # -- dependencies (AC-10.1, AC-16.3) ------------------------------------------------------
     def _propagate_dependencies(self) -> None:
-        by_id = {op["op_id"]: op for op in self.ops}
-        changed = True
-        while changed:
-            changed = False
-            for op in self.ops:
-                if (
-                    op["status"]
-                    in (BLOCKED, DEFERRED, NEEDS_DECISION, EXCLUDED, NOOP, DONE)
-                    or not op["included"]
-                ):
+        propagate_dependencies(self.ops)
+
+
+def propagate_dependencies(ops: List[Dict[str, Any]]) -> None:
+    """Work waiting for excluded, deferred, blocked or undecided work is not ready."""
+
+    by_id = {op["op_id"]: op for op in ops}
+    changed = True
+    while changed:
+        changed = False
+        for op in ops:
+            if (
+                op["status"]
+                in (BLOCKED, DEFERRED, NEEDS_DECISION, EXCLUDED, NOOP, DONE)
+                or not op["included"]
+            ):
+                continue
+            for dep_id in op["depends_on"]:
+                dep = by_id.get(dep_id)
+                if dep is None or dep["status"] == DONE:
                     continue
-                for dep_id in op["depends_on"]:
-                    dep = by_id.get(dep_id)
-                    if dep is None or dep["status"] == DONE:
-                        continue
-                    if not dep["included"] or dep["status"] in (EXCLUDED, DEFERRED):
-                        _block(
-                            op,
-                            DEFERRED,
-                            f"Deferred: its prerequisite '{dep['title']}' is excluded or deferred.",
-                        )
-                        changed = True
-                        break
-                    if dep["status"] in (BLOCKED, NEEDS_DECISION):
-                        _block(
-                            op,
-                            BLOCKED,
-                            f"Waiting for its prerequisite '{dep['title']}' ({dep['status']}).",
-                        )
-                        changed = True
-                        break
-        for op in self.ops:
-            if not op["included"] and op["status"] == READY:
-                op["status"] = EXCLUDED
+                if not dep["included"] or dep["status"] in (EXCLUDED, DEFERRED):
+                    _block(
+                        op,
+                        DEFERRED,
+                        f"Deferred: its prerequisite '{dep['title']}' is excluded or deferred.",
+                    )
+                    changed = True
+                    break
+                if dep["status"] in (BLOCKED, NEEDS_DECISION):
+                    _block(
+                        op,
+                        BLOCKED,
+                        f"Waiting for its prerequisite '{dep['title']}' ({dep['status']}).",
+                    )
+                    changed = True
+                    break
+    for op in ops:
+        if not op["included"] and op["status"] == READY:
+            op["status"] = EXCLUDED
 
 
 def topological(ops: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
