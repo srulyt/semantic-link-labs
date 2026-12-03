@@ -226,10 +226,12 @@ def test_forged_approvals_and_tampered_plans_never_authorize_writes():
         a["session_id"] for a in document["approvals"] if a.get("session_id")
     )
     document["approvals"].append(forged)
-    for record in document["plans"]:
-        for op in record.get("operations") or []:
-            if op["op_id"] == SALES:
-                op["after"] = {"name": "Tampered", "description": "x"}
+    tampered = 0
+    for row in document["plan_operations"]:
+        if row["op_id"] == SALES:
+            row["operation"]["after"] = {"name": "Tampered", "description": "x"}
+            tampered += 1
+    assert tampered
     # Even in the session whose ID was copied, only what Ren approved runs.
     assert ren.execute()["applied"] == [TAG]
     assert _writes(fabric, "create_domain") == []

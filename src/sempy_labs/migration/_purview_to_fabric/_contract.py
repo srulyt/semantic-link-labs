@@ -16,9 +16,12 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 CONTRACT_NAME = "sempy_labs.purview_to_fabric.state"
-CONTRACT_VERSION = 1
+# Version 2 stores plan operations as rows of ``plan_operations`` (only the
+# operations a revision changes) instead of inside each plan record; version 1
+# state opens and is converted on load (see split_inline_plans).
+CONTRACT_VERSION = 2
 # Versions this release can open. Upgrades are registered in _UPGRADES.
-SUPPORTED_CONTRACT_VERSIONS = (1,)
+SUPPORTED_CONTRACT_VERSIONS = (2,)
 
 COLLECTIONS = (
     "migration",
@@ -36,7 +39,17 @@ COLLECTIONS = (
     # carry unknown collections through, lakehouse stores never read their tables).
     "proposals",
     "comments",
+    # Contract version 2: one row per operation a plan revision wrote.
+    "plan_operations",
 )
+# Collections stores do not read when a migration is opened: they are read in
+# pieces, on demand (plan operations of the revisions a plan is made of).
+LAZY_COLLECTIONS = ("plan_operations",)
+# Plan records of version 2 keep their operations as plan_operations rows.
+PLAN_STORAGE_FORMAT = "delta"
+# A version 1 plan record that is not the latest of its kind: its operations are
+# kept only in the pre-upgrade state (the JSON backup or the Delta history).
+PLAN_NOT_KEPT = "not_kept"
 
 # ---------------------------------------------------------------------------
 # Vocabulary
@@ -368,10 +381,17 @@ def make_plan(
     operations: List[Dict[str, Any]],
     fingerprint: str,
     actor: Optional[str],
+    kind: str = "plan",
 ) -> Dict[str, Any]:
-    """One revision of a migration plan (FR-09, FR-10)."""
+    """One revision of a migration plan (FR-09, FR-10).
 
-    plan_id = f"{migration_id}|plan|{revision}"
+    The record holds the revision's identity and summary; its operations are
+    saved as ``plan_operations`` rows (see ``_plan_storage``). The plan ID carries
+    a unique suffix, so two sessions that revise the plan at the same moment
+    write two distinct revisions instead of overwriting one another.
+    """
+
+    plan_id = f"{migration_id}|{kind}|{revision}|{uuid.uuid4().hex[:12]}"
     return {
         "record_id": plan_id,
         "plan_id": plan_id,
@@ -379,10 +399,102 @@ def make_plan(
         "snapshot_id": snapshot_id,
         "revision": revision,
         "fingerprint": fingerprint,
-        "operations": operations,
+        "operation_count": len(operations),
         "created_at": utc_now(),
         "created_by": actor,
     }
+
+
+def plan_signature(operations: List[Dict[str, Any]]) -> str:
+    """What tells two plans apart for people: identity, fingerprint, status,
+    inclusion, blockers, warnings and choice of every operation, in order."""
+
+    return payload_hash(
+        [
+            (
+                op["op_id"],
+                op["fingerprint"],
+                op["status"],
+                op["included"],
+                op["blockers"],
+                op["warnings"],
+                op["choice"],
+            )
+            for op in operations
+        ]
+    )
+
+
+def make_plan_operation(
+    plan: Dict[str, Any], op: Dict[str, Any], position: int, op_hash: str
+) -> Dict[str, Any]:
+    """One operation as written by one plan revision (contract version 2)."""
+
+    return {
+        "record_id": f"{plan['plan_id']}|{op['op_id']}",
+        "migration_id": plan["migration_id"],
+        "plan_id": plan["plan_id"],
+        "plan_revision": plan["revision"],
+        "op_id": op["op_id"],
+        "position": position,
+        "op_hash": op_hash,
+        "operation": op,
+    }
+
+
+def split_inline_plans(
+    document: Dict[str, Any],
+) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
+    """Move operations kept inside version 1 plan records into plan_operations rows.
+
+    The latest plan of each kind keeps its operations, as the base of later
+    revisions; earlier version 1 revisions keep their summary, and their
+    operations stay in the pre-upgrade state only. Returns the document (a copy
+    when anything changed; the input is never modified) and the
+    ``(collection, record_id)`` of every record written by the conversion, which
+    the caller saves.
+    """
+
+    inline = [p for p in document.get("plans") or [] if "operations" in p]
+    if not inline:
+        return document, []
+    latest: Dict[str, Dict[str, Any]] = {}
+    for plan in inline:
+        kind = plan.get("kind", "migration")
+        if kind not in latest or plan["revision"] > latest[kind]["revision"]:
+            latest[kind] = plan
+    keep = {id(p) for p in latest.values()}
+    converted = dict(document)
+    plans, rows, written = [], list(document.get("plan_operations") or []), []
+    for plan in document.get("plans") or []:
+        if "operations" not in plan:
+            plans.append(plan)
+            continue
+        operations = plan["operations"]
+        header = {k: v for k, v in plan.items() if k != "operations"}
+        header["operation_count"] = len(operations)
+        header["contract_version"] = CONTRACT_VERSION
+        if id(plan) in keep:
+            header["storage"] = {
+                "format": PLAN_STORAGE_FORMAT,
+                "base": plan["plan_id"],
+                "depth": 1,
+                "written": len(operations),
+                "since_base": 0,
+                "converted": True,
+            }
+            for position, op in enumerate(operations):
+                row = make_plan_operation(header, op, position, payload_hash(op))
+                row.update(revision=1, contract_version=CONTRACT_VERSION)
+                rows.append(row)
+                written.append(("plan_operations", row["record_id"]))
+        else:
+            header["storage"] = {"format": PLAN_NOT_KEPT}
+        plans.append(header)
+        written.append(("plans", header["record_id"]))
+    converted["plans"] = plans
+    converted["plan_operations"] = rows
+    return converted, written
 
 
 def make_approval(
@@ -607,6 +719,8 @@ class MigrationState:
 
         adopted = 0
         for name in COLLECTIONS:
+            if name in LAZY_COLLECTIONS:
+                continue  # read in pieces when needed, never adopted wholesale
             for record in document.get(name, []):
                 record_id = record.get("record_id")
                 if not record_id or record_id in self._dirty[name]:
@@ -663,6 +777,9 @@ class MigrationState:
     def _load(self, document: Dict[str, Any]) -> None:
         document, upgraded_from = upgrade_document(document)
         self.upgraded_from = upgraded_from
+        # Version 1 plans (operations inside the plan record) are converted whatever
+        # the document's version says: a partly saved upgrade converts again.
+        document, converted = split_inline_plans(document)
         for key, value in document.items():
             if key in COLLECTIONS:
                 for record in value:
@@ -675,6 +792,24 @@ class MigrationState:
                 }
             elif key not in ("contract", "contract_version", "upgraded_from"):
                 self.extra[key] = value
+        for collection, record_id in converted:
+            self._dirty[collection].add(record_id)
+
+    def discard(self, collection: str, keep: Callable[[Dict[str, Any]], bool]) -> int:
+        """Forget saved records ``keep`` rejects (they stay in the store); returns how many.
+
+        Records not saved yet are always kept.
+        """
+
+        records = self.collections[collection]
+        dropped = [
+            rid
+            for rid, record in records.items()
+            if rid not in self._dirty[collection] and not keep(record)
+        ]
+        for rid in dropped:
+            del records[rid]
+        return len(dropped)
 
 
 def check_document(document: Any) -> int:
@@ -723,7 +858,11 @@ def check_document(document: Any) -> int:
 
 
 # version -> function(document) returning the document at version + 1.
-_UPGRADES: Dict[int, Callable[[Dict[str, Any]], Dict[str, Any]]] = {}
+# 1 -> 2 changes only where plan operations are kept; split_inline_plans moves
+# them when the state is loaded, so the document itself needs no change here.
+_UPGRADES: Dict[int, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
+    1: lambda document: document,
+}
 
 
 def upgrade_document(document: Any) -> Tuple[Dict[str, Any], Optional[int]]:

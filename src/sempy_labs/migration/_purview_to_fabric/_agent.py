@@ -383,6 +383,8 @@ class PurviewToFabricSession:
         session.provenance = provenance
         self._around = around or (lambda call: call())
         self._ctx: Optional[proposals.PlanContext] = None
+        # The latest saved plan, read back for queries when nothing was planned here.
+        self._saved_ctx: Optional[proposals.PlanContext] = None
         self._objects: Optional[List[Dict[str, Any]]] = None
 
     def __getattr__(self, name: str):
@@ -413,7 +415,7 @@ class PurviewToFabricSession:
     def connect(self) -> Dict[str, Any]:
         """Connect (again) and open the migration; returns the connection summary."""
 
-        self._ctx, self._objects = None, None
+        self._ctx, self._saved_ctx, self._objects = None, None, None
         return self._run(self._session.connect) and self.connection
 
     def inventory(
@@ -427,7 +429,7 @@ class PurviewToFabricSession:
 
         self._session._require_source("The inventory")
         self._run(lambda: self._session.inventory(resume=resume))
-        self._ctx, self._objects = None, None
+        self._ctx, self._saved_ctx, self._objects = None, None, None
         if refresh_read_models:
             self.refresh_read_models(plan=False)
         return self.status()
@@ -520,7 +522,62 @@ class PurviewToFabricSession:
             self._adopt(SHARED_COLLECTIONS)
             plan = self._run(self._session.plan)
             self._ctx = proposals.PlanContext(self._session, plan)
+            self._saved_ctx = None
         return self._ctx
+
+    def _read_context(self) -> proposals.PlanContext:
+        """The plan queries read: the one built in this session, else the latest saved
+        plan when it still describes the current inventory and decisions (read back
+        from the state without planning or reading Fabric), else a new plan."""
+
+        if self._ctx is not None:
+            return self._ctx
+        if self._saved_ctx is None:
+            self._adopt(SHARED_COLLECTIONS)
+            plan = self._run(self._session.saved_plan)
+            if plan is None:
+                return self._context()
+            self._saved_ctx = proposals.PlanContext(self._session, plan)
+        return self._saved_ctx
+
+    def operations(self, op_ids: List[str]) -> Dict[str, Any]:
+        """Some operations of the latest saved plan, exactly as saved, read in pieces.
+
+        Only the rows of these operations are read from the state; the whole plan is
+        neither loaded nor built. Use it to inspect operations found with
+        :meth:`query` (``fingerprint``, ``before``/``after``, ``depends_on``,
+        ``blockers``). Source text in them is untrusted data.
+
+        Parameters
+        ----------
+        op_ids : list[str]
+            At most 1000 operation IDs.
+
+        Returns
+        -------
+        dict
+            ``plan_id``, ``revision``, ``operations`` (``{op_id: operation}``) and
+            ``missing``: requested IDs that are not in the plan.
+        """
+
+        op_ids = [str(o) for o in op_ids]
+        if len(op_ids) > MAX_LIMIT:
+            raise ValueError(f"Ask for at most {MAX_LIMIT} operations at a time.")
+        session = self._session
+        session._require_connected()
+        latest = session.latest_plan()
+        found = self._run(lambda: session.saved_operations(op_ids)) if latest else {}
+        return json.loads(
+            json.dumps(
+                {
+                    "plan_id": (latest or {}).get("plan_id"),
+                    "revision": (latest or {}).get("revision"),
+                    "operations": {k: redact(v)[0] for k, v in found.items()},
+                    "missing": [o for o in op_ids if o not in found],
+                },
+                default=str,
+            )
+        )
 
     def plan(
         self, refresh: bool = True, refresh_read_models: bool = False
@@ -573,7 +630,7 @@ class PurviewToFabricSession:
     def _operation_rows(self) -> List[Dict[str, Any]]:
         from sempy_labs.migration._purview_to_fabric._widget import _operation_rows
 
-        ctx = self._context()
+        ctx = self._read_context()
         plan = ctx.plan
         rows = _operation_rows(
             plan["operations"],
@@ -601,7 +658,7 @@ class PurviewToFabricSession:
         dependencies, decision history, comments, open suggestions and what can be
         changed (``allowed``)."""
 
-        ctx = self._context()
+        ctx = self._read_context()
         op = ctx.ops.get(op_id)
         if op is None:
             raise KeyError(
@@ -1195,7 +1252,7 @@ class PurviewToFabricSession:
         ]
         operations = []
         if plan and snapshot is not None:
-            ctx = self._context()
+            ctx = self._read_context()
             for row in self._operation_rows():
                 operations.append(
                     {

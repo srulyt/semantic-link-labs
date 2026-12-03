@@ -26,6 +26,7 @@ from sempy_labs.migration._purview_to_fabric._contract import (
     COLLECTIONS,
     CONTRACT_NAME,
     CONTRACT_VERSION,
+    LAZY_COLLECTIONS,
     MigrationState,
     StateCompatibilityError,
     check_document,
@@ -214,6 +215,20 @@ class StateStore:
         state = self.load(migration_id)
         return {n: state.records(n) for n in names} if state else {}
 
+    def load_plan_operations(
+        self,
+        migration_id: str,
+        plan_ids: List[str],
+        op_ids: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """The saved ``plan_operations`` rows of some plan revisions, optionally of
+        some operations only (plan operations are read in pieces, never with
+        :meth:`load`)."""
+
+        raise NotImplementedError(
+            f"The {self.description} cannot read plan operations."
+        )
+
 
 def _safe_id(migration_id: str) -> str:
     if not migration_id or not all(c.isalnum() or c in "-_" for c in migration_id):
@@ -242,6 +257,12 @@ class MemoryStateStore(StateStore):
     def load_collections(self, migration_id, names):
         document = self.documents.get(migration_id) or {}
         return {n: copy.deepcopy(document.get(n, [])) for n in names}
+
+    def load_plan_operations(self, migration_id, plan_ids, op_ids=None):
+        document = self.documents.get(migration_id) or {}
+        return copy.deepcopy(
+            _select_rows(document.get("plan_operations") or [], plan_ids, op_ids)
+        )
 
     def claim(self, migration_id, op_id, owner, actor, ttl_seconds=900):
         with self._lock:
@@ -277,8 +298,11 @@ class MemoryStateStore(StateStore):
         document = self.documents.get(migration_id)
         if document is None:
             return None
-        state = MigrationState(copy.deepcopy(document))
-        return state
+        return MigrationState(
+            copy.deepcopy(
+                {k: v for k, v in document.items() if k not in LAZY_COLLECTIONS}
+            )
+        )
 
     def save(self, state: MigrationState) -> None:
         if self.fail_saves:
@@ -295,6 +319,18 @@ class MemoryStateStore(StateStore):
         state.mark_saved()
         state.merge_from(document)
         self.saves += 1
+
+
+def _select_rows(
+    rows: List[Dict[str, Any]], plan_ids: List[str], op_ids: Optional[List[str]]
+) -> List[Dict[str, Any]]:
+    plans = set(plan_ids)
+    ops = None if op_ids is None else set(op_ids)
+    return [
+        r
+        for r in rows
+        if r.get("plan_id") in plans and (ops is None or r.get("op_id") in ops)
+    ]
 
 
 class JsonFileStateStore(StateStore):
@@ -398,6 +434,39 @@ class JsonFileStateStore(StateStore):
         self._write(path, rows, None)
         return path
 
+    def _plan_file(self, migration_id: str, plan_id: str) -> str:
+        """Each plan revision's rows are one file, written once with that revision."""
+
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(plan_id))
+        folder = self._path(migration_id)[: -len(".json")] + ".plan_operations"
+        return os.path.join(folder, f"{safe}.json")
+
+    def load_plan_operations(self, migration_id, plan_ids, op_ids=None):
+        rows: List[Dict[str, Any]] = []
+        for plan_id in plan_ids:
+            path = self._plan_file(migration_id, plan_id)
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    rows.extend(_select_rows(json.load(handle), [plan_id], op_ids))
+        return rows
+
+    def _write_plan_operations(self, migration_id: str, state: MigrationState) -> None:
+        dirty = state.dirty_ids("plan_operations")
+        by_plan: Dict[str, List[Dict[str, Any]]] = {}
+        for record_id in sorted(dirty):
+            record = state.get("plan_operations", record_id)
+            if record is not None:
+                by_plan.setdefault(record["plan_id"], []).append(record)
+        for plan_id, rows in by_plan.items():
+            path = self._plan_file(migration_id, plan_id)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    known = {r["record_id"]: r for r in json.load(handle)}
+                known.update({r["record_id"]: r for r in rows})
+                rows = list(known.values())
+            self._write(path, rows, None)
+
     def load_collections(self, migration_id, names):
         path = self._path(migration_id)
         if not os.path.exists(path):
@@ -484,9 +553,16 @@ class JsonFileStateStore(StateStore):
                         side = self._sidecar(path, name)
                         if os.path.exists(side):
                             os.replace(side, f"{base}.{name}.json")
-            elif os.path.exists(path):
+            # After the backup (by this or another session) the current document is
+            # merged as usual, so no other session's records are overwritten.
+            if os.path.exists(path):
                 stored = self._read(path)
             document = merge_documents(stored, state) if stored else state.to_document()
+            # Plan operations are written per revision, before the plan records
+            # that refer to them.
+            self._write_plan_operations(migration["migration_id"], state)
+            for name in LAZY_COLLECTIONS:
+                document.pop(name, None)
             adopted = {
                 k: v for k, v in document.items() if k not in SIDECAR_COLLECTIONS
             }
@@ -521,6 +597,45 @@ _ROW_SCHEMA = {
     "saved_at": "string",
     "record_json": "string",
 }
+
+
+# Columns of plan_operations rows besides the common ones, so a revision's rows, or
+# some operations of it, can be read without reading the whole table.
+_PLAN_OPERATION_COLUMNS = {
+    "plan_id": "string",
+    "op_id": "string",
+    "position": "long",
+    "op_hash": "string",
+    "kind": "string",
+    "status": "string",
+    "included": "boolean",
+    "fingerprint": "string",
+}
+# Columns that identify a row without its (large) record.
+_INDEX_COLUMNS = ["record_id", "revision", "saved_at", "contract_version"]
+
+
+def _row_schema(collection: str) -> Dict[str, str]:
+    if collection != "plan_operations":
+        return _ROW_SCHEMA
+    schema = {k: v for k, v in _ROW_SCHEMA.items() if k != "record_json"}
+    schema.update(_PLAN_OPERATION_COLUMNS)
+    schema["record_json"] = "string"
+    return schema
+
+
+def _plan_operation_columns(record: Dict[str, Any]) -> Dict[str, Any]:
+    op = record.get("operation") or {}
+    return {
+        "plan_id": record.get("plan_id"),
+        "op_id": record.get("op_id"),
+        "position": int(record.get("position") or 0),
+        "op_hash": record.get("op_hash"),
+        "kind": op.get("kind"),
+        "status": op.get("status"),
+        "included": bool(op.get("included")),
+        "fingerprint": op.get("fingerprint"),
+    }
 
 
 def table_name(collection: str) -> str:
@@ -643,6 +758,89 @@ class LakehouseStateStore(StateStore):
             schema=self._schema or None,
         )
 
+    def _read_table(
+        self,
+        collection: str,
+        filters: List[tuple],
+        columns: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Rows of a collection's table matching ``filters`` (``(column, op, value)``
+        with op ``=`` or ``in``), reading only ``columns`` when given."""
+
+        from sempy_labs._helper_functions import _pure_python_notebook
+
+        path = self._path(collection)
+        if not self._exists(path):
+            return []
+        if self._direct or _pure_python_notebook():
+            self._delta_writer()
+            from deltalake import DeltaTable
+
+            table = DeltaTable(path, storage_options=self._storage_options())
+            frame = table.to_pandas(filters=filters or None, columns=columns)
+            return frame.to_dict(orient="records")
+        from pyspark.sql.functions import col
+        from sempy_labs._helper_functions import _create_spark_session
+
+        frame = _create_spark_session().read.format("delta").load(path)
+        for column, op, value in filters:
+            frame = frame.filter(
+                col(column).isin(list(value)) if op == "in" else col(column) == value
+            )
+        if columns:
+            frame = frame.select(*columns)
+        return frame.toPandas().to_dict(orient="records")
+
+    def _read_latest_records(self, collection: str, migration_id: str) -> tuple:
+        """``(records, contract version)`` reading the record JSON of each record's
+        latest row only (version 1 plan rows hold whole plans, superseded on upgrade).
+        """
+
+        scope = [("migration_id", "=", migration_id)]
+        index = self._read_table(collection, scope, _INDEX_COLUMNS)
+        if not index:
+            return [], 0
+        version = max(int(r["contract_version"]) for r in index)
+        latest: Dict[str, Dict[str, Any]] = {}
+        for row in index:
+            current = latest.get(row["record_id"])
+            key = (int(row["revision"]), str(row.get("saved_at") or ""))
+            if current is None or key > (
+                int(current["revision"]),
+                str(current.get("saved_at") or ""),
+            ):
+                latest[row["record_id"]] = row
+        rows = self._read_table(
+            collection,
+            scope
+            + [
+                ("record_id", "in", sorted(latest)),
+                (
+                    "saved_at",
+                    "in",
+                    sorted({str(r["saved_at"]) for r in latest.values()}),
+                ),
+            ],
+        )
+        wanted = {(k, str(r["saved_at"])) for k, r in latest.items()}
+        return (
+            self._latest(
+                [r for r in rows if (r["record_id"], str(r["saved_at"])) in wanted]
+            ),
+            version,
+        )
+
+    def load_plan_operations(self, migration_id, plan_ids, op_ids=None):
+        if not plan_ids:
+            return []
+        filters = [
+            ("migration_id", "=", migration_id),
+            ("plan_id", "in", list(plan_ids)),
+        ]
+        if op_ids is not None:
+            filters.append(("op_id", "in", list(op_ids)))
+        return self._latest(self._read_table("plan_operations", filters))
+
     def _read_rows(
         self, collection: str, migration_id: Optional[str]
     ) -> List[Dict[str, Any]]:
@@ -698,8 +896,13 @@ class LakehouseStateStore(StateStore):
     def list_migrations(self) -> List[Dict[str, Any]]:
         return self._latest(self._read_rows("migration", None))
 
+    def _records(self, collection: str, migration_id: str) -> List[Dict[str, Any]]:
+        if collection == "plans":
+            return self._read_latest_records(collection, migration_id)[0]
+        return self._latest(self._read_rows(collection, migration_id))
+
     def load_collections(self, migration_id, names):
-        return {n: self._latest(self._read_rows(n, migration_id)) for n in names}
+        return {n: self._records(n, migration_id) for n in names}
 
     def latest_record(self, migration_id, collection, record_id):
         rows = [
@@ -830,6 +1033,14 @@ class LakehouseStateStore(StateStore):
         document: Dict[str, Any] = {"contract": CONTRACT_NAME}
         version = 0
         for collection in COLLECTIONS:
+            if collection in LAZY_COLLECTIONS:
+                document[collection] = []  # read in pieces (load_plan_operations)
+                continue
+            if collection == "plans":
+                records, found = self._read_latest_records(collection, migration_id)
+                version = max(version, found)
+                document[collection] = records
+                continue
             rows = self._read_rows(collection, migration_id)
             version = max([version] + [int(r["contract_version"]) for r in rows])
             document[collection] = self._latest(rows)
@@ -851,17 +1062,16 @@ class LakehouseStateStore(StateStore):
         import pandas as pd
         from sempy_labs._helper_functions import _pure_python_notebook
 
-        frame = pd.DataFrame(rows, columns=list(_ROW_SCHEMA))
+        columns = _row_schema(collection)
+        frame = pd.DataFrame(rows, columns=list(columns))
         path = self._path(collection)
         if self._direct or _pure_python_notebook():
             import pyarrow as pa
 
             write_deltalake = self._delta_writer()
+            types = {"long": pa.int64(), "boolean": pa.bool_()}
             schema = pa.schema(
-                [
-                    (name, pa.int64() if kind == "long" else pa.string())
-                    for name, kind in _ROW_SCHEMA.items()
-                ]
+                [(name, types.get(kind, pa.string())) for name, kind in columns.items()]
             )
             write_deltalake(
                 path,
@@ -870,13 +1080,20 @@ class LakehouseStateStore(StateStore):
                 storage_options=self._storage_options(),
             )
             return
-        from pyspark.sql.types import LongType, StringType, StructField, StructType
+        from pyspark.sql.types import (
+            BooleanType,
+            LongType,
+            StringType,
+            StructField,
+            StructType,
+        )
         from sempy_labs._helper_functions import _create_spark_session
 
+        types = {"long": LongType(), "boolean": BooleanType()}
         schema = StructType(
             [
-                StructField(name, LongType() if kind == "long" else StringType(), True)
-                for name, kind in _ROW_SCHEMA.items()
+                StructField(name, types.get(kind, StringType()), True)
+                for name, kind in columns.items()
             ]
         )
         spark = _create_spark_session()
@@ -891,7 +1108,11 @@ class LakehouseStateStore(StateStore):
                 "Cannot save a migration state without a migration record."
             )
         saved_at = utc_now()
-        for collection, records in state.pending_records().items():
+        pending = state.pending_records()
+        # Plan operations before the plan records that refer to them.
+        order = sorted(pending, key=lambda c: c != "plan_operations")
+        for collection in order:
+            records = pending[collection]
             rows = [
                 {
                     "migration_id": migration["migration_id"],
@@ -901,6 +1122,11 @@ class LakehouseStateStore(StateStore):
                         record.get("contract_version", CONTRACT_VERSION)
                     ),
                     "saved_at": saved_at,
+                    **(
+                        _plan_operation_columns(record)
+                        if collection == "plan_operations"
+                        else {}
+                    ),
                     "record_json": json.dumps(record, ensure_ascii=False, default=str),
                 }
                 for record in records

@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric import _incremental as incremental
+from sempy_labs.migration._purview_to_fabric import _plan_storage as plan_storage
 from sempy_labs.migration._purview_to_fabric._coverage import (
     compute_coverage,
     normalize_type,
@@ -175,6 +176,12 @@ class MigrationSession:
         # "full" or "incremental": how the last plan was made (for tests and reports).
         self.last_plan_mode: Optional[str] = None
         self.last_plan_reason: Optional[str] = None
+        # Plan storage (_plan_storage.py): per plan kind, the order and hashes of the
+        # latest revision this session wrote or read, to write the next one as a delta;
+        # the plan IDs whose rows this session holds in memory; the last plan read back.
+        self._plan_indexes: Dict[str, plan_storage.PlanIndex] = {}
+        self._held_plans: set = set()
+        self._saved_ops: Optional[Tuple[str, List[Dict[str, Any]]]] = None
         # During an inventory, small scopes are saved together at most this often.
         self.inventory_save_seconds = 30.0
         self._last_inventory_save = 0.0
@@ -216,6 +223,7 @@ class MigrationSession:
         self.persistence_error = None
         # A new connection plans in full first (the cache holds the previous state).
         self._plan_cache = None
+        self._plan_indexes, self._held_plans, self._saved_ops = {}, set(), None
         fabric_tenant = self.fabric.tenant_id()
         actor = self.fabric.actor() or {}
         workspace_problem = None
@@ -330,6 +338,12 @@ class MigrationSession:
             )
             self.store.save(state)
         self.state = None if problems else state
+        if self.state is not None:
+            # Rows in memory after loading are complete revisions (version 1 plans
+            # converted on load, saved with the next save).
+            self._held_plans = {
+                r["plan_id"] for r in self.state.records("plan_operations")
+            }
 
         experiences: Dict[str, Any] = {}
         if not problems and self.source_available:
@@ -1013,13 +1027,220 @@ class MigrationSession:
     # ------------------------------------------------------------------
     # FR-09 / FR-10 Plan and edits
     # ------------------------------------------------------------------
-    def latest_plan(self) -> Optional[Dict[str, Any]]:
-        plans = [
+    def _plans_of(self, kind: str) -> List[Dict[str, Any]]:
+        return [
             p
             for p in self._require_connected().records("plans")
-            if p.get("kind", "migration") == "migration"
+            if p.get("kind", "migration") == kind
         ]
-        return max(plans, key=lambda p: p["revision"]) if plans else None
+
+    @staticmethod
+    def _newest(plans: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        # Two sessions revising at the same moment can write the same revision
+        # number under distinct plan IDs; the later one is the latest.
+        return (
+            max(
+                plans,
+                key=lambda p: (p["revision"], p.get("created_at") or "", p["plan_id"]),
+            )
+            if plans
+            else None
+        )
+
+    def latest_plan(self) -> Optional[Dict[str, Any]]:
+        """The latest plan revision's record (its operations: :meth:`saved_operations`)."""
+
+        return self._newest(self._plans_of("migration"))
+
+    # -- plan storage (contract version 2) ------------------------------------
+    def _plan_rows(
+        self, chain: List[Dict[str, Any]], op_ids: Optional[List[str]] = None
+    ) -> List[Dict[str, Any]]:
+        """Rows of the revisions in ``chain``: from memory for revisions this session
+        holds, from the store (only those revisions, and operations) otherwise."""
+
+        state = self._require_connected()
+        held = {h["plan_id"] for h in chain if h["plan_id"] in self._held_plans}
+        wanted = None if op_ids is None else set(op_ids)
+        rows = [
+            r
+            for r in state.records("plan_operations")
+            if r["plan_id"] in held and (wanted is None or r["op_id"] in wanted)
+        ]
+        missing = [h["plan_id"] for h in chain if h["plan_id"] not in held]
+        if missing:
+            rows += self.store.load_plan_operations(
+                state.migration["migration_id"], missing, op_ids
+            )
+        return rows
+
+    def _chain(self, plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+        if plan_storage.storage(plan).get("format") != contract.PLAN_STORAGE_FORMAT:
+            raise plan_storage.PlanStorageError(
+                f"The operations of plan revision {plan.get('revision')} were kept only "
+                "in the state before its upgrade to contract version "
+                f"{contract.CONTRACT_VERSION}."
+            )
+        headers = {p["plan_id"]: p for p in self._require_connected().records("plans")}
+        return plan_storage.chain_of(plan, headers)
+
+    def saved_operations(
+        self,
+        op_ids: Optional[Iterable[str]] = None,
+        plan: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        """Operations of a saved plan revision, read back without planning.
+
+        Parameters
+        ----------
+        op_ids : typing.Iterable[str], default=None
+            Read only these operations (only their rows are read from the store).
+            By default every operation of the revision is read, in plan order.
+        plan : dict, default=None
+            The plan record (default: the latest plan).
+
+        Returns
+        -------
+        list | dict
+            Every operation in order, or ``{op_id: operation}`` for ``op_ids``
+            (operations not in the revision are left out).
+
+        Raises
+        ------
+        PlanStorageError
+            When the saved rows do not make up the revision exactly.
+        """
+
+        plan = plan or self.latest_plan()
+        if plan is None:
+            return [] if op_ids is None else {}
+        if op_ids is not None:
+            op_ids = list(op_ids)
+            if "operations" in plan:
+                wanted = set(op_ids)
+                return {
+                    o["op_id"]: o for o in plan["operations"] if o["op_id"] in wanted
+                }
+            chain = self._chain(plan)
+            return plan_storage.pick(
+                plan, chain, self._plan_rows(chain, op_ids), op_ids
+            )
+        if "operations" in plan:
+            return plan["operations"]
+        if self._saved_ops is not None and self._saved_ops[0] == plan["plan_id"]:
+            return self._saved_ops[1]
+        chain = self._chain(plan)
+        operations = plan_storage.assemble(plan, chain, self._plan_rows(chain))
+        self._saved_ops = (plan["plan_id"], operations)
+        return operations
+
+    def saved_plan(self) -> Optional[Dict[str, Any]]:
+        """The latest saved plan, read back without planning, when it still describes
+        the current inventory and no decision or task changed since; else None.
+
+        It has no asset matches (planning computes them); reading operations,
+        approvals and tasks is what it is for.
+        """
+
+        state = self._require_connected()
+        snapshot = state.latest_snapshot()
+        latest = self.latest_plan()
+        if (
+            snapshot is None
+            or latest is None
+            or latest.get("snapshot_id") != snapshot["snapshot_id"]
+            or not plan_storage.is_stored(latest)
+        ):
+            return None
+        if latest.get("inputs") != self._plan_inputs(state):
+            return None  # planned from other decisions or task outcomes
+        try:
+            operations = self.saved_operations(plan=latest)
+        except plan_storage.PlanStorageError:
+            return None
+        plan = dict(latest)
+        plan["operations"] = operations
+        plan["deferred"] = latest.get("deferred") or []
+        plan["matches"] = []
+        plan["tasks"] = {t["task_id"]: t for t in state.records("tasks")}
+        plan["approved"] = self.approved_operations()
+        plan["approved_now"] = self.approved_operations(current_session=True)
+        plan["source_freshness"] = self.source_freshness(snapshot)
+        return plan
+
+    @staticmethod
+    def _plan_inputs(state: contract.MigrationState) -> str:
+        """Digest of what a plan is built from besides the inventory and Fabric: the
+        decisions planning reads and the task outcomes."""
+
+        return contract.payload_hash(
+            {
+                "decisions": sorted(
+                    [d["record_id"], d.get("revision")]
+                    for d in state.records("decisions")
+                    if d.get("choice") not in incremental.NO_PLAN_EFFECT
+                ),
+                "tasks": incremental.tasks_key(state),
+            }
+        )
+
+    def _parent_index(self, kind: str) -> Optional[plan_storage.PlanIndex]:
+        """What the next revision of ``kind`` is written against (None: a base)."""
+
+        latest = self._newest(self._plans_of(kind))
+        known = self._plan_indexes.get(kind)
+        if known is not None and self._require_connected().get("plans", known.plan_id):
+            return known  # this session's own last revision
+        if latest is None or "operations" in latest:
+            return None
+        try:
+            # Read back and checked: an altered row is never carried into a delta.
+            operations = self.saved_operations(plan=latest)
+            chain = [h["plan_id"] for h in self._chain(latest)]
+        except Exception:
+            return None  # write a base
+        return plan_storage.PlanIndex(
+            latest,
+            chain,
+            [op["op_id"] for op in operations],
+            {op["op_id"]: plan_storage.op_hash(op) for op in operations},
+        )
+
+    def _adopt_plan_records(self, state: contract.MigrationState) -> None:
+        """Adopt plan records other sessions saved (small), so a new revision is
+        numbered after theirs."""
+
+        try:
+            saved = self.store.load_collections(
+                state.migration["migration_id"], ["plans"]
+            )
+            state.merge_from(saved)
+        except Exception:
+            pass
+
+    def _save_plan(
+        self,
+        state: contract.MigrationState,
+        kind: str,
+        record: Dict[str, Any],
+        operations: List[Dict[str, Any]],
+        event: str,
+    ) -> Dict[str, Any]:
+        """Save a plan revision: its record and the rows of the operations it changed."""
+
+        parent = self._parent_index(kind)
+        saved, index = plan_storage.write_revision(state, record, operations, parent)
+        self._plan_indexes[kind] = index
+        self._held_plans.add(saved["plan_id"])
+        self._event(event, {"plan_id": saved["plan_id"], "operations": len(operations)})
+        self._try_save("The revised plan")
+        # Rows of revisions no current plan is made of stay in the store only.
+        keep = set().union(*(i.chain for i in self._plan_indexes.values()))
+        state.discard("plan_operations", lambda r: r["plan_id"] in keep)
+        self._held_plans = {p for p in self._held_plans if p in keep} | {
+            r["plan_id"] for r in state.records("plan_operations")
+        }
+        return saved
 
     def plan(self, progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
         """Build the current plan; a changed plan is saved as a new revision.
@@ -1139,20 +1360,11 @@ class MigrationSession:
             "deferred": deferred,
         }
         latest = self.latest_plan()
-        signature = contract.payload_hash(
-            [
-                (
-                    op["op_id"],
-                    op["fingerprint"],
-                    op["status"],
-                    op["included"],
-                    op["blockers"],
-                    op["warnings"],
-                    op["choice"],
-                )
-                for op in built["operations"]
-            ]
-        )
+        signature = contract.plan_signature(built["operations"])
+        if latest is None or latest.get("signature") != signature:
+            # Number a new revision after those other sessions saved meanwhile.
+            self._adopt_plan_records(state)
+            latest = self.latest_plan()
         if latest is None or latest.get("signature") != signature:
             stage("Saving the plan revision")
             record = contract.make_plan(
@@ -1165,12 +1377,10 @@ class MigrationSession:
             )
             record["signature"] = signature
             record["deferred"] = built["deferred"]
-            latest = state.put("plans", record)
-            self._event(
-                "plan_revised",
-                {"plan_id": latest["plan_id"], "operations": len(built["operations"])},
+            record["inputs"] = self._plan_inputs(state)
+            latest = self._save_plan(
+                state, "migration", record, built["operations"], "plan_revised"
             )
-            self._try_save("The revised plan")
         plan = dict(latest)
         plan["operations"] = built["operations"]
         plan["deferred"] = built["deferred"]
@@ -1363,7 +1573,8 @@ class MigrationSession:
     _ADOPTED = tuple(
         c
         for c in contract.COLLECTIONS
-        if c not in ("source_objects", "relationships", "plans", "events")
+        if c
+        not in ("source_objects", "relationships", "plans", "events", "plan_operations")
     )
 
     def _adopt_recent(self, state: contract.MigrationState) -> None:
@@ -2093,9 +2304,15 @@ class MigrationSession:
         state = self._require_connected()
         previous = state.latest_snapshot(completed_only=True)
         previous_plan = self.latest_plan() or {}
+        try:
+            previous_operations = (
+                self.saved_operations(plan=previous_plan) if previous_plan else []
+            )
+        except plan_storage.PlanStorageError:
+            previous_operations = []
         known = {
             op.get("base_op") or split_generation(op["op_id"])[0]
-            for op in previous_plan.get("operations") or []
+            for op in previous_operations
         }
         snapshot = self.inventory(progress)
         plan = self.plan()
@@ -2230,12 +2447,7 @@ class MigrationSession:
         return undo_candidates(self._require_connected())
 
     def latest_undo_plan(self) -> Optional[Dict[str, Any]]:
-        plans = [
-            p
-            for p in self._require_connected().records("plans")
-            if p.get("kind") == "undo"
-        ]
-        return max(plans, key=lambda p: p["revision"]) if plans else None
+        return self._newest(self._plans_of("undo"))
 
     def plan_undo(self, task_ids: Optional[Iterable[str]] = None) -> Dict[str, Any]:
         """Plan the reversal of selected completed changes (FR-32).
@@ -2267,27 +2479,24 @@ class MigrationSession:
             ]
         )
         if latest is None or latest.get("signature") != signature:
-            revision = (latest or {}).get("revision", 0) + 1
+            self._adopt_plan_records(state)
+            latest = self.latest_undo_plan()
+        if latest is None or latest.get("signature") != signature:
             record = contract.make_plan(
                 state.migration["migration_id"],
                 None,
-                revision,
+                (latest or {}).get("revision", 0) + 1,
                 built["operations"],
                 built["fingerprint"],
                 self._actor_name(),
-            )
-            record["plan_id"] = record["record_id"] = (
-                f"{state.migration['migration_id']}|undo|{revision}"
+                kind="undo",
             )
             record.update(
                 kind="undo", selection=built["selection"], signature=signature
             )
-            latest = state.put("plans", record)
-            self._event(
-                "undo_planned",
-                {"plan_id": latest["plan_id"], "operations": len(built["operations"])},
+            latest = self._save_plan(
+                state, "undo", record, built["operations"], "undo_planned"
             )
-            self._try_save("The revised plan")
         plan = dict(latest)
         plan.update(
             operations=built["operations"],

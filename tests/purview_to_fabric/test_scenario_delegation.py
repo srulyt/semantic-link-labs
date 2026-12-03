@@ -595,7 +595,9 @@ def test_forged_approvals_and_tampered_plans_in_the_store_never_authorize_writes
             if op["op_id"] == SALES:
                 op["destination"]["name"] = "Tampered"
 
-    _tamper(lab.document(admin)["plans"], lambda p: True, redirect)
+    rows = lab.document(admin)["plan_operations"]
+    assert any(r["op_id"] in (WS, SALES) for r in rows)
+    _tamper(rows, lambda r: True, lambda r: redirect({"operations": [r["operation"]]}))
 
     # The live session adopts the edited records but runs only what it approved.
     summary = admin.execute()
