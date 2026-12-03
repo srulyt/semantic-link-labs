@@ -319,7 +319,7 @@ function render({ model, el }) {
         if (!payload || !REVIEW_DONE[payload.op] || !payload.selection) return;
         // "All N matching" no longer matches once hidden: Undo reopens what that change recorded.
         const selection = payload.selection.all ? { undo_key: payload.undo_key } : payload.selection;
-        K.toast(`${REVIEW_DONE[payload.op]} sent to the notebook.`, { undo: () => dispatch("bulk", bulkPayload("reopen", selection)) });
+        K.toast(`${REVIEW_DONE[payload.op]} sent to the notebook.`, { undo: () => dispatch("bulk", bulkPayload("reopen", selection)), hold: () => !!model.get("busy") || !!s.pending });
     }
     const applyTheme = () => {
         root.classList.remove("slls-p2f-dark", "slls-p2f-auto");
@@ -341,7 +341,7 @@ function render({ model, el }) {
             <button class="sl-theme-btn" data-fullscreen title="Full screen"></button>
             <button class="sl-theme-btn" data-theme title="Toggle light/dark mode"></button>
         </div>
-        <div class="ui-sticky slls-p2f-sticky"><div class="slls-p2f-tabs" role="tablist" aria-label="Migration steps"></div><div class="ui-crumbbar" data-crumbbar aria-live="polite"></div></div>
+        <div class="ui-sticky slls-p2f-sticky" data-testid="tab-strip"><div class="slls-p2f-tabs" role="tablist" aria-label="Migration steps"></div><div class="ui-crumbbar" data-crumbbar aria-live="polite"></div></div>
         <div class="slls-p2f-body">
             ${K.svg.defs}
             <div data-status></div>
@@ -594,7 +594,7 @@ function render({ model, el }) {
         const nav = total > rows.length ? `<button class="slls-p2f-btn" data-page="${esc(name)}" data-offset="${Math.max(0, offset - limit)}" ${offset ? "" : "disabled"}>Previous</button><button class="slls-p2f-btn" data-page="${esc(name)}" data-offset="${offset + rows.length}" ${offset + rows.length < total ? "" : "disabled"}>Next</button>` : "";
         return `<div class="slls-p2f-toolbar">${search}<span class="slls-p2f-muted">${shown}</span>${nav}</div>`;
     }
-    const busyAttr = () => (model.get("busy") ? "disabled" : "");
+    const busyAttr = () => (model.get("busy") ? "data-busy-lock disabled" : "data-busy-lock");
     function needPlan(box) {
         if (!connected()) { box.innerHTML = `<div class="slls-p2f-empty">Connect to a Purview account first.</div>`; return true; }
         if (!(model.get("snapshot") || {}).snapshot_id) { box.innerHTML = `<div class="slls-p2f-empty">Run an inventory first.</div>`; return true; }
@@ -689,7 +689,7 @@ function render({ model, el }) {
         const e = model.get("explore") || {};
         const path = e.path || [];
         const crumbs = `<div class="slls-p2f-crumbs"><button class="slls-p2f-link" data-explore-path="">All Purview sources</button>${path.map((p) => ` \u203A <span>${esc(p)}</span>`).join("")}</div>`;
-        const cell = (row, queue) => row.queues[queue] ? `<button class="slls-p2f-link" aria-label="${esc(`${(QUEUES.find((x) => x[0] === queue) || [0, label(queue)])[1]}: ${num(row.queues[queue])} in ${row.name}`)}" data-drill-queue="${queue}" data-drill-source="${esc(path[0] || row.name)}" data-drill-sub="${esc(row.sub || "")}" data-drill-label="${esc(path.length ? row.name : "")}">${esc(num(row.queues[queue]))}</button>` : '<span class="slls-p2f-muted">\u2013</span>';
+        const cell = (row, queue) => row.queues[queue] ? `<button class="slls-p2f-link" aria-label="${esc(`${(QUEUES.find((x) => x[0] === queue) || [0, label(queue)])[1]}: ${num(row.queues[queue])} in ${row.name}`)}" data-drill-queue="${queue}" data-drill-source="${esc(path[0] || row.name)}" data-drill-sub="${esc(row.sub || "")}" data-drill-label="${esc(!path.length ? row.name : String(row.name).startsWith(path[0]) ? row.name : `${path[0]} \u00b7 ${row.name}`)}">${esc(num(row.queues[queue]))}</button>` : '<span class="slls-p2f-muted">\u2013</span>';
         const rows = (e.rows || []).map((r) => `<tr><td>${path.length ? esc(r.name) : `<button class="slls-p2f-link" data-explore-path="${esc(r.name)}">${esc(r.name)}</button>`}</td><td class="num">${esc(num(r.count))}</td>${["needs", "ready", "blocked", "done", "hidden"].map((q) => `<td class="num">${cell(r, q)}</td>`).join("")}<td>${Object.entries(r.dispositions || {}).filter(([d]) => d).map(([d, n]) => `${pill(`${d} ${num(n)}`, DISPOSITION_CLASS[d])} `).join("")}</td></tr>`);
         return card(I.scan, "Drill down", `<p class="slls-p2f-hint">Operations by Purview source, then by account, server or workspace. Each count opens those operations in Decide.</p>` + crumbs +
             (e.total > (e.rows || []).length ? `<p class="slls-p2f-hint">The ${esc((e.rows || []).length)} largest of ${esc(num(e.total))} are shown; use Decide's filters for the rest.</p>` : "") + (e.rows ? table([path.length ? "Account or workspace" : "Purview source", "Operations", "Needs decision", "Ready", "Blocked", "Done", "Hidden", "Disposition"], rows, "Nothing here.") : K.skeleton(5)),
@@ -743,7 +743,7 @@ function render({ model, el }) {
     }
     function scopeChips(p) {
         const chip = (key, text) => `<button class="slls-p2f-chip on" data-clear-scope="${key}" title="Remove this filter" aria-label="Remove the filter ${esc(text)}">${esc(text)} \u00d7</button>`;
-        return (p.sub ? chip("sub", p.sub_label || "This account or workspace") : "") + (p.reason ? chip("reason", `Blocker: ${p.reason_label || p.reason}`) : "");
+        return (p.sub || p.sub_label ? chip("sub", p.sub_label || "This account or workspace") : "") + (p.reason ? chip("reason", `Blocker: ${p.reason_label || p.reason}`) : "");
     }
     function selectionCount() {
         if (s.allSel) return s.allSel.all.count;
@@ -1164,10 +1164,26 @@ function render({ model, el }) {
         restore();
     }
     // Several traits arrive in one message; they are drawn once.
-    function scheduleDraw() {
+    const LIGHT = new Set(["status", "busy", "progress"]);
+    function scheduleDraw(name) {
+        s.changed = s.changed || new Set();
+        s.changed.add(name);
         if (s.drawQueued) return;
         s.drawQueued = true;
-        Promise.resolve().then(() => { if (s.drawQueued) draw(); });
+        Promise.resolve().then(() => {
+            if (!s.drawQueued) return;
+            const changed = s.changed;
+            s.changed = new Set();
+            const light = [...changed].every((n) => LIGHT.has(n)) && s.tab !== "inventory" && !!plan().plan_id;
+            if (light) { s.drawQueued = false; drawLight(); } else draw();
+        });
+    }
+    function drawLight() {
+        const busy = !!model.get("busy");
+        drawStatus();
+        root.querySelectorAll("[data-busy-lock]").forEach((b) => { b.disabled = busy; });
+        const connect = $("[data-connect]");
+        if (connect) connect.disabled = busy;
     }
     // A redraw replaces the pane, so the field being typed in keeps its text, caret and focus.
     function keepFocus() {
@@ -1339,7 +1355,13 @@ function render({ model, el }) {
         if (event.target.closest("[data-view-save]")) { saveView(); return; }
         if (event.target.closest("[data-load-connections]")) { dispatch("load_connections"); return; }
         const clearScope = event.target.closest("[data-clear-scope]");
-        if (clearScope) { const k = clearScope.dataset.clearScope; s.pick = {}; s.allSel = null; dispatch("view", { view: "groups", [k]: "", [`${k}_label`]: "" }); return; }
+        if (clearScope) {
+            const k = clearScope.dataset.clearScope, p = decideView().params || {};
+            s.pick = {}; s.allSel = null;
+            // A source-level drill-down is a Source filter shown as a chip; clearing it clears that filter.
+            dispatch("view", Object.assign({ view: "groups", [k]: "", [`${k}_label`]: "" }, k === "sub" && !p.sub ? { source: "" } : {}));
+            return;
+        }
         const queueBtn = event.target.closest("[data-queue]");
         if (queueBtn) { s.pick = {}; s.allSel = null; s.confirm = null; s.groupForm = null; s.expanded = null; dispatch("view", { view: "groups", queue: queueBtn.dataset.queue }); return; }
         const chip = event.target.closest("[data-chip]");
@@ -1659,7 +1681,7 @@ function render({ model, el }) {
         draw();
     });
     model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
-    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "connections", "home", "explore", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, scheduleDraw));
+    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "connections", "home", "explore", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => scheduleDraw(name)));
     draw();
     if (model.get("auto_connect") && !connected()) {
         model.set("auto_connect", false);
@@ -1937,6 +1959,25 @@ MATCH_ATTENTION = ("candidate", "ambiguous", "unresolved")
 # Characters of CSV per synced message when a view is exported.
 # Export chunk budget, in bytes of the escaped JSON sent to the browser.
 EXPORT_CHUNK = 200_000
+QUEUE_LABELS = {
+    "needs": "Needs decision",
+    "ready": "Ready to approve",
+    "blocked": "Blocked / attention",
+    "drifted": "Changed in Fabric",
+    "done": "Done",
+    "hidden": "Hidden",
+}
+# Actions that record decisions and therefore re-plan every operation.
+REPLANNING = frozenset(
+    {
+        "decide",
+        "bulk",
+        "organize",
+        "rule_save",
+        "suggestion_accept",
+        "undo_plan",
+    }
+)
 # Bulk review changes whose operations Undo can still reopen.
 UNDO_KEPT = 20
 COMMENTS_SHOWN = 5
@@ -2852,10 +2893,20 @@ class MigrationController:
             self._republish_annotations()
         self._rule_preview = None
         self._publish_plan(result.get("plan"))
+        # Decided operations leave Needs decision; say where they are now.
+        where: Dict[str, int] = {}
+        for row in self.rows:
+            if row.get("rule") == rule["name"]:
+                where[row["queue"]] = where.get(row["queue"], 0) + 1
+        moved = ", ".join(
+            f"{QUEUE_LABELS.get(q, q)} {n:,}"
+            for q, n in sorted(where.items(), key=lambda x: -x[1])
+        )
         self._status(
             f"Rule '{rule['name']}' recorded {result['recorded']:,} decision(s); "
-            f"{result['exceptions']:,} operation(s) keep their own decision. Approvals of "
-            "changed operations no longer apply; nothing changed in Fabric.",
+            f"{result['exceptions']:,} operation(s) keep their own decision."
+            + (f" The operations it covers are now in: {moved}." if moved else "")
+            + " Approvals of changed operations no longer apply; nothing changed in Fabric.",
             "success",
         )
 
@@ -3365,6 +3416,14 @@ class MigrationController:
             return
         self._busy_depth += 1
         self.widget.busy = True
+        if action in REPLANNING and self.rows and self._busy_depth == 1:
+            # Recording a decision re-plans every operation; on a large estate that takes
+            # a while, so say so before the controls lock.
+            self._status(
+                f"Recording the change and updating the plan for {len(self.rows):,} "
+                "operations. On a large estate this can take a few minutes; the tool is "
+                "usable again when it finishes."
+            )
         try:
             handler(data)
         except Exception as exc:

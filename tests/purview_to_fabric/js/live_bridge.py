@@ -33,8 +33,24 @@ def emit(message):
     sys.stdout.flush()
 
 
+def _make_controller():
+    """The offline fakes, or ``P2F_LIVE_FACTORY=path/to/file.py:function`` (for example a
+    controller over a copy of a real migration state)."""
+
+    spec = os.environ.get("P2F_LIVE_FACTORY")
+    if not spec:
+        return _controller()
+    import importlib.util
+
+    path, _, name = spec.rpartition(":")
+    module_spec = importlib.util.spec_from_file_location("p2f_live_factory", path)
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    return getattr(module, name)()
+
+
 def main():
-    controller, widget, *_ = _controller()
+    controller, widget, *_ = _make_controller()
     recorder = Recorder({k: v for k, v in vars(widget).items() if k != "sent"})
     controller.widget = recorder
     controller.handle({"action": "view", "view": "groups", "queue": "needs"})

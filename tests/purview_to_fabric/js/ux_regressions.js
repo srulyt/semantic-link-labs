@@ -60,6 +60,36 @@ const live = require("./live.js");
   if ($("[data-explore-path]")) { await click($("[data-explore-path]")); }
   const dc = $("[data-drill-queue]");
   out(dc && /in /.test(dc.getAttribute("aria-label") || ""), "#7 drill cell accessible name: " + (dc && dc.getAttribute("aria-label")));
-  console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
+  // Source-level drill-down: a visible chip, which clears the Source filter.
+  await click($('[data-tab="inventory"]'));
+  if ($("[data-explore-path='']") || !$("[data-drill-queue]")) await click($$("[data-explore-path]").find((b) => b.dataset.explorePath === "") || $("[data-explore-path]"));
+  const top = $$("[data-drill-queue]").find((b) => !b.dataset.drillSub);
+  if (top) {
+    await click(top);
+    out($$("[data-clear-scope]").length === 1 && (t.traits.decide.params || {}).source === top.dataset.drillSource, "a source-level drill-down shows a chip");
+    await click($("[data-clear-scope]"));
+    out(!(t.traits.decide.params || {}).source && !$("[data-clear-scope]"), "clearing it clears the Source filter");
+  }
+  // While the notebook works, the open detail panel stays (only locks and the status change).
+  await click($('[data-queue="needs"]'));
+  if (!$("[data-sub-expand]")) await click($("[data-group-toggle]"));
+  if (!$("[data-detail]")) await click($("[data-sub-expand]"));
+  await click($("[data-detail]"));
+  const closeBtn = $("[data-detail-close]");
+  t.apply({ busy: true, status: { message: "Recording the change", kind: "info" } }); await t.settle();
+  const locks = $$(".slls-p2f-detail [data-busy-lock]");
+  out(closeBtn.isConnected && !closeBtn.disabled && locks.length && locks.every((b) => b.disabled), "busy keeps the detail panel and locks only its actions");
+  // The Undo toast waits for the notebook to finish the change.
+  await click($("[data-detail-defer]"));
+  t.apply({ busy: true }); await t.settle();
+  await new Promise((r) => setTimeout(r, 9600));
+  out(!!$(".ui-toast-undo"), "Undo stays while the change is still being recorded");
+  t.apply({ busy: false }); await t.settle();
+  out(locks.every((b) => !b.isConnected || !b.disabled), "the locks are released when the notebook is done");
+  // Full screen exposes its state.
+  const fs = $("[data-fullscreen]");
+  const p0 = fs.getAttribute("aria-pressed"); await click(fs); const p1 = fs.getAttribute("aria-pressed"); await click(fs);
+  out(p0 === "false" && p1 === "true" && fs.getAttribute("aria-pressed") === "false", "full screen has aria-pressed");
+  out(!!$('[data-testid="tab-strip"]'), "the tab strip has a test id");  console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
   t.close(); process.exit(results.every(Boolean) && !errors.length ? 0 : 1);
 })().catch((e) => { console.log("HARNESS", e.stack); process.exit(1); });

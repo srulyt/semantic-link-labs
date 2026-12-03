@@ -2247,6 +2247,7 @@ _FULLSCREEN_BODY: str = r"""
         var label = on ? "Exit full screen" : "Full screen";
         btn.title = label;
         btn.setAttribute("aria-label", label);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
         getRoot().classList.toggle(fullscreenClass, cssFullscreen);
     }
     function enterFullscreen() {
@@ -3177,7 +3178,9 @@ function sllsKit(root, opt) {
     if (o.undo) el.querySelector(".ui-toast-undo").onclick = () => { kill(); try { o.undo(); } catch (e) {} };
     h.appendChild(el);
     while (h.children.length > 3) h.firstChild.remove();
-    setTimeout(kill, o.ms || (o.undo ? 9000 : 4000));
+    const wait = o.ms || (o.undo ? 9000 : 4000);
+    const later = () => { if (o.hold && o.hold()) setTimeout(later, 1000); else setTimeout(kill, wait); };
+    later();
     return el;
   };
 

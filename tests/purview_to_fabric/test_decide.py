@@ -813,3 +813,24 @@ def test_the_detail_panel_leaves_out_what_it_never_shows():
     op = widget.detail["operation"]
     assert op["op_id"] == mirror["op_id"] and op.get("fingerprint")
     assert not {"source_hashes", "source_keys", "destination"} & set(op)
+
+
+def test_a_saved_rule_says_where_the_operations_it_covers_went():
+    controller, widget, *_ = _controller()
+    group = _group_with(controller, widget, "connection")
+    scope = {"group": group["key"], "sub": "", "count": group["count"]}
+    controller.handle(
+        {
+            "action": "rule_preview",
+            "scope": scope,
+            "name": "Use conn",
+            "rule_action": {"intent": "input", "aspect": "connection", "value": "c1"},
+        }
+    )
+    preview = widget.decide["rule_preview"]
+    controller.handle(
+        {"action": "rule_save", "count": preview["count"], "digest": preview["digest"]}
+    )
+    covered = [r for r in controller.rows if r.get("rule") == "Use conn"]
+    assert covered and all(r["queue"] != "needs" for r in covered)
+    assert "The operations it covers are now in:" in widget.status["message"]
