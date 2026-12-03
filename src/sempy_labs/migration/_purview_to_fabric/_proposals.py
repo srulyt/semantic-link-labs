@@ -628,6 +628,15 @@ def apply_direct(
             "nothing was changed.",
             reasons,
         )
+    if session.persistence_error:
+        _save(session, "The change")  # raises: mutations are blocked
+    with session.one_save("The change"):
+        return _apply_valid(session, valid, rationale)
+
+
+def _apply_valid(
+    session: Any, valid: List[Dict[str, Any]], rationale
+) -> Dict[str, Any]:
     notes = [c for c in valid if c["aspect"] == "note"]
     decisions = [
         d

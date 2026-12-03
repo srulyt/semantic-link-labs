@@ -208,6 +208,33 @@ def _by_plan(rows: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Dict[str, An
     return grouped
 
 
+def index_of(
+    plan: Dict[str, Any], chain: List[Dict[str, Any]], rows: Iterable[Dict[str, Any]]
+) -> Optional[PlanIndex]:
+    """The order and operation hashes of ``plan`` from index rows of its chain
+    (``plan_id``, ``op_id``, ``position``, ``op_hash``; no operations needed), or None
+    when they do not make up the plan.
+
+    A delta written against it stays exact: an operation whose saved hash differs
+    from the new one is written again, and a saved row whose content does not match
+    its hash is refused when the plan is read.
+    """
+
+    grouped = _by_plan(rows)
+    base_rows = list((grouped.get(chain[0]["plan_id"]) or {}).values())
+    try:
+        order = _order(chain, base_rows)
+    except ValueError:
+        return None
+    hashes: Dict[str, str] = {}
+    for header in chain:
+        for op_id, row in (grouped.get(header["plan_id"]) or {}).items():
+            hashes[op_id] = row["op_hash"]
+    if len(order) != plan.get("operation_count") or any(o not in hashes for o in order):
+        return None
+    return PlanIndex(plan, [h["plan_id"] for h in chain], order, hashes)
+
+
 def assemble(
     plan: Dict[str, Any], chain: List[Dict[str, Any]], rows: Iterable[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:

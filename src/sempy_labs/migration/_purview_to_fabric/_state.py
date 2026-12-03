@@ -12,6 +12,7 @@ All stores persist the same versioned contract (``_contract``):
 * :class:`MemoryStateStore` - for tests and previews.
 """
 
+import concurrent.futures
 import contextlib
 import copy
 import json
@@ -228,6 +229,17 @@ class StateStore:
         raise NotImplementedError(
             f"The {self.description} cannot read plan operations."
         )
+
+    def load_plan_operation_index(
+        self, migration_id: str, plan_ids: List[str]
+    ) -> List[Dict[str, Any]]:
+        """``plan_id``, ``op_id``, ``position`` and ``op_hash`` of the saved
+        ``plan_operations`` rows of some revisions, without the operations."""
+
+        return [
+            {k: r.get(k) for k in ("plan_id", "op_id", "position", "op_hash")}
+            for r in self.load_plan_operations(migration_id, plan_ids)
+        ]
 
 
 def _safe_id(migration_id: str) -> str:
@@ -642,6 +654,40 @@ def table_name(collection: str) -> str:
     return f"{TABLE_PREFIX}{collection}"
 
 
+_CACHE_INIT = threading.Lock()
+# Delta operations that change no rows: cached reads stay valid across them.
+_BENIGN_OPERATIONS = ("OPTIMIZE", "SET TBLPROPERTIES")
+
+
+def _checkpoint_version(snapshot: Any) -> Optional[int]:
+    """The version of a JVM snapshot's last checkpoint (-1: none), or None if unknown."""
+
+    segment = snapshot.logSegment()
+    try:
+        return int(segment.checkpointProvider().version())
+    except Exception:
+        option = segment.checkpointVersionOpt()  # Delta 2.x
+        return int(option.get()) if option.isDefined() else -1
+
+
+# Delta writes a checkpoint every N commits of a table synchronously, inside the
+# commit that reaches it (seen in Fabric: 3.5-24 s; Spark's default N is 10). The
+# state tables get small commits all the time, so this store writes their
+# checkpoints in the background instead (about 4 s, while nobody waits), once a
+# table is this many commits past its last one; that also keeps reads fast (5 s
+# with 60 commits to replay, 1.7 s after a checkpoint).
+CHECKPOINT_IN_BACKGROUND_AFTER = 25
+# Delta's own interval stays only as a safety net, far beyond that.
+CHECKPOINT_INTERVAL = 1000
+_TABLE_CONFIGURATION = {"delta.checkpointInterval": str(CHECKPOINT_INTERVAL)}
+
+
+def _row_key(row: Dict[str, Any]) -> tuple:
+    """Which of two rows of a record is the later one."""
+
+    return (int(row["revision"]), str(row.get("saved_at") or ""))
+
+
 _LEASE_SCHEMA = (
     "migration_id STRING, op_id STRING, owner STRING, actor STRING, "
     "acquired_at DOUBLE, expires_at DOUBLE"
@@ -690,6 +736,115 @@ class LakehouseStateStore(StateStore):
         # deltalake and this storage token (``https://storage.azure.com``).
         self.onelake_token = onelake_token
 
+    # Reads are cached per table version: a table no session wrote since this store
+    # last read it is not read again (each Spark read costs about a second).
+    def _cache(self) -> Dict[Any, Any]:
+        if getattr(self, "_row_cache", None) is None:
+            with _CACHE_INIT:
+                if getattr(self, "_row_cache", None) is None:
+                    self._known_tables = set()
+                    self._benign_versions = {}
+                    self._cache_lock = threading.Lock()
+                    self._row_cache = {}
+        return self._row_cache
+
+    def _version(self, path: str) -> Optional[int]:
+        """The table's current Delta version; -1 when the table does not exist, None
+        when it cannot be told cheaply (then reads are not cached)."""
+
+        from sempy_labs._helper_functions import _pure_python_notebook
+
+        try:
+            if self._direct or _pure_python_notebook():
+                from deltalake import DeltaTable
+
+                try:
+                    table = DeltaTable(path, storage_options=self._storage_options())
+                except Exception as exc:
+                    if type(exc).__name__ == "TableNotFoundError":
+                        return -1
+                    raise
+                return table.version()
+            return self._spark_version(path)
+        except Exception:
+            return None
+
+    def _spark_version(self, path: str) -> Optional[int]:
+        from sempy_labs._helper_functions import _create_spark_session
+
+        spark = _create_spark_session()
+        mode = getattr(self, "_version_mode", None)
+        if mode != "list":
+            try:
+                version = int(self._jvm_snapshot(spark, path).version())
+                self._version_mode = "deltalog"
+                return max(version, -1)
+            except Exception:
+                self._version_mode = "list"
+        import notebookutils
+
+        names = [f.name for f in notebookutils.fs.ls(path.rstrip("/") + "/_delta_log")]
+        versions = [
+            int(n[: -len(".json")])
+            for n in names
+            if n.endswith(".json") and n[: -len(".json")].isdigit()
+        ]
+        return max(versions) if versions else None
+
+    def _note_append(
+        self,
+        collection: str,
+        path: str,
+        rows: List[Dict[str, Any]],
+        version: Optional[int] = None,
+    ):
+        """Keep cached reads of a table this store appended to current: when the append
+        is the only commit since the cached read, the rows are added to the cache."""
+
+        cache = self._cache()
+        with self._cache_lock:
+            self._known_tables.add(path)
+            entries = [k for k in cache if k[1] == collection]
+        if not entries:
+            return
+        if version is None:
+            version = self._version(path)
+        with self._cache_lock:
+            for key in entries:
+                cached = cache.get(key)
+                if cached is None:
+                    continue
+                benign = self._benign_versions.get(path, set())
+                if (
+                    version is None
+                    or version <= cached[0]
+                    or any(v not in benign for v in range(cached[0] + 1, version))
+                ):
+                    cache.pop(key, None)
+                    continue
+                mine = [r for r in rows if key[2] in (None, r.get("migration_id"))]
+                if key[0] == "rows":
+                    cache[key] = (version, cached[1] + mine)
+                else:  # "latest": {record_id: index row} and the full rows read
+                    latest, full, contract_version = cached[1]
+                    latest, full = dict(latest), dict(full)
+                    for row in mine:
+                        current = latest.get(row["record_id"])
+                        if current is None or _row_key(row) > _row_key(current):
+                            latest[row["record_id"]] = row
+                            full[row["record_id"]] = row
+                    cache[key] = (
+                        version,
+                        (
+                            latest,
+                            full,
+                            max(
+                                [contract_version]
+                                + [int(r["contract_version"]) for r in mine]
+                            ),
+                        ),
+                    )
+
     @property
     def _direct(self) -> bool:
         return getattr(self, "onelake_token", None) is not None
@@ -710,6 +865,15 @@ class LakehouseStateStore(StateStore):
         return write_deltalake
 
     def _exists(self, path: str) -> bool:
+        self._cache()
+        if path in self._known_tables:
+            return True  # tables of the state are never removed by the tool
+        found = self._exists_uncached(path)
+        if found:
+            self._known_tables.add(path)
+        return found
+
+    def _exists_uncached(self, path: str) -> bool:
         if self._direct:
             self._delta_writer()
             from deltalake import DeltaTable
@@ -796,19 +960,28 @@ class LakehouseStateStore(StateStore):
         latest row only (version 1 plan rows hold whole plans, superseded on upgrade).
         """
 
+        cache = self._cache()
+        key = ("latest", collection, migration_id)
+        path = self._path(collection)
+        table_version = self._version(path)
+        if table_version == -1:
+            cache[key] = (-1, ({}, {}, 0))
+            return [], 0
+        cached = cache.get(key)
+        if table_version is not None and cached and cached[0] == table_version:
+            latest, full, version = cached[1]
+            return self._latest(list(full.values())), version
         scope = [("migration_id", "=", migration_id)]
         index = self._read_table(collection, scope, _INDEX_COLUMNS)
         if not index:
+            if table_version is not None:
+                cache[key] = (table_version, ({}, {}, 0))
             return [], 0
         version = max(int(r["contract_version"]) for r in index)
         latest: Dict[str, Dict[str, Any]] = {}
         for row in index:
             current = latest.get(row["record_id"])
-            key = (int(row["revision"]), str(row.get("saved_at") or ""))
-            if current is None or key > (
-                int(current["revision"]),
-                str(current.get("saved_at") or ""),
-            ):
+            if current is None or _row_key(row) > _row_key(current):
                 latest[row["record_id"]] = row
         rows = self._read_table(
             collection,
@@ -823,12 +996,37 @@ class LakehouseStateStore(StateStore):
             ],
         )
         wanted = {(k, str(r["saved_at"])) for k, r in latest.items()}
-        return (
-            self._latest(
-                [r for r in rows if (r["record_id"], str(r["saved_at"])) in wanted]
-            ),
-            version,
+        full = {
+            r["record_id"]: r
+            for r in rows
+            if (r["record_id"], str(r["saved_at"])) in wanted
+        }
+        if table_version is not None:
+            cache[key] = (table_version, (latest, full, version))
+        return self._latest(list(full.values())), version
+
+    def load_plan_operation_index(self, migration_id, plan_ids):
+        if not plan_ids:
+            return []
+        rows = self._read_table(
+            "plan_operations",
+            [("migration_id", "=", migration_id), ("plan_id", "in", list(plan_ids))],
+            [
+                "record_id",
+                "revision",
+                "saved_at",
+                "plan_id",
+                "op_id",
+                "position",
+                "op_hash",
+            ],
         )
+        latest: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            current = latest.get(row["record_id"])
+            if current is None or _row_key(row) > _row_key(current):
+                latest[row["record_id"]] = row
+        return list(latest.values())
 
     def load_plan_operations(self, migration_id, plan_ids, op_ids=None):
         if not plan_ids:
@@ -844,7 +1042,26 @@ class LakehouseStateStore(StateStore):
     def _read_rows(
         self, collection: str, migration_id: Optional[str]
     ) -> List[Dict[str, Any]]:
+        cache = self._cache()
+        key = ("rows", collection, migration_id)
         path = self._path(collection)
+        # Taken before reading: the rows read are at least as new as this version.
+        version = self._version(path)
+        if version == -1:
+            cache[key] = (-1, [])  # created by a later append: version 0
+            return []
+        cached = cache.get(key)
+        if version is not None and cached and cached[0] == version:
+            return list(cached[1])
+        rows = self._read_rows_uncached(path, migration_id)
+        if version is not None:
+            # Read after the version was taken: at least as new as the version says.
+            cache[key] = (version, list(rows))
+        return rows
+
+    def _read_rows_uncached(
+        self, path: str, migration_id: Optional[str]
+    ) -> List[Dict[str, Any]]:
         if not self._exists(path):
             return []
         if self._direct:
@@ -902,7 +1119,13 @@ class LakehouseStateStore(StateStore):
         return self._latest(self._read_rows(collection, migration_id))
 
     def load_collections(self, migration_id, names):
-        return {n: self._records(n, migration_id) for n in names}
+        names = list(names)
+        if len(names) < 2:
+            return {n: self._records(n, migration_id) for n in names}
+        # Tables are read in parallel; each read waits mostly on storage.
+        with concurrent.futures.ThreadPoolExecutor(min(8, len(names))) as pool:
+            futures = {n: pool.submit(self._records, n, migration_id) for n in names}
+            return {n: f.result() for n, f in futures.items()}
 
     def latest_record(self, migration_id, collection, record_id):
         rows = [
@@ -1078,7 +1301,10 @@ class LakehouseStateStore(StateStore):
                 pa.Table.from_pandas(frame, schema=schema, preserve_index=False),
                 mode="append",
                 storage_options=self._storage_options(),
+                configuration=_TABLE_CONFIGURATION,  # applied when it creates the table
             )
+            self._note_append(collection, path, rows)
+            self._count_deltalake_commit(path)
             return
         from pyspark.sql.types import (
             BooleanType,
@@ -1097,9 +1323,166 @@ class LakehouseStateStore(StateStore):
             ]
         )
         spark = _create_spark_session()
-        spark.createDataFrame(frame, schema).write.mode("append").format("delta").save(
-            path
+        writer = (
+            spark.createDataFrame(frame, schema).write.mode("append").format("delta")
         )
+        if self._prepare_spark_table(spark, path):
+            writer = writer.option("delta.checkpointInterval", str(CHECKPOINT_INTERVAL))
+        writer.save(path)
+        self._after_spark_append(spark, collection, path, rows)
+
+    def _after_spark_append(self, spark: Any, collection: str, path: str, rows) -> None:
+        version = checkpointed = None
+        try:
+            snapshot = self._jvm_snapshot(spark, path)
+            version = int(snapshot.version())
+            checkpointed = _checkpoint_version(snapshot)
+        except Exception:
+            pass
+        self._note_append(collection, path, rows, version=version)
+        if (
+            version is not None
+            and checkpointed is not None
+            and version - checkpointed >= CHECKPOINT_IN_BACKGROUND_AFTER
+        ):
+            self._maintain_in_background(spark, path)
+
+    def _count_deltalake_commit(self, path: str) -> None:
+        """deltalake: maintain the table in the background every so many commits."""
+
+        self._cache()
+        with self._cache_lock:
+            counts = getattr(self, "_commit_counts", None)
+            if counts is None:
+                counts = self._commit_counts = {}
+            counts[path] = counts.get(path, 0) + 1
+            due = counts[path] % CHECKPOINT_IN_BACKGROUND_AFTER == 0
+        if due:
+            self._maintain_in_background(None, path)
+
+    def _benign(self, path: str, history: List[Dict[str, Any]], since: int) -> None:
+        """Remember versions after ``since`` that changed no rows (compaction, table
+        properties), so cached reads stay valid across them."""
+
+        versions = {
+            int(h["version"])
+            for h in history
+            if h.get("version") is not None
+            and int(h["version"]) > since
+            and h.get("operation") in _BENIGN_OPERATIONS
+        }
+        if versions:
+            with self._cache_lock:
+                self._benign_versions.setdefault(path, set()).update(versions)
+
+    def _maintain_in_background(self, spark: Any, path: str) -> None:
+        """Compact the table's small files and write its checkpoint on one background
+        worker (once at a time per table): each commit adds a file, and reads slow
+        down as they pile up (seen in Fabric: 25 s for 141 files of a few rows)."""
+
+        self._cache()
+        with self._cache_lock:
+            busy = getattr(self, "_checkpointing", None)
+            if busy is None:
+                busy = self._checkpointing = set()
+                self._maintenance = concurrent.futures.ThreadPoolExecutor(
+                    1, thread_name_prefix="p2f-state-maintenance"
+                )
+            if path in busy:
+                return
+            busy.add(path)
+
+        def maintain():
+            try:
+                if spark is None:
+                    from deltalake import DeltaTable
+
+                    table = DeltaTable(path, storage_options=self._storage_options())
+                    since = table.version()
+                    table.optimize.compact()
+                    table = DeltaTable(path, storage_options=self._storage_options())
+                    self._benign(path, table.history(10), since)
+                    table.create_checkpoint()
+                else:
+                    from delta.tables import DeltaTable
+
+                    since = int(self._jvm_snapshot(spark, path).version())
+                    table = DeltaTable.forPath(spark, path)
+                    table.optimize().executeCompaction()
+                    history = [
+                        r.asDict()
+                        for r in table.history(10)
+                        .select("version", "operation")
+                        .collect()
+                    ]
+                    self._benign(path, history, since)
+                    spark._jvm.org.apache.spark.sql.delta.DeltaLog.forTable(
+                        spark._jsparkSession, path
+                    ).checkpoint()
+            except Exception:
+                pass  # only speed is at stake
+            finally:
+                with self._cache_lock:
+                    busy.discard(path)
+
+        self._maintenance.submit(maintain)
+
+    def _prepare_spark_table(self, spark: Any, path: str) -> bool:
+        """Once per table and store: True when the table does not exist yet (it is
+        created with the checkpoint interval); an existing table with a shorter
+        interval gets it set once. Problems only cost speed, so they are ignored."""
+
+        self._cache()
+        with self._cache_lock:
+            tuned = getattr(self, "_tuned_tables", None)
+            if tuned is None:
+                tuned = self._tuned_tables = set()
+            if path in tuned:
+                return False
+            tuned.add(path)
+        try:
+            snapshot = self._jvm_snapshot(spark, path)
+            if int(snapshot.version()) < 0:
+                return True
+            current = (
+                snapshot.metadata().configuration().get("delta.checkpointInterval")
+            )
+            if current.isDefined() and int(current.get()) >= CHECKPOINT_INTERVAL:
+                return False
+            # The path is the store's own table path (IDs and fixed names only).
+            spark.sql(
+                f"ALTER TABLE delta.`{path}` SET TBLPROPERTIES "
+                f"('delta.checkpointInterval' = '{CHECKPOINT_INTERVAL}')"
+            )
+            from delta.tables import DeltaTable
+
+            history = DeltaTable.forPath(spark, path).history(3)
+            self._benign(
+                path,
+                [r.asDict() for r in history.select("version", "operation").collect()],
+                int(snapshot.version()),
+            )
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _jvm_snapshot(spark: Any, path: str) -> Any:
+        """The table's current snapshot from the JVM's Delta log (cached per table;
+        it lists only the commits after the last checkpoint)."""
+
+        jvm = spark._jvm
+        log = jvm.org.apache.spark.sql.delta.DeltaLog.forTable(
+            spark._jsparkSession, path
+        )
+        empty = jvm.scala.Option.empty()
+        for args in ((False, empty, empty), (False, empty), (False,)):
+            try:
+                return log.update(*args)
+            except Exception as exc:
+                if "does not exist" not in str(exc):
+                    raise
+        raise RuntimeError("DeltaLog.update has an unknown signature.")
 
     def save(self, state: MigrationState) -> None:
         migration = state.migration
@@ -1109,11 +1492,10 @@ class LakehouseStateStore(StateStore):
             )
         saved_at = utc_now()
         pending = state.pending_records()
-        # Plan operations before the plan records that refer to them.
-        order = sorted(pending, key=lambda c: c != "plan_operations")
-        for collection in order:
+
+        def rows_of(collection):
             records = pending[collection]
-            rows = [
+            return [
                 {
                     "migration_id": migration["migration_id"],
                     "record_id": record["record_id"],
@@ -1131,8 +1513,30 @@ class LakehouseStateStore(StateStore):
                 }
                 for record in records
             ]
-            with quiet_output():
-                self._append(collection, rows)
+
+        # One commit per table; independent tables are committed in parallel (unless
+        # parallel_commits is off), and plan records only after the plan operations
+        # they refer to.
+        phases = [
+            [c for c in pending if c != "plans"],
+            [c for c in pending if c == "plans"],
+        ]
+        if not getattr(self, "parallel_commits", True):
+            phases = [[c] for phase in phases for c in phase]
+        with quiet_output():
+            for phase in phases:
+                if len(phase) == 1:
+                    self._append(phase[0], rows_of(phase[0]))
+                elif phase:
+                    with concurrent.futures.ThreadPoolExecutor(len(phase)) as pool:
+                        futures = [
+                            pool.submit(lambda c: self._append(c, rows_of(c)), c)
+                            for c in phase
+                        ]
+                        errors = [f.exception() for f in futures]
+                    failed = next((e for e in errors if e is not None), None)
+                    if failed is not None:
+                        raise failed
         state.mark_saved()
 
     def write_read_model(self, name, migration_id, rows, schema):

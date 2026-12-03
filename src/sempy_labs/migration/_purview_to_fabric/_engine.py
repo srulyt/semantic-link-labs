@@ -5,6 +5,8 @@ source, a Fabric adapter and a state store - so the same engine runs inside a
 Fabric notebook and offline against fakes.
 """
 
+import concurrent.futures
+import contextlib
 import json
 import re
 import time
@@ -182,6 +184,10 @@ class MigrationSession:
         self._plan_indexes: Dict[str, plan_storage.PlanIndex] = {}
         self._held_plans: set = set()
         self._saved_ops: Optional[Tuple[str, List[Dict[str, Any]]]] = None
+        # Inside one_save(): saves are collected into one store save at its end.
+        self._saving_later = False
+        # (plan_id, future rows) of a plan index read ahead in the background.
+        self._index_ahead: Optional[Tuple[str, Any]] = None
         # During an inventory, small scopes are saved together at most this often.
         self.inventory_save_seconds = 30.0
         self._last_inventory_save = 0.0
@@ -224,6 +230,7 @@ class MigrationSession:
         # A new connection plans in full first (the cache holds the previous state).
         self._plan_cache = None
         self._plan_indexes, self._held_plans, self._saved_ops = {}, set(), None
+        self._index_ahead = None
         fabric_tenant = self.fabric.tenant_id()
         actor = self.fabric.actor() or {}
         workspace_problem = None
@@ -420,8 +427,13 @@ class MigrationSession:
             )
 
     def _try_save(self, what: str) -> bool:
-        """Save the state; on failure record why later mutations are blocked (AC-47.3)."""
+        """Save the state; on failure record why later mutations are blocked (AC-47.3).
 
+        Inside :meth:`one_save` the records stay pending and are saved at its end.
+        """
+
+        if self._saving_later:
+            return True
         try:
             self.store.save(self._require_connected())
             return True
@@ -434,6 +446,39 @@ class MigrationSession:
                 "decisions, approvals and execution are blocked in this session."
             )
             return False
+
+    @contextlib.contextmanager
+    def one_save(self, what: str):
+        """Save everything recorded inside the block (decisions, the revised plan, events)
+        in one store save at its end.
+
+        Each save of a Delta store commits one or more tables; a decision used to save
+        three to five times. The records are saved even when the block raises; when
+        they cannot be saved, later mutations are blocked (AC-47.3) and
+        :class:`MigrationBlockedError` is raised.
+        """
+
+        if self._saving_later:
+            yield  # already inside one: saved by the outermost block
+            return
+        state = self._require_connected()
+        self._saving_later = True
+        failed = None
+        try:
+            yield
+        finally:
+            self._saving_later = False
+            try:
+                self.store.save(state)
+            except Exception as exc:
+                self.persistence_error = (
+                    f"{what} could not be saved to the {self.store.description} "
+                    f"({type(exc).__name__}); your access may not allow updates, so "
+                    "decisions, approvals and execution are blocked in this session."
+                )
+                failed = exc
+        if failed is not None:
+            raise MigrationBlockedError(self.persistence_error) from failed
 
     def _event(self, kind: str, properties: Dict[str, Any]) -> None:
         state = self.state
@@ -1194,17 +1239,59 @@ class MigrationSession:
         if latest is None or "operations" in latest:
             return None
         try:
-            # Read back and checked: an altered row is never carried into a delta.
-            operations = self.saved_operations(plan=latest)
-            chain = [h["plan_id"] for h in self._chain(latest)]
+            chain, rows, missing = self._index_parts(latest)
+            if missing:
+                ahead = self._index_ahead
+                self._index_ahead = None
+                if ahead is not None and ahead[0] == latest["plan_id"]:
+                    rows += ahead[1].result()
+                else:
+                    rows += self._read_index(missing)
+            return plan_storage.index_of(latest, chain, rows)
         except Exception:
             return None  # write a base
-        return plan_storage.PlanIndex(
-            latest,
-            chain,
-            [op["op_id"] for op in operations],
-            {op["op_id"]: plan_storage.op_hash(op) for op in operations},
+
+    def _index_parts(self, plan: Dict[str, Any]):
+        """``(chain, index rows held in memory, plan IDs whose rows are not held)``."""
+
+        chain = self._chain(plan)
+        held = {h["plan_id"] for h in chain if h["plan_id"] in self._held_plans}
+        rows = [
+            r
+            for r in self._require_connected().records("plan_operations")
+            if r["plan_id"] in held
+        ]
+        return chain, rows, [h["plan_id"] for h in chain if h["plan_id"] not in held]
+
+    def _read_index(self, plan_ids: List[str]) -> List[Dict[str, Any]]:
+        # Only the operation IDs, positions and hashes are read, not the operations
+        # (seen in Fabric: 5.6 s for a whole plan of 8.8k operations).
+        return self.store.load_plan_operation_index(
+            self._require_connected().migration["migration_id"], plan_ids
         )
+
+    def _read_index_ahead(self, plan: Dict[str, Any]) -> None:
+        """Read the index of a saved plan this session did not write in the background,
+        so the first decision does not wait for it (seen in Fabric: 5 s)."""
+
+        kind = plan.get("kind", "migration")
+        known = self._plan_indexes.get(kind)
+        if (known is not None and known.plan_id == plan["plan_id"]) or (
+            self._index_ahead is not None and self._index_ahead[0] == plan["plan_id"]
+        ):
+            return
+        try:
+            _, _, missing = self._index_parts(plan)
+        except Exception:
+            return
+        if not missing:
+            return
+        pool = getattr(self, "_index_pool", None)
+        if pool is None:
+            pool = self._index_pool = concurrent.futures.ThreadPoolExecutor(
+                1, thread_name_prefix="p2f-plan-index"
+            )
+        self._index_ahead = (plan["plan_id"], pool.submit(self._read_index, missing))
 
     def _adopt_plan_records(self, state: contract.MigrationState) -> None:
         """Adopt plan records other sessions saved (small), so a new revision is
@@ -1381,6 +1468,8 @@ class MigrationSession:
             latest = self._save_plan(
                 state, "migration", record, built["operations"], "plan_revised"
             )
+        elif plan_storage.is_stored(latest) and "operations" not in latest:
+            self._read_index_ahead(latest)
         plan = dict(latest)
         plan["operations"] = built["operations"]
         plan["deferred"] = built["deferred"]
@@ -1520,6 +1609,10 @@ class MigrationSession:
             raise MigrationBlockedError(
                 f"{self.persistence_error} Decisions cannot be recorded until it is."
             )
+        with self.one_save("The decision"):
+            return self._decide_many(state, decisions, reason, suggested, rule, replan)
+
+    def _decide_many(self, state, decisions, reason, suggested, rule, replan):
         # Adopt others' recent decisions first, so these are based on the latest
         # known values and a true concurrent conflict is detectable.
         self._adopt_recent(state)
@@ -1554,14 +1647,7 @@ class MigrationSession:
                 # Recorded by a group rule; an individual decision is an exception to it.
                 decision["provenance"]["rule"] = rule
             state.put("decisions", decision)
-        try:
-            self.store.save(state)
-        except Exception as exc:
-            self.persistence_error = (
-                f"The decision could not be saved to the {self.store.description} "
-                f"({type(exc).__name__}); your access may not allow updates."
-            )
-            raise MigrationBlockedError(self.persistence_error) from exc
+        # Saved with the revised plan when one_save() ends.
         # Before the first inventory there is nothing to plan (e.g. readiness evidence).
         if not replan or state.latest_snapshot() is None:
             return {}

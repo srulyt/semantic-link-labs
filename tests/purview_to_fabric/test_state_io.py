@@ -1,0 +1,389 @@
+"""Few, cheap state reads and writes per decision (Delta commits cost seconds in Fabric)."""
+
+import concurrent.futures
+import os
+import sys
+import threading
+import time
+import types
+from types import SimpleNamespace
+
+import pytest
+
+from sempy_labs.migration._purview_to_fabric import _contract as contract
+from sempy_labs.migration._purview_to_fabric._engine import MigrationBlockedError
+from sempy_labs.migration._purview_to_fabric._proposals import (
+    PlanContext,
+    apply_direct,
+)
+from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
+from tests.purview_to_fabric import fakes
+from tests.purview_to_fabric.test_plan_storage import _LocalLakehouse, _first
+
+
+def _session(store):
+    session, _ = fakes.make_session(
+        store=store, fabric=fakes.FakeFabric(), fabric_assets=True
+    )
+    session.connect()
+    session.inventory()
+    return session
+
+
+def test_a_decision_and_its_revised_plan_are_saved_once():
+    store = MemoryStateStore()
+    session = _session(store)
+    plan = session.plan()
+    ready = _first(plan, status="ready")
+    before = store.saves
+    session.assign([ready], actor="ren@contoso.com")
+    assert store.saves == before + 1
+    before = store.saves
+    apply_direct(
+        session,
+        [{"intent": "review", "op_id": ready, "value": {"status": "deferred"}}],
+        ctx=PlanContext(session, session._replan()),
+    )
+    assert store.saves == before + 1
+    saved = store.documents[session.state.migration["migration_id"]]
+    assert any(e["kind"] == "changes_recorded" for e in saved["events"])
+    assert session.latest_plan()["plan_id"] in {p["plan_id"] for p in saved["plans"]}
+
+
+def test_a_decision_that_cannot_be_saved_still_blocks_mutations():
+    store = MemoryStateStore()
+    session = _session(store)
+    session.plan()
+    store.fail_saves = True
+    with pytest.raises(MigrationBlockedError, match="could not be saved"):
+        session.decide(_first(session.plan(), status="ready"), "wave", "W")
+    store.fail_saves = False
+    with pytest.raises(MigrationBlockedError):
+        session.decide(_first(session.plan(), status="ready"), "wave", "W")
+
+
+def test_unchanged_tables_are_not_read_again_and_writes_by_others_are(tmp_path):
+    pytest.importorskip("deltalake")
+    store = _LocalLakehouse(str(tmp_path))
+    session = _session(store)
+    plan = session.plan()
+    mid = session.state.migration["migration_id"]
+    reads = []
+    real = store._read_rows_uncached
+
+    def spy(path, migration_id):
+        reads.append(path.rsplit("purview_migration_", 1)[-1])
+        return real(path, migration_id)
+
+    store._read_rows_uncached = spy
+    names = ["decisions", "approvals", "tasks", "comments"]
+    store.load_collections(mid, names)
+    reads.clear()
+    store.load_collections(mid, names)
+    assert reads == []
+    # This session's own decision is added to the cache, not read back.
+    session.assign([_first(plan, status="ready")], actor="ren@contoso.com")
+    reads.clear()
+    decisions = store.load_collections(mid, ["decisions"])["decisions"]
+    assert reads == [] and any(d["choice"] == "assign" for d in decisions)
+    # A decision another session saved is read.
+    other = _LocalLakehouse(str(tmp_path))
+    state = contract.MigrationState()
+    state.put("migration", session.state.migration)
+    state.put(
+        "decisions",
+        contract.make_decision(mid, None, "x", "wave", {"value": "W9"}, "someone"),
+    )
+    state._dirty["migration"].clear()
+    other.save(state)
+    decisions = store.load_collections(mid, ["decisions"])["decisions"]
+    assert reads == ["decisions"]
+    assert any((d.get("destination") or {}).get("value") == "W9" for d in decisions)
+    # Plan records: read once, then kept current by this session's own revisions.
+    store.load_collections(mid, ["plans"])
+    revised = session.set_wave([_first(plan, status="ready")], "Wave 3")
+    calls = []
+    store._read_table = lambda *a, **k: calls.append(a) or []
+    plans = store.load_collections(mid, ["plans"])["plans"]
+    assert calls == [] and revised["plan_id"] in {p["plan_id"] for p in plans}
+
+
+def test_plan_records_are_committed_after_their_operations(tmp_path):
+    pytest.importorskip("deltalake")
+    store = _LocalLakehouse(str(tmp_path))
+    session = _session(store)
+    plan = session.plan()
+    events = []
+    lock = threading.Lock()
+    real = store._append
+
+    def append(collection, rows):
+        with lock:
+            events.append(("start", collection))
+        if collection == "plan_operations":
+            time.sleep(0.2)
+        real(collection, rows)
+        with lock:
+            events.append(("end", collection))
+
+    store._append = append
+    session.assign([_first(plan, status="ready")], actor="ren@contoso.com")
+    collections = {c for _, c in events}
+    assert {"decisions", "plan_operations", "plans", "events"} <= collections
+    assert events.index(("start", "plans")) > events.index(("end", "plan_operations"))
+    # The other tables were committed together, not one after another.
+    first_end = min(i for i, e in enumerate(events) if e[0] == "end")
+    assert sum(1 for e in events[:first_end] if e[0] == "start") >= 3
+
+
+def test_spark_table_versions_fall_back_to_listing_the_delta_log(monkeypatch):
+    import sempy_labs._helper_functions as helpers
+    from sempy_labs.migration._purview_to_fabric._state import LakehouseStateStore
+
+    class NoDeltaLog:
+        def __getattr__(self, name):
+            raise RuntimeError("no Delta log class")
+
+    spark = SimpleNamespace(_jvm=NoDeltaLog(), _jsparkSession=None)
+    monkeypatch.setattr(helpers, "_pure_python_notebook", lambda: False)
+    monkeypatch.setattr(helpers, "_create_spark_session", lambda: spark)
+    names = [
+        "00000000000000000009.json",
+        "00000000000000000010.checkpoint.parquet",
+        "00000000000000000010.json",
+        "00000000000000000010.crc",
+        "_last_checkpoint",
+        "00000000000000000011.json",
+    ]
+    utils = types.ModuleType("notebookutils")
+    utils.fs = SimpleNamespace(ls=lambda p: [SimpleNamespace(name=n) for n in names])
+    monkeypatch.setitem(sys.modules, "notebookutils", utils)
+    store = object.__new__(LakehouseStateStore)
+    assert store._version("abfss://ws@onelake/lh/Tables/t") == 11
+    utils.fs.ls = lambda p: (_ for _ in ()).throw(FileNotFoundError(p))
+    assert store._version("abfss://ws@onelake/lh/Tables/missing") is None
+
+
+def test_state_tables_leave_checkpoints_to_the_background(tmp_path):
+    pytest.importorskip("deltalake")
+    from deltalake import DeltaTable
+
+    store = _LocalLakehouse(str(tmp_path))
+    _session(store).plan()
+    for name in ("migration", "plans", "plan_operations", "events"):
+        table = DeltaTable(store._path(name))
+        assert table.metadata().configuration["delta.checkpointInterval"] == "1000"
+
+
+class _Option:
+    def __init__(self, value=None):
+        self.value = value
+
+    def isDefined(self):
+        return self.value is not None
+
+    def get(self):
+        return self.value
+
+
+class _FakeJvmSpark:
+    """Spark whose JVM Delta log reports given table versions and properties."""
+
+    def __init__(self, tables, checkpoints=None):
+        self.tables = tables  # path -> (version, {property: value})
+        self.checkpoints = checkpoints or {}  # path -> last checkpoint version
+        self.checkpointed = []
+        self.statements = []
+        outer = self
+
+        class Snapshot:
+            def __init__(self, path):
+                self.path = path
+
+            def version(self):
+                return outer.tables.get(self.path, (-1, {}))[0]
+
+            def logSegment(self):
+                version = outer.checkpoints.get(self.path, -1)
+                return SimpleNamespace(
+                    checkpointProvider=lambda: SimpleNamespace(version=lambda: version)
+                )
+
+            def metadata(self):
+                config = outer.tables.get(self.path, (-1, {}))[1]
+                return SimpleNamespace(
+                    configuration=lambda: SimpleNamespace(
+                        get=lambda k: _Option(config.get(k))
+                    )
+                )
+
+        class Log:
+            def __init__(self, path):
+                self.path = path
+
+            def update(self, *args):
+                if len(args) != 3:
+                    raise RuntimeError("Method update([]) does not exist")
+                return Snapshot(self.path)
+
+            def checkpoint(self):
+                outer.checkpointed.append(self.path)
+
+        delta = SimpleNamespace(DeltaLog=SimpleNamespace(forTable=lambda s, p: Log(p)))
+        self._jvm = SimpleNamespace(
+            org=SimpleNamespace(
+                apache=SimpleNamespace(
+                    spark=SimpleNamespace(sql=SimpleNamespace(delta=delta))
+                )
+            ),
+            scala=SimpleNamespace(Option=SimpleNamespace(empty=lambda: None)),
+        )
+        self._jsparkSession = None
+
+    def sql(self, text):
+        self.statements.append(text)
+
+
+def test_spark_tables_get_the_checkpoint_interval_once():
+    from sempy_labs.migration._purview_to_fabric._state import LakehouseStateStore
+
+    spark = _FakeJvmSpark(
+        {
+            "old": (40, {}),
+            "tuned": (40, {"delta.checkpointInterval": "1000"}),
+            "short": (40, {"delta.checkpointInterval": "100"}),
+        }
+    )
+    store = object.__new__(LakehouseStateStore)
+    assert store._prepare_spark_table(spark, "new") is True  # created with it
+    assert store._prepare_spark_table(spark, "tuned") is False
+    assert store._prepare_spark_table(spark, "old") is False
+    assert store._prepare_spark_table(spark, "old") is False
+    assert store._prepare_spark_table(spark, "short") is False
+    assert spark.statements == [
+        f"ALTER TABLE delta.`{name}` SET TBLPROPERTIES ('delta.checkpointInterval' = '1000')"
+        for name in ("old", "short")
+    ]
+
+
+def test_tables_far_past_their_checkpoint_are_maintained_in_the_background(
+    monkeypatch,
+):
+    from sempy_labs.migration._purview_to_fabric._state import LakehouseStateStore
+
+    compacted = []
+
+    class FakeDeltaTable:
+        def __init__(self, path):
+            self.path = path
+
+        @classmethod
+        def forPath(cls, spark, path):
+            return cls(path)
+
+        def optimize(self):
+            return SimpleNamespace(
+                executeCompaction=lambda: compacted.append(self.path)
+            )
+
+        def history(self, n):
+            row = SimpleNamespace(
+                asDict=lambda: {"version": 46, "operation": "OPTIMIZE"}
+            )
+            return SimpleNamespace(
+                select=lambda *c: SimpleNamespace(collect=lambda: [row])
+            )
+
+    delta = types.ModuleType("delta")
+    delta.tables = types.ModuleType("delta.tables")
+    delta.tables.DeltaTable = FakeDeltaTable
+    monkeypatch.setitem(sys.modules, "delta", delta)
+    monkeypatch.setitem(sys.modules, "delta.tables", delta.tables)
+
+    spark = _FakeJvmSpark(
+        {"busy": (45, {}), "fresh": (20, {})}, checkpoints={"busy": 10, "fresh": 0}
+    )
+    store = object.__new__(LakehouseStateStore)
+    store._after_spark_append(spark, "decisions", "fresh", [])
+    store._after_spark_append(spark, "decisions", "busy", [])
+    store._after_spark_append(spark, "decisions", "busy", [])
+    store._maintenance.shutdown(wait=True)
+    assert spark.checkpointed in (["busy"], ["busy", "busy"])
+    assert "fresh" not in spark.checkpointed and "busy" in compacted
+    assert store._benign_versions["busy"] == {46}
+
+
+def test_a_new_sessions_first_decision_reads_only_the_plan_index(tmp_path):
+    pytest.importorskip("deltalake")
+    from sempy_labs.migration._purview_to_fabric import _plan_storage as plan_storage
+    from tests.purview_to_fabric.test_plan_storage import _reads_back
+
+    store = _LocalLakehouse(str(tmp_path))
+    first = _session(store)
+    plan = first.plan()
+    later, _ = fakes.make_session(
+        store=_LocalLakehouse(str(tmp_path)),
+        fabric=first.fabric,
+        token=first.token_provider,
+        migration_id=first.state.migration["migration_id"],
+    )
+    later.connect()
+    index_reads = []
+    real_index = later.store.load_plan_operation_index
+    later.store.load_plan_operation_index = lambda *a: index_reads.append(a) or (
+        real_index(*a)
+    )
+    later.plan()  # the same plan: nothing new saved; its index is read ahead
+    later._index_ahead[1].result()
+    assert len(index_reads) == 1
+    full_reads = []
+    real = later.store.load_plan_operations
+    later.store.load_plan_operations = lambda *a, **k: full_reads.append(a) or real(
+        *a, **k
+    )
+    revised = later.assign([_first(plan, status="ready")], actor="ren@contoso.com")
+    assert full_reads == [] and len(index_reads) == 1
+    info = plan_storage.storage(later.latest_plan())
+    assert info["depth"] == 2 and info["written"] == 1
+    _reads_back(lambda: _LocalLakehouse(str(tmp_path)), later, revised)
+
+
+def test_deltalake_tables_are_checkpointed_in_the_background(tmp_path, monkeypatch):
+    pytest.importorskip("deltalake")
+    from deltalake import DeltaTable
+
+    from sempy_labs.migration._purview_to_fabric import _state
+
+    monkeypatch.setattr(_state, "CHECKPOINT_IN_BACKGROUND_AFTER", 3)
+    store = _LocalLakehouse(str(tmp_path))
+    session = _session(store)
+    plan = session.plan()
+    for actor in ("a@x.com", "b@x.com", "c@x.com"):
+        session.assign([_first(plan, status="ready")], actor=actor)
+    store._maintenance.shutdown(wait=True)
+    log = os.path.join(store._path("decisions"), "_delta_log")
+    assert any(n.endswith(".checkpoint.parquet") for n in os.listdir(log))
+    assert len(DeltaTable(store._path("decisions")).to_pyarrow_table()) >= 3
+
+
+def test_cached_reads_stay_valid_across_compaction(tmp_path):
+    pytest.importorskip("deltalake")
+    store = _LocalLakehouse(str(tmp_path))
+    session = _session(store)
+    plan = session.plan()
+    mid = session.state.migration["migration_id"]
+    session.assign([_first(plan, status="ready")], actor="a@x.com")
+    store.load_collections(mid, ["decisions"])
+    store._maintain_in_background(None, store._path("decisions"))
+    store._maintenance.shutdown(wait=True)
+    store._maintenance = concurrent.futures.ThreadPoolExecutor(1)
+    reads = []
+    real = store._read_rows_uncached
+    store._read_rows_uncached = lambda *a: reads.append(a) or real(*a)
+    session.assign([_first(plan, status="ready")], actor="b@x.com")
+    decisions = store.load_collections(mid, ["decisions"])["decisions"]
+    assert reads == []
+    actors = {
+        (d.get("destination") or {}).get("value", {}).get("actor") for d in decisions
+    }
+    assert {"a@x.com", "b@x.com"} <= actors
