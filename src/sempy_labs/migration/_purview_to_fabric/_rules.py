@@ -286,6 +286,7 @@ def covered_by(
             if record is not None:
                 covers += 1
                 row["rule"] = rule["name"]
+                row.setdefault("rules", []).append(rule["name"])
                 current = (record.get("destination") or {}).get("value")
                 if contract.canonical_json(current) == contract.canonical_json(
                     change["value"]

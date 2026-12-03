@@ -50,6 +50,9 @@ def _make_controller():
 
 
 def main():
+    # The protocol is UTF-8 JSON whatever the platform's default encoding.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     controller, widget, *_ = _make_controller()
     recorder = Recorder({k: v for k, v in vars(widget).items() if k != "sent"})
     controller.widget = recorder

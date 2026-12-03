@@ -834,3 +834,49 @@ def test_a_saved_rule_says_where_the_operations_it_covers_went():
     covered = [r for r in controller.rows if r.get("rule") == "Use conn"]
     assert covered and all(r["queue"] != "needs" for r in covered)
     assert "The operations it covers are now in:" in widget.status["message"]
+
+
+def test_after_saving_a_rule_decide_lists_what_it_covers_in_every_queue():
+    controller, widget, *_ = _controller()
+    page = _queue(controller, widget, "needs")
+    group = page["rows"][0]
+    scope = {"group": group["key"], "count": group["count"], "digest": group["digest"]}
+    for name, action in (
+        ("Wave it", {"intent": "wave", "aspect": "wave", "value": "Wave 1"}),
+        ("Defer it", {"intent": "review", "aspect": "review", "value": "deferred"}),
+    ):
+        _queue(controller, widget, "needs")
+        group = widget.view_groups["rows"][0]
+        scope = dict(scope, group=group["key"], count=group["count"])
+        scope["digest"] = group["digest"]
+        controller.handle(
+            {
+                "action": "rule_preview",
+                "scope": scope,
+                "name": name,
+                "rule_action": action,
+            }
+        )
+        preview = widget.decide["rule_preview"]
+        controller.handle(
+            {
+                "action": "rule_save",
+                "count": preview["count"],
+                "digest": preview["digest"],
+            }
+        )
+        params = widget.decide["params"]
+        assert params["rule"] == name and params["queue"] == ""
+        assert widget.decide["rows_total"] == preview["count"]
+        assert sum(g["ruled"] for g in widget.view_groups["rows"]) == preview["count"]
+    # The first rule still lists its operations although a second rule covers them too.
+    controller.handle(
+        {
+            "action": "view",
+            "view": "groups",
+            "queue": "",
+            "rule": "Wave it",
+            "show_hidden": True,
+        }
+    )
+    assert widget.decide["rows_total"] >= 1

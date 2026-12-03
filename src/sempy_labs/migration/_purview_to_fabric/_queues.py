@@ -228,6 +228,8 @@ def matching(
             ok = False
         if ok and params.get("reason") and row.get("reason") != params["reason"]:
             ok = False
+        if ok and params.get("rule") and params["rule"] not in (row.get("rules") or []):
+            ok = False
         if ok and params.get("suggested") and not row.get("suggested"):
             ok = False
         if ok and params.get("resurfaced") and not row.get("resurfaced"):
@@ -326,6 +328,7 @@ def _summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "critical": sum(1 for r in rows if r.get("priority") == "critical"),
         "hidden": sum(1 for r in rows if r["queue"] == "hidden"),
         "resurfaced": sum(1 for r in rows if r.get("resurfaced")),
+        "ruled": sum(1 for r in rows if r.get("rule")),
         "impact": sum(r.get("impact", 0) for r in rows),
         "statuses": dict(Counter(r.get("status") for r in rows)),
         # Display only: lets the group card draw its disposition bar.

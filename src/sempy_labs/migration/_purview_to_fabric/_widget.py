@@ -344,7 +344,7 @@ function render({ model, el }) {
         <div class="ui-sticky slls-p2f-sticky" data-testid="tab-strip"><div class="slls-p2f-tabs" role="tablist" aria-label="Migration steps"></div><div class="ui-crumbbar" data-crumbbar aria-live="polite"></div></div>
         <div class="slls-p2f-body">
             ${K.svg.defs}
-            <div data-status></div>
+            <div data-status data-testid="status" role="status" aria-live="polite"></div>
             <div data-device-code></div>
             ${TABS.map(([key]) => `<div class="slls-p2f-pane" data-pane="${key}"></div>`).join("")}
         </div>
@@ -714,7 +714,7 @@ function render({ model, el }) {
     function rulesHtml(dv) {
         const preview = dv.rule_preview;
         const pv = preview ? banner("", I.workflow, `${preview.suggested ? `Suggested by ${esc(preview.suggested.author || "someone")}${((preview.suggested.provenance || {}).agent) ? ` via ${esc(preview.suggested.provenance.agent)}` : ""}. ` : ""}<strong>Rule '${esc(preview.rule.name)}'</strong> would record <strong>${esc(num(preview.count))}</strong> decision(s): ${esc(fmt(preview.rule.action))}, for operations matching ${esc(fmt(preview.rule.criteria))}. ${esc(num(preview.exceptions))} keep their own decision, ${esc(num(preview.already))} already have it${preview.skipped_total ? `, ${esc(num(preview.skipped_total))} do not accept it (${esc((preview.skipped[0] || {}).reason)})` : ""}. <button class="slls-p2f-btn primary" data-rule-save data-count="${esc(preview.count)}" data-digest="${esc(preview.digest)}" ${busyAttr()}>${preview.suggested ? "Accept the suggested rule and record" : "Save the rule and record"} ${esc(num(preview.count))}</button> <button class="slls-p2f-btn" data-rule-cancel>Cancel</button>`) : "";
-        const list = (dv.rules || []).map((r) => `<span class="slls-p2f-rule" title="${esc(fmt(r.criteria))} → ${esc(fmt(r.action))}"><strong>${esc(r.name)}</strong> · covers ${esc(num(r.covers))}${r.exceptions ? ` · ${esc(num(r.exceptions))} exception(s)` : ""}${r.pending ? ` · <button class="slls-p2f-link" data-rule-apply="${esc(r.id)}" data-count="${esc(r.pending)}" data-digest="${esc(r.pending_digest || "")}">apply to ${esc(num(r.pending))} new</button>` : ""} <button class="slls-p2f-caret" data-rule-remove="${esc(r.id)}" aria-label="Remove the rule ${esc(r.name)}" title="Remove the rule (its decisions stay)">×</button></span>`).join("");
+        const list = (dv.rules || []).map((r) => `<span class="slls-p2f-rule" data-testid="rule-chip" title="${esc(fmt(r.criteria))} → ${esc(fmt(r.action))}"><button class="slls-p2f-link" data-rule-show="${esc(r.name)}" title="Show the operations this rule covers, in every queue"><strong>${esc(r.name)}</strong></button> · covers ${esc(num(r.covers))}${r.exceptions ? ` · ${esc(num(r.exceptions))} exception(s)` : ""}${r.pending ? ` · <button class="slls-p2f-link" data-rule-apply="${esc(r.id)}" data-count="${esc(r.pending)}" data-digest="${esc(r.pending_digest || "")}">apply to ${esc(num(r.pending))} new</button>` : ""} <button class="slls-p2f-caret" data-rule-remove="${esc(r.id)}" aria-label="Remove the rule ${esc(r.name)}" title="Remove the rule (its decisions stay)">×</button></span>`).join("");
         return pv + (list ? `<div class="slls-p2f-rules"><span class="slls-p2f-muted">Rules:</span>${list}</div>` : "");
     }
     function facetBar(dv) {
@@ -742,8 +742,10 @@ function render({ model, el }) {
         dispatch("view_save", { name });
     }
     function scopeChips(p) {
-        const chip = (key, text) => `<button class="slls-p2f-chip on" data-clear-scope="${key}" title="Remove this filter" aria-label="Remove the filter ${esc(text)}">${esc(text)} \u00d7</button>`;
-        return (p.sub || p.sub_label ? chip("sub", p.sub_label || "This account or workspace") : "") + (p.reason ? chip("reason", `Blocker: ${p.reason_label || p.reason}`) : "");
+        // A requested scope shows at once; the notebook's answer replaces it.
+        p = Object.assign({}, p, s.pendingScope || {});
+        const chip = (key, text) => `<button class="slls-p2f-chip on" data-clear-scope="${key}" data-testid="scope-chip" ${s.pendingScope ? "data-pending" : ""} title="Remove this filter" aria-label="Remove the filter ${esc(text)}">${esc(text)} \u00d7</button>`;
+        return (p.sub || p.sub_label ? chip("sub", p.sub_label || "This account or workspace") : "") + (p.reason ? chip("reason", `Blocker: ${p.reason_label || p.reason}`) : "") + (p.rule ? chip("rule", `Covered by rule: ${p.rule}`) : "");
     }
     function selectionCount() {
         if (s.allSel) return s.allSel.all.count;
@@ -762,14 +764,20 @@ function render({ model, el }) {
             <select class="slls-p2f-input" style="width:auto" data-bulk-level aria-label="Priority">${option("", "Priority\u2026", s.bulkLevel || "")}${["critical", "high", "medium", "low"].map((l) => option(l, l, s.bulkLevel || "")).join("")}</select><button class="slls-p2f-btn" data-bulk="priority" ${busyAttr()}>Set priority</button>
             <button class="slls-p2f-link" data-clear-selection>Clear</button></div>`;
     }
+    // Every group can also be organized, and a rule can do the same for later matches.
+    const ORGANIZE = [
+        { intent: "wave", aspect: "wave", label: "Wave", list: "slls-p2f-until" },
+        { intent: "priority", aspect: "priority", label: "Priority", options: ["critical", "high", "medium", "low"].map((l) => [l, l]) },
+        { intent: "review", aspect: "review", label: "Review status", options: [["deferred", "Deferred (hidden until reopened)"], ["acknowledged", "Acknowledged (Gap or Preserve reviewed)"]] },
+    ];
     function decisionForm(list, scope, count) {
         const key = JSON.stringify(scope);
-        if (!(list || []).length) return "";
+        list = (list || []).concat(ORGANIZE);
         const d = list.find((x) => x.aspect === s.groupAspect) || list[0];
         const pick = list.length > 1 ? `<select class="slls-p2f-input" style="width:auto" data-group-aspect aria-label="What to decide">${list.map((x) => option(x.aspect, x.label, d.aspect)).join("")}</select>` : "";
-        const field = d.intent === "choice"
+        const field = d.options
             ? `<select class="slls-p2f-input" data-group-value aria-label="Decision"><option value="">Choose\u2026</option>${d.options.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("")}</select>`
-            : `<input class="slls-p2f-input" data-group-value placeholder="${esc(d.label)}" aria-label="${esc(d.label)}" ${d.aspect === "connection" ? 'list="slls-p2f-connections"' : ""}>${d.aspect === "connection" ? ` <button class="slls-p2f-link" data-load-connections>List my connections</button>` : ""}`;
+            : `<input class="slls-p2f-input" data-group-value placeholder="${esc(d.label)}" aria-label="${esc(d.label)}" ${d.aspect === "connection" ? 'list="slls-p2f-connections"' : d.list ? `list="${d.list}"` : ""}>${d.aspect === "connection" ? ` <button class="slls-p2f-link" data-load-connections>List my connections</button>` : ""}`;
         return `<div class="slls-p2f-groupform" data-group-form="${esc(key)}"><div class="slls-p2f-row">${pick}</div><div class="slls-p2f-muted">${esc(d.label)} for all ${esc(num(count))} operation(s). Each is checked again in the notebook; one that does not accept the value is skipped and reported.</div><div class="slls-p2f-row">${field}<button class="slls-p2f-btn primary" data-group-save="${esc(key)}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" data-count="${esc(count)}" ${busyAttr()}>Record for ${esc(num(count))}</button><button class="slls-p2f-btn" data-group-cancel>Cancel</button></div>
             <div class="slls-p2f-row"><input class="slls-p2f-input" data-rule-name placeholder="Rule name, e.g. 'ADLS account p2fsadlsgen200 uses connection X'" aria-label="Rule name"><button class="slls-p2f-btn" data-rule-preview="${esc(key)}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" ${busyAttr()}>Save as a rule…</button></div>
             <div class="slls-p2f-muted">A rule also covers operations that match later (they are listed as pending until you apply it again); an operation with its own decision keeps it.</div></div>`;
@@ -777,7 +785,7 @@ function render({ model, el }) {
     function itemRows() {
         const v = view("items");
         const rows = (v.rows || []).map((o) => {
-            const flags = [o.rule ? pill(`rule: ${o.rule}`) : "", o.changed ? pill(o.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : "", o.review && o.review.status ? pill(REVIEW_LABEL[o.review.status] || o.review.status) : "", o.resurfaced ? pill("changed since hidden", "warn") : "", o.suggested ? `<span class="slls-p2f-badge" title="Open agent suggestions">${I.sync}${esc(o.suggested)}</span>` : "", o.drifted ? pill("changed in Fabric", "warn") : "", approvalPill(o)].join(" ");
+            const flags = [o.rule ? `<span class="slls-p2f-pill" data-testid="rule-badge">rule: ${esc((o.rules || [o.rule]).join(", "))}</span>` : "", o.changed ? pill(o.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : "", o.review && o.review.status ? pill(REVIEW_LABEL[o.review.status] || o.review.status) : "", o.resurfaced ? pill("changed since hidden", "warn") : "", o.suggested ? `<span class="slls-p2f-badge" title="Open agent suggestions">${I.sync}${esc(o.suggested)}</span>` : "", o.drifted ? pill("changed in Fabric", "warn") : "", approvalPill(o)].join(" ");
             return `<tr class="${s.detailOp === o.op_id ? "sel" : ""}"><td><input type="checkbox" data-item-pick="${esc(o.op_id)}" ${(s.pick || {})[o.op_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)}"></td>
                 <td><button class="slls-p2f-link" data-detail="${esc(o.op_id)}">${esc(o.title)}</button><div class="slls-p2f-muted slls-p2f-mono">${esc(o.source_qn || o.destination_label)}</div></td>
                 <td>${pill(label(o.status), OP_STATUS_CLASS[o.status])} ${flags}</td><td>${o.wave ? esc(o.wave) : ""}${o.priority ? ` ${pill(o.priority, PRIORITY_CLASS[o.priority] || "")}` : ""}</td></tr>`;
@@ -789,7 +797,7 @@ function render({ model, el }) {
         s.gopen = s.gopen || {};
         const html = (vg.rows || []).map((g) => {
             const open = !!s.gopen[g.key];
-            const flags = [g.suggested ? `<button class="slls-p2f-badge" data-chip="suggested" title="Operations with open agent suggestions">${I.sync}${esc(num(g.suggested))} suggested</button>` : "", g.critical ? pill(`${num(g.critical)} critical`, "bad") : "", g.hidden ? pill(`${num(g.hidden)} hidden`) : "", g.resurfaced ? pill(`${num(g.resurfaced)} changed since hidden`, "warn") : ""].join(" ");
+            const flags = [g.suggested ? `<button class="slls-p2f-badge" data-chip="suggested" title="Operations with open agent suggestions">${I.sync}${esc(num(g.suggested))} suggested</button>` : "", g.critical ? pill(`${num(g.critical)} critical`, "bad") : "", g.hidden ? pill(`${num(g.hidden)} hidden`) : "", g.ruled ? `<span class="slls-p2f-pill" data-testid="rule-covered">${esc(num(g.ruled))} covered by a rule</span>` : "", g.resurfaced ? pill(`${num(g.resurfaced)} changed since hidden`, "warn") : ""].join(" ");
             const scope = { group: g.key, count: g.count, digest: g.digest };
             const form = s.groupForm === JSON.stringify(scope) ? decisionForm(g.decisions, scope, g.count) : "";
             const subs = open ? g.subs.map((u) => {
@@ -797,10 +805,10 @@ function render({ model, el }) {
                 const expanded = s.expanded === `${g.key}|${u.key}`;
                 const uform = s.groupForm === JSON.stringify(uscope) ? decisionForm(u.decisions, uscope, u.count) : "";
                 return `<div class="slls-p2f-sub"><div class="slls-p2f-ghead"><button class="slls-p2f-caret" data-sub-expand="${esc(g.key)}|${esc(u.key)}" aria-label="Show operations">${expanded ? "\u25BE" : "\u25B8"}</button><div class="slls-p2f-gtitle"><div>${esc(u.label)} \u00d7 ${esc(num(u.count))}</div><div class="slls-p2f-muted">${u.suggested ? `${esc(num(u.suggested))} suggested ` : ""}${u.hidden ? `\u00b7 ${esc(num(u.hidden))} hidden` : ""}</div></div>
-                    <div class="slls-p2f-gacts">${(u.decisions || []).length ? `<button class="slls-p2f-btn" data-group-decide="${esc(JSON.stringify(uscope))}" ${busyAttr()}>Decide for ${esc(num(u.count))}\u2026</button>` : ""}<button class="slls-p2f-btn" data-select-scope="${esc(JSON.stringify(uscope))}" data-label="${esc(u.label)}">Select ${esc(num(u.count))}</button></div></div>${uform}${expanded ? `<div class="slls-p2f-items">${itemRows()}</div>` : ""}</div>`;
+                    <div class="slls-p2f-gacts"><button class="slls-p2f-btn" data-group-decide="${esc(JSON.stringify(uscope))}" ${busyAttr()}>Decide for ${esc(num(u.count))}\u2026</button><button class="slls-p2f-btn" data-select-scope="${esc(JSON.stringify(uscope))}" data-label="${esc(u.label)}">Select ${esc(num(u.count))}</button></div></div>${uform}${expanded ? `<div class="slls-p2f-items">${itemRows()}</div>` : ""}</div>`;
             }).join("") + (g.subs_total > g.subs.length ? `<div class="slls-p2f-items slls-p2f-muted">The ${esc(g.subs.length)} largest of ${esc(num(g.subs_total))} sources and workspaces are shown; narrow the list with the filters.</div>` : "") : "";
             return `<div class="slls-p2f-group"><div class="slls-p2f-ghead"><button class="slls-p2f-caret" data-group-toggle="${esc(g.key)}" aria-label="Expand">${open ? "\u25BE" : "\u25B8"}</button><div class="slls-p2f-gtitle"><div><strong>${esc(kindText(g.kind))} \u00d7 ${esc(num(g.count))}</strong> ${flags}</div><div class="slls-p2f-muted">${esc(g.reason || Object.entries(g.statuses || {}).map(([k, n]) => `${label(k)} ${num(n)}`).join(", "))}${g.subs_total > 1 ? ` \u00b7 ${esc(num(g.subs_total))} sources or workspaces` : ""}</div>${groupBar(g)}</div>
-                <div class="slls-p2f-gacts">${(g.decisions || []).length ? `<button class="slls-p2f-btn primary" data-group-decide="${esc(JSON.stringify(scope))}" ${busyAttr()}>Decide for all ${esc(num(g.count))}\u2026</button>` : ""}<button class="slls-p2f-btn" data-select-scope="${esc(JSON.stringify(scope))}" data-label="${esc(kindText(g.kind))}">Select ${esc(num(g.count))}</button></div></div>${form}${subs}</div>`;
+                <div class="slls-p2f-gacts"><button class="slls-p2f-btn ${(g.decisions || []).length ? "primary" : ""}" data-group-decide="${esc(JSON.stringify(scope))}" ${busyAttr()}>Decide for all ${esc(num(g.count))}\u2026</button><button class="slls-p2f-btn" data-select-scope="${esc(JSON.stringify(scope))}" data-label="${esc(kindText(g.kind))}">Select ${esc(num(g.count))}</button></div></div>${form}${subs}</div>`;
         }).join("");
         return (vg.total > (vg.rows || []).length ? pager("groups", false) : "") + (html || `<div class="slls-p2f-empty">Nothing in this queue matches.</div>`);
     }
@@ -849,7 +857,8 @@ function render({ model, el }) {
         const box = pane("decide");
         if (needPlan(box)) return;
         const dv = decideView();
-        const q = (dv.params || {}).queue || "needs";
+        const dp = Object.assign({}, dv.params || {}, s.pendingScope || {});
+        const q = dp.rule && !dp.queue ? "" : dp.queue || "needs";
         let main;
         // A suggested rule being accepted is previewed above the suggestions (AC-73.7).
         if (q === "suggestions") main = (dv.rule_preview ? rulesHtml({ rule_preview: dv.rule_preview }) : "") + suggestionsHtml();
@@ -1222,6 +1231,7 @@ function render({ model, el }) {
             if (dp.queue) parts.push(`Queue: ${esc(label(dp.queue))}`);
             if (dp.sub_label) parts.push(esc(dp.sub_label));
             if (dp.reason_label) parts.push(`Blocker: ${esc(dp.reason_label)}`);
+            if (dp.rule) parts.push(`Covered by rule: ${esc(dp.rule)} (every queue)`);
         }
         if (n) parts.push(`${esc(num(n))} selected`);
         bar.innerHTML = parts.join(" \u00b7 ");
@@ -1309,6 +1319,7 @@ function render({ model, el }) {
         if (homeGo) {
             s.tab = homeGo.dataset.homeGo; model.set("tab", s.tab); model.save_changes();
             const exact = homeGo.dataset.homeReason ? { reason: homeGo.dataset.homeReason, reason_label: homeGo.dataset.homeLabel || "", query: "" } : {};
+            s.pendingScope = homeGo.dataset.homeReason ? Object.assign({ queue: homeGo.dataset.homeQueue }, exact) : null;
             if (homeGo.dataset.homeQueue) { s.pick = {}; s.allSel = null; dispatch("view", Object.assign({ view: "groups", queue: homeGo.dataset.homeQueue }, homeGo.dataset.homeKind ? { kind: homeGo.dataset.homeKind } : {}, exact)); }
             if (s.tab === "inventory") dispatch("explore", { path: [] });
             draw();
@@ -1325,7 +1336,9 @@ function render({ model, el }) {
         const drill = event.target.closest("[data-drill-queue]");
         if (drill) {
             s.tab = "decide"; model.set("tab", s.tab); model.save_changes(); s.pick = {}; s.allSel = null;
-            dispatch("view", { view: "groups", queue: drill.dataset.drillQueue, source: drill.dataset.drillSource, query: "", sub: drill.dataset.drillSub || "", sub_label: drill.dataset.drillLabel || "" });
+            const drillParams = { queue: drill.dataset.drillQueue, source: drill.dataset.drillSource, query: "", sub: drill.dataset.drillSub || "", sub_label: drill.dataset.drillLabel || "" };
+            s.pendingScope = drillParams;
+            dispatch("view", Object.assign({ view: "groups" }, drillParams));
             draw();
             return;
         }
@@ -1346,6 +1359,8 @@ function render({ model, el }) {
         if (event.target.closest("[data-rule-cancel]")) { dispatch("rule_preview", {}); return; }
         const ruleApply = event.target.closest("[data-rule-apply]");
         if (ruleApply) { dispatch("rule_save", { rule_id: ruleApply.dataset.ruleApply, count: Number(ruleApply.dataset.count), digest: ruleApply.dataset.digest }); return; }
+        const ruleShow = event.target.closest("[data-rule-show]");
+        if (ruleShow) { s.pick = {}; s.allSel = null; s.pendingScope = { rule: ruleShow.dataset.ruleShow }; dispatch("view", { view: "groups", queue: "", rule: ruleShow.dataset.ruleShow, show_hidden: true }); drawDecide(); return; }
         const ruleRemove = event.target.closest("[data-rule-remove]");
         if (ruleRemove) { dispatch("rule_remove", { rule_id: ruleRemove.dataset.ruleRemove }); return; }
         const viewOpen = event.target.closest("[data-view-open]");
@@ -1359,7 +1374,8 @@ function render({ model, el }) {
             const k = clearScope.dataset.clearScope, p = decideView().params || {};
             s.pick = {}; s.allSel = null;
             // A source-level drill-down is a Source filter shown as a chip; clearing it clears that filter.
-            dispatch("view", Object.assign({ view: "groups", [k]: "", [`${k}_label`]: "" }, k === "sub" && !p.sub ? { source: "" } : {}));
+            s.pendingScope = null;
+            dispatch("view", Object.assign({ view: "groups", [k]: "", [`${k}_label`]: "" }, k === "sub" && !p.sub ? { source: "" } : {}, k === "rule" ? { queue: "needs" } : {}));
             return;
         }
         const queueBtn = event.target.closest("[data-queue]");
@@ -1675,6 +1691,7 @@ function render({ model, el }) {
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
+    model.on("change:decide", () => { s.pendingScope = null; });
     model.on("change:form", () => {
         s.form = Object.assign({}, s.form, model.get("form") || {});
         connectPane.querySelectorAll("[data-form]").forEach((input) => { input.value = s.form[input.dataset.form] || ""; });
@@ -2796,6 +2813,7 @@ class MigrationController:
         changed = self._changed_keys()
         for row in self.rows:
             row.pop("rule", None)
+            row.pop("rules", None)
             keys = (self._ctx.ops.get(row["op_id"]) or {}).get("source_keys") or []
             marks = {changed[k] for k in keys if k in changed}
             row["changed"] = "new" if "new" in marks else ("changed" if marks else None)
@@ -2892,11 +2910,19 @@ class MigrationController:
             )
             self._republish_annotations()
         self._rule_preview = None
+        # Decide then lists what the rule covers, in whichever queues it now is.
+        self._view_params["groups"] = {
+            "queue": "",
+            "rule": rule["name"],
+            "show_hidden": (rule.get("action") or {}).get("intent") == "review",
+            "offset": 0,
+        }
+        self._view_params["items"] = {"offset": 0}
         self._publish_plan(result.get("plan"))
         # Decided operations leave Needs decision; say where they are now.
         where: Dict[str, int] = {}
         for row in self.rows:
-            if row.get("rule") == rule["name"]:
+            if rule["name"] in (row.get("rules") or []):
                 where[row["queue"]] = where.get(row["queue"], 0) + 1
         moved = ", ".join(
             f"{QUEUE_LABELS.get(q, q)} {n:,}"
@@ -2905,7 +2931,11 @@ class MigrationController:
         self._status(
             f"Rule '{rule['name']}' recorded {result['recorded']:,} decision(s); "
             f"{result['exceptions']:,} operation(s) keep their own decision."
-            + (f" The operations it covers are now in: {moved}." if moved else "")
+            + (
+                f" The operations it covers are now in: {moved}; Decide lists them."
+                if moved
+                else ""
+            )
             + " Approvals of changed operations no longer apply; nothing changed in Fabric.",
             "success",
         )
@@ -3299,7 +3329,7 @@ class MigrationController:
             keys = (
                 ("query", "queue", "sort")
                 + queues.FACETS
-                + ("sub", "sub_label", "reason", "reason_label")
+                + ("sub", "sub_label", "reason", "reason_label", "rule")
             )
         if name == "items":
             keys = ("group", "sub")
