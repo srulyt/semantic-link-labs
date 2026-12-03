@@ -126,6 +126,14 @@ const live = require("./live.js");
   raw.dispatchEvent(new t.W.MouseEvent("click", { bubbles: true }));
   out(statusEl.dataset.state === "pending" && Number(statusEl.dataset.seq) > Number(statusEl.dataset.doneSeq), "and pending until the notebook answers");
   await t.settle();
-  out(statusEl.dataset.state === "done", "then done");  console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
+  out(statusEl.dataset.state === "done", "then done");  // Without Purview access the saved snapshot is labeled as saved, with how to read Purview.
+  await click($('[data-tab="inventory"]'));
+  out(!$('[data-testid="saved-snapshot"]'), "no saved-snapshot banner while Purview can be read");
+  t.apply({ connection: Object.assign({}, t.traits.connection, { source_access: { available: false, detail: "Use Service principal (Key Vault) or Sign in (device code)." } }) });
+  await t.settle();
+  const savedBanner = $('[data-testid="saved-snapshot"]');
+  out(!!savedBanner && /Saved snapshot from .*not refreshed/.test(savedBanner.textContent) && /Key Vault/.test(savedBanner.textContent), "the saved snapshot is labeled and says how to read Purview");
+  out(/\(saved\)/.test(t.el.textContent), "the snapshot status says (saved)");
+  console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
   t.close(); process.exit(results.every(Boolean) && !errors.length ? 0 : 1);
 })().catch((e) => { console.log("HARNESS", e.stack); process.exit(1); });

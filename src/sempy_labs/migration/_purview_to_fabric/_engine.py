@@ -178,6 +178,15 @@ class MigrationSession:
         # "full" or "incremental": how the last plan was made (for tests and reports).
         self.last_plan_mode: Optional[str] = None
         self.last_plan_reason: Optional[str] = None
+        # How to connect, in the words of the surface in use (tool or Python API).
+        self.connect_hint = "Select Connect on the Connect tab first."
+        # How to get a Purview read when this identity has none.
+        self.purview_hint = (
+            "A notebook's own identity cannot get Purview tokens: on the Connect tab, set "
+            "Purview authentication to 'Service principal (Key Vault)' or 'Sign in "
+            "(device code)' and connect again, or ask someone with Purview read access "
+            "to run it."
+        )
         # Plan storage (_plan_storage.py): per plan kind, the order and hashes of the
         # latest revision this session wrote or read, to write the next one as a delta;
         # the plan IDs whose rows this session holds in memory; the last plan read back.
@@ -292,12 +301,7 @@ class MigrationSession:
                 "nothing will be changed until a compatible state is available."
             )
         except Exception as exc:
-            # AC-47.1: the storage itself decides who may read the migration state.
-            problems.append(
-                f"The migration state in the {self.store.description} cannot be read with "
-                f"your access ({type(exc).__name__}: {safe_detail(str(exc), 200)}). Storage "
-                "permissions decide who may read it; ask its owner for access."
-            )
+            problems.append(self._state_read_problem(exc))
         # AC-45.2: saved work opens without Purview access; only new source reads need it.
         self.source_available = purview_error is None
         if purview_error and (state is None or problems):
@@ -369,7 +373,8 @@ class MigrationSession:
                     if self.source_available
                     else "Purview cannot be read with your identity "
                     f"({purview_error}). Saved work opens from the migration state; source "
-                    "freshness is not verified and new source reads are unavailable."
+                    "freshness is not verified and new source reads are unavailable. "
+                    + self.purview_hint
                 ),
             },
             "workspace_id": workspace_id,
@@ -414,8 +419,38 @@ class MigrationSession:
         if self.blocked_reason:
             raise MigrationBlockedError(self.blocked_reason)
         if self.state is None:
-            raise MigrationBlockedError("Connect before running this step.")
+            raise MigrationBlockedError(
+                f"Not connected to a migration yet. {self.connect_hint}"
+            )
         return self.state
+
+    def _state_read_problem(self, exc: BaseException) -> str:
+        """Why the saved migration state could not be read, and what to do."""
+
+        from sempy_labs.migration._purview_to_fabric._state import classify_read_error
+
+        where = f"The migration state in the {self.store.description}"
+        detail = f"({type(exc).__name__}: {safe_detail(str(exc), 200)})"
+        kind = classify_read_error(exc)
+        if kind == "feature":
+            return (
+                f"{where} uses a Delta table feature that the reader in this environment "
+                f"does not support {detail}. Tables written by Fabric Spark use deletion "
+                'vectors: install a current deltalake (pip install -U "deltalake>=1.6") '
+                "or open the migration in a Fabric notebook. Your access was not the problem."
+            )
+        if kind == "package":
+            return f"{where} cannot be read: a package is missing {detail}."
+        if kind == "access":
+            # AC-47.1: the storage itself decides who may read the migration state.
+            return (
+                f"{where} cannot be read with your access {detail}. Storage permissions "
+                "decide who may read it; ask its owner for access."
+            )
+        return (
+            f"{where} could not be read {detail}. Check that the lakehouse is "
+            "available and try again."
+        )
 
     def _require_source(self, what: str) -> None:
         """Operations that need a current Purview read stay blocked without it (AC-45.3)."""
@@ -423,7 +458,7 @@ class MigrationSession:
         if not self.source_available:
             raise MigrationBlockedError(
                 f"{what} needs a current Purview read, which your identity cannot perform. "
-                "Ask someone with Purview read access to run it; saved work stays available."
+                f"{self.purview_hint} Saved work stays available meanwhile."
             )
 
     def _try_save(self, what: str) -> bool:

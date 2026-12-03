@@ -60,7 +60,7 @@ s.status()
 ### Outside Fabric (a coding agent on a workstation)
 
 ```powershell
-pip install semantic-link-labs deltalake azure-identity
+pip install "semantic-link-labs[purview-to-fabric]"   # adds deltalake and azure-identity
 az login
 ```
 
@@ -79,10 +79,10 @@ s = purview_to_fabric_session(
 ```
 
 - Outside Fabric, `credential` is **required**, and so are **both** `workspace` and `lakehouse`.
-- The state is read and written through OneLake (`deltalake`) with a storage token from your credential. Fabric REST calls use the same credential, and so does Purview unless you pass `purview_credential=` or `purview_auth="device_code"`.
+- The state is read and written through OneLake (`deltalake` 1.6 or later) with a storage token from your credential. Tables that Fabric Spark created use deletion vectors; they are read with deltalake's query engine, which applies them. Fabric REST calls use the same credential, and so does Purview unless you pass `purview_credential=` or `purview_auth="device_code"`.
 - Execution never runs outside Fabric. That's fine, because this API doesn't execute anyway.
 
-`purview_to_fabric_session(...)` connects right away (`connect=True`). If the connection is blocked (wrong tenant, wrong account, unreadable state, missing workspace access), it raises `RuntimeError` with the explanation. Pass `connect=False` to connect later with `s.connect()`.
+`purview_to_fabric_session(...)` connects right away (`connect=True`). If the connection is blocked (wrong tenant, wrong account, unreadable state, missing workspace access), it raises `RuntimeError` with the explanation. Pass `connect=False` to connect later with `s.connect()`: until then every call except `connect()` raises `BlockedError` ("Call connect() on this session first"). Connecting opens the saved migration and checks tenant, account and identity; it needs no Purview access, so a session without Purview access can still plan, query and propose from the saved inventory.
 
 ---
 
@@ -480,7 +480,9 @@ s.request_review("Please review the domain suggestions.", proposal["proposal_id"
 | `connection["read_only"]` is set; `propose`/`comment`/`change` raise `MigrationBlockedError` | The state can't be saved with your access to the state lakehouse. Reading, planning and explaining still work. Ask for write access to the lakehouse (for example Contributor on its workspace). `people()` shows `can_update_state` per person. |
 | `ValueError: Outside a Fabric notebook pass credential=...` | Pass `credential=AzureCliCredential()` (run `az login` first) or another `azure.identity` credential. |
 | `ValueError: ... pass both workspace and lakehouse` | Outside Fabric, both are required. |
-| `ImportError: ... needs the 'deltalake' package` | `pip install deltalake`. If pandas or Arrow errors follow, also `pip install pyarrow`. |
+| `ImportError: ... needs the 'deltalake' package` | `pip install "semantic-link-labs[purview-to-fabric]"`. If pandas or Arrow errors follow, also `pip install pyarrow`. |
+| Connection blocked: the migration state "uses a Delta table feature that the reader in this environment does not support" | Your access is fine; the installed `deltalake` cannot read deletion vectors. `pip install -U "deltalake>=1.6"`, or work in a Fabric notebook. |
+| `BlockedError: ... needs a current Purview read` | The identity has no Purview access (a notebook's own identity never has). Open the session with `purview_auth="device_code"` or `purview_credential=` (for example a service principal's credential), or ask someone with Purview access to run the inventory. |
 | "Execution runs in a Fabric notebook" | Execution (and its leases) needs a Fabric notebook. Outside Fabric you can read and plan only, which is what this API does. |
 | `ProposalError` | Read `e.reasons` and use `explain(op_id)["allowed"]`. If the plan revision changed, call `s.plan()`, re-query, and retry. |
 | The person says your suggestion shows *No longer applies* or *The plan changed since this was suggested* | The plan moved on. Withdraw (`s.withdraw(id)`) and propose again from the current plan. |

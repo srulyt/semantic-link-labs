@@ -381,6 +381,17 @@ class PurviewToFabricSession:
         if model:
             provenance["model"] = str(model)[:100]
         session.provenance = provenance
+        session.connect_hint = (
+            "Call connect() on this session first (it was opened with connect=False; "
+            "purview_to_fabric_session(..., connect=True) connects right away). "
+            "Connecting opens the saved migration and needs no Purview access."
+        )
+        session.purview_hint = (
+            "A notebook's own identity cannot get Purview tokens: open the session with "
+            "purview_auth='device_code' or purview_credential= (a credential with "
+            "Purview read access, for example a service principal's), or ask someone "
+            "with Purview read access to run it."
+        )
         self._around = around or (lambda call: call())
         self._ctx: Optional[proposals.PlanContext] = None
         # The latest saved plan, read back for queries when nothing was planned here.
@@ -1380,7 +1391,7 @@ def purview_to_fabric_session(
     ``credential`` (an ``azure.identity`` credential such as
     ``AzureCliCredential()``) and both ``workspace`` and ``lakehouse``; the state
     is then read and written through OneLake, which needs the ``deltalake``
-    package.
+    package (``pip install "semantic-link-labs[purview-to-fabric]"``).
 
     Parameters
     ----------
@@ -1406,7 +1417,8 @@ def purview_to_fabric_session(
     model : str, default=None
         The agent's model, e.g. ``"gpt-5"``.
     connect : bool, default=True
-        Connect right away.
+        Connect right away. With False, call ``connect()`` on the session before
+        anything else; connecting needs no Purview access.
 
     Returns
     -------

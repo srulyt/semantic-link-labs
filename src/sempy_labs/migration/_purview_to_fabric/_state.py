@@ -40,6 +40,102 @@ class LeaseUnavailableError(Exception):
     """Exclusive execution of an operation cannot be established (AC-14.3)."""
 
 
+class UnsupportedTableError(Exception):
+    """A state table uses a Delta feature the installed reader cannot read."""
+
+
+def classify_read_error(exc: BaseException) -> str:
+    """Why the migration state could not be read: ``"feature"`` (a Delta table feature
+    the installed reader does not support), ``"package"`` (a package is missing),
+    ``"access"`` (storage denied access) or ``"other"``."""
+
+    name = type(exc).__name__
+    text = str(exc).lower()
+    if isinstance(exc, UnsupportedTableError) or name == "DeltaProtocolError":
+        return "feature"
+    if "reader features" in text or "not yet supported by the deltalake" in text:
+        return "feature"
+    if isinstance(exc, ImportError):
+        return "package"
+    if isinstance(exc, PermissionError):
+        return "access"
+    if any(
+        k in text
+        for k in (
+            "403",
+            "401",
+            "forbidden",
+            "unauthorized",
+            "authorizationpermissionmismatch",
+            "authorizationfailure",
+            "permission",
+            "access denied",
+        )
+    ):
+        return "access"
+    return "other"
+
+
+def _sql_literal(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _query_delta(table: Any, filters: List[tuple], columns: Optional[List[str]]):
+    """Read a Delta table with deltalake's query engine (DataFusion), which applies
+    deletion vectors; its pyarrow reader refuses tables that have them (every table
+    Fabric Spark creates has the feature enabled)."""
+
+    import pandas as pd
+    import pyarrow as pa
+
+    try:
+        from deltalake import QueryBuilder
+    except ImportError as exc:
+        raise UnsupportedTableError(
+            "The migration state uses Delta deletion vectors, which this version of "
+            "the 'deltalake' package cannot read: pip install -U \"deltalake>=1.6\"."
+        ) from exc
+    clauses = []
+    for column, op, value in filters:
+        if op == "in":
+            values = list(value)
+            if not values:
+                return pd.DataFrame(columns=columns or None)
+            clauses.append(
+                f'"{column}" IN ({", ".join(_sql_literal(v) for v in values)})'
+            )
+        else:
+            clauses.append(f'"{column}" = {_sql_literal(value)}')
+    select = ", ".join(f'"{c}"' for c in columns) if columns else "*"
+    sql = f"SELECT {select} FROM state" + (
+        f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    )
+    reader = QueryBuilder().register("state", table).execute(sql)
+    return pa.table(reader).to_pandas()
+
+
+def _read_delta(path: str, storage_options, filters: List[tuple], columns=None):
+    """Rows of a Delta table as a pandas frame, read with deltalake."""
+
+    from deltalake import DeltaTable
+
+    table = DeltaTable(path, storage_options=storage_options)
+    if _reader_features(table):
+        return _query_delta(table, filters, columns)
+    return table.to_pandas(filters=filters or None, columns=columns)
+
+
+def _reader_features(table: Any) -> set:
+    try:
+        return set(table.protocol().reader_features or [])
+    except Exception:
+        return set()
+
+
 def _lease(migration_id, op_id, owner, actor, now, ttl_seconds) -> Dict[str, Any]:
     return {
         "migration_id": migration_id,
@@ -860,7 +956,7 @@ class LakehouseStateStore(StateStore):
         except ImportError as exc:
             raise ImportError(
                 "Using the migration state outside a Fabric notebook needs the "
-                "'deltalake' package: pip install deltalake"
+                "'deltalake' package: pip install \"semantic-link-labs[purview-to-fabric]\""
             ) from exc
         return write_deltalake
 
@@ -938,10 +1034,7 @@ class LakehouseStateStore(StateStore):
             return []
         if self._direct or _pure_python_notebook():
             self._delta_writer()
-            from deltalake import DeltaTable
-
-            table = DeltaTable(path, storage_options=self._storage_options())
-            frame = table.to_pandas(filters=filters or None, columns=columns)
+            frame = _read_delta(path, self._storage_options(), filters, columns)
             return frame.to_dict(orient="records")
         from pyspark.sql.functions import col
         from sempy_labs._helper_functions import _create_spark_session
@@ -1062,18 +1155,20 @@ class LakehouseStateStore(StateStore):
     def _read_rows_uncached(
         self, path: str, migration_id: Optional[str]
     ) -> List[Dict[str, Any]]:
+        from sempy_labs._helper_functions import _pure_python_notebook
+
         if not self._exists(path):
             return []
-        if self._direct:
-            from deltalake import DeltaTable
-
-            table = DeltaTable(path, storage_options=self._storage_options())
-            frame = table.to_pandas(
-                filters=(
+        if self._direct or _pure_python_notebook():
+            self._delta_writer()
+            frame = _read_delta(
+                path,
+                self._storage_options(),
+                (
                     [("migration_id", "=", migration_id)]
                     if migration_id is not None
-                    else None
-                )
+                    else []
+                ),
             )
             return frame.to_dict(orient="records")
         from sempy_labs._helper_functions import _read_delta_table
@@ -1398,6 +1493,10 @@ class LakehouseStateStore(StateStore):
                     from deltalake import DeltaTable
 
                     table = DeltaTable(path, storage_options=self._storage_options())
+                    if _reader_features(table):
+                        # Tables with deletion vectors (created by Fabric Spark) are
+                        # left to Spark; deltalake does not rewrite them.
+                        return
                     since = table.version()
                     table.optimize.compact()
                     table = DeltaTable(path, storage_options=self._storage_options())

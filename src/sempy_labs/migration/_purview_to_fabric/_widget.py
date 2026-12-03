@@ -503,7 +503,7 @@ function render({ model, el }) {
         const snap = model.get("snapshot") || {};
         const prog = model.get("progress") || {};
         const busy = !!model.get("busy");
-        const statusText = { complete: "Complete", incomplete: "Incomplete", in_progress: busy ? "Running" : "Interrupted: Run again continues it" }[snap.status] || "Not run";
+        const statusText = ({ complete: "Complete", incomplete: "Incomplete", in_progress: busy ? "Running" : "Interrupted: Run again continues it" }[snap.status] || "Not run") + ((model.get("connection") || {}).source_access?.available === false && snap.snapshot_id ? " (saved)" : "");
         const statusClass = { complete: "good", incomplete: "warn", in_progress: busy ? "" : "bad" }[snap.status] || "";
         const unit = (n) => Number(n).toLocaleString();
         const counter = prog.done !== undefined && prog.done !== null ? `: ${unit(prog.done)}${prog.of ? ` of ${unit(prog.of)}` : ""} ${esc(prog.unit || "")}` : "";
@@ -522,6 +522,9 @@ function render({ model, el }) {
             (snap.snapshot_id ? facts([["Snapshot", snap.snapshot_id, true], ["Status", statusText], ["Started", snap.started_at], ["Completed", snap.completed_at], ["Secrets redacted", snap.redactions]]) + `<div style="margin-top:12px">${counts}</div>` + changes : ""),
             `${snap.status ? pill(statusText, statusClass) : ""}<button class="slls-p2f-btn primary" data-inventory ${busy ? "disabled" : ""}>${I.play}<span>${snap.snapshot_id ? "Run again" : "Run inventory"}</span></button>`);
         const visBanner = vis.statement ? banner(vis.complete ? "success" : "error", vis.complete ? I.check : I.alert, esc(vis.statement)) : "";
+        // Purview cannot be read in this session: the snapshot shown is the saved one.
+        const access = conn.source_access || {};
+        const savedOnly = access.available === false && snap.snapshot_id ? `<div data-testid="saved-snapshot">${banner("info", I.info, `<b>Saved snapshot from ${esc(snap.completed_at || snap.started_at)}, not refreshed in this session.</b> ${esc(access.detail || "")}`)}</div>` : "";
         const ext = (model.get("extractions") || []).map((e) => `<tr><td>${esc(label(e.entity))}</td><td>${esc(label(e.experience))}</td><td>${pill(label(e.status), EXTRACTION_CLASS[e.status])}</td><td class="num">${esc(e.row_count)}</td><td>${esc(e.detail)}</td></tr>`);
         const scopes = card(I.info, "Scopes read", table(["Scope", "Experience", "Outcome", "Rows", "Detail"], ext, "No scopes yet."));
         const caps = (cov.by_capability || []).map((c) => `<tr><td>${esc(c.capability)}</td><td>${esc(c.kind)}</td><td>${Object.entries(c.dispositions).map(([d, n]) => `${pill(`${d} ${n}`, DISPOSITION_CLASS[d])} `).join("")}</td><td>${esc(c.destination)}</td></tr>`);
@@ -537,7 +540,7 @@ function render({ model, el }) {
             `<button class="slls-p2f-btn" data-report>${I.download}<span>Download report</span></button><button class="slls-p2f-btn" data-diagnostics>${I.download}<span>Diagnostics</span></button>`) : "";
         const deferred = (plan().deferred || []).map((d) => `<tr><td>${esc(d.capability)}</td><td class="num">${esc(d.count)}</td><td>${esc(d.reason)}</td></tr>`);
         const preserved = deferred.length ? card(I.info, "Preserved, not migrated", `<p class="slls-p2f-hint">These stay in the migration state with their source identities. Nothing is turned into tags, glossary objects, labels or permissions.</p>` + table(["Metadata", "Count", "Why"], deferred, "")) : "";
-        box.innerHTML = header + (snap.snapshot_id ? (plan().plan_id ? exploreHtml() : "") + scopes + coverageCards + preserved : "");
+        box.innerHTML = savedOnly + header + (snap.snapshot_id ? (plan().plan_id ? exploreHtml() : "") + scopes + coverageCards + preserved : "");
     }
     // ---------------------------------------------------------------- Plan, matches, execution
     const OP_STATUS_CLASS = { ready: "good", applied: "good", noop: "", needs_decision: "warn", blocked: "bad", deferred: "", excluded: "", manual: "warn", guided: "warn" };
