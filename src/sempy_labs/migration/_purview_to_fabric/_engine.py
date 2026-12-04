@@ -304,12 +304,14 @@ class MigrationSession:
             problems.append(self._state_read_problem(exc))
         # AC-45.2: saved work opens without Purview access; only new source reads need it.
         self.source_available = purview_error is None
+        token_problem = None
         if purview_error and (state is None or problems):
-            problems.append(
+            token_problem = (
                 "A Purview access token could not be obtained "
                 f"({getattr(self.token_provider, 'description', 'token provider')}): "
                 f"{purview_error}"
             )
+            problems.append(token_problem)
         if state is None and self.requested_migration_id:
             problems.append(
                 f"Migration '{self.requested_migration_id}' was not found in the "
@@ -393,6 +395,9 @@ class MigrationSession:
                 for key, value in experiences.items()
             },
             "blocked": bool(problems),
+            # Nothing is wrong but the Purview sign-in: shown as a choice, not an error.
+            "purview_sign_in_needed": purview_failure == "notebook_identity_unsupported"
+            and all(p == token_problem for p in problems),
             "message": self.blocked_reason,
         }
         if self.state is not None:

@@ -88,6 +88,8 @@ class CachedTokenProvider:
         # True when a person signs in interactively: the Purview identity must then
         # be the same user as the Fabric session (AC-01.2).
         self.interactive_user = False
+        # True for the notebook identity (see notebook_identity_known_to_fail).
+        self.notebook_identity = False
 
     def __call__(self, force_refresh: bool = False) -> str:
         with self._lock:
@@ -204,7 +206,48 @@ def notebook_token_provider(
             _NOTEBOOK_FAILURE.update(error=error, at=clock(), worker=worker)
             raise error
 
-    return CachedTokenProvider(fetch, "notebook identity")
+    provider = CachedTokenProvider(fetch, "notebook identity")
+    provider.notebook_identity = True
+    return provider
+
+
+def _in_fabric_notebook() -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("notebookutils") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def notebook_identity_known_to_fail(provider: Any) -> bool:
+    """True when ``provider`` is the notebook identity and it cannot get Purview tokens.
+
+    Verified live: Fabric notebooks do not issue Purview tokens for the notebook
+    identity, so inside Fabric (or after it failed in this process) asking it only
+    waits and fails.
+    """
+
+    if not getattr(provider, "notebook_identity", False):
+        return False
+    return _NOTEBOOK_FAILURE.get("error") is not None or _in_fabric_notebook()
+
+
+def purview_sign_in_needed_provider() -> CachedTokenProvider:
+    """A provider that asks the person to choose how to sign in to Purview.
+
+    Used instead of the notebook identity when that is known to fail, so opening
+    the tool does not wait for (or report as an error) a request that cannot work.
+    """
+
+    def fetch():
+        raise PurviewTokenUnavailable(
+            "Choose how to sign in to Purview: Fabric notebooks do not issue Purview "
+            "tokens for the notebook identity, so it was not tried.",
+            NOTEBOOK_IDENTITY_UNSUPPORTED,
+        )
+
+    return CachedTokenProvider(fetch, "no Purview sign-in chosen yet")
 
 
 def notebook_token_failure(exc: BaseException) -> str:

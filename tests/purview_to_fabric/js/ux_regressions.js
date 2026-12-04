@@ -145,6 +145,17 @@ const live = require("./live.js");
   out(!!notice && /2 new suggestions from Test Agent and 1 new review request/.test(notice.textContent), "the notice says what is new and from whom");
   await click(notice.querySelector("[data-home-go]"));
   out(t.traits.tab === "decide" && !$('[data-testid="review-notice"]') && t.sent.some((a) => a.action === "view" && a.queue === "suggestions"), "Show opens the Agent suggestions queue and the notice goes away");
+  // Opening in Fabric without a Purview sign-in: a neutral choice, never a red "Blocked".
+  t.apply({ connection: { purview_account: "contoso", tenant_id: "t", blocked: true, purview_sign_in_needed: true, purview_auth_failure: "notebook_identity_unsupported", message: "A Purview access token could not be obtained", source_access: { available: false, detail: "x" } } });
+  await t.settle();
+  const choice = $('[data-testid="purview-sign-in-choice"]');
+  const box = $("[data-connection]");
+  out(!!choice && !box.querySelector(".slls-p2f-banner.error") && !/Blocked\./.test(box.textContent) && !/Purview not readable/.test(box.textContent), "needing a Purview sign-in is a neutral choice, not a red block");
+  await click($('[data-testid="purview-sign-in-key-vault"]'));
+  out($('[data-auth-mode="key_vault"]').classList.contains("active") && $("[data-kv]").style.display === "", "choosing Key Vault selects it and shows the secret-name fields");
+  t.apply({ connection: Object.assign({}, t.traits.connection, { purview_sign_in_needed: false, message: "Migration 'x' was not found" }) });
+  await t.settle();
+  out(!!$("[data-connection] .slls-p2f-banner.error"), "a real connection problem is still a red block");
   console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
   t.close(); process.exit(results.every(Boolean) && !errors.length ? 0 : 1);
 })().catch((e) => { console.log("HARNESS", e.stack); process.exit(1); });

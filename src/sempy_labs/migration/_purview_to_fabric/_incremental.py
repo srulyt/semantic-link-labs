@@ -34,7 +34,7 @@ from sempy_labs.migration._purview_to_fabric._planning import (
 )
 
 # Decision aspects no planning step reads (a conflict on them is still checked).
-NO_PLAN_EFFECT = frozenset({"review", "rule", "view", "visit", "evidence"})
+NO_PLAN_EFFECT = frozenset({"review", "rule", "view", "visit", "auth", "evidence"})
 # Aspects planning reads only to organize operations (fields and fingerprint).
 ORGANIZATION = frozenset({"assign", "wave", "priority", "bind"})
 INCLUDE = "include"

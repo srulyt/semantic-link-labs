@@ -29,7 +29,11 @@ from sempy_labs._ui_components import (
 )
 from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric import _queues as queues
-from sempy_labs.migration._purview_to_fabric._auth import device_code_token_provider
+from sempy_labs.migration._purview_to_fabric._auth import (
+    device_code_token_provider,
+    notebook_identity_known_to_fail,
+    purview_sign_in_needed_provider,
+)
 from sempy_labs.migration._purview_to_fabric._coverage import outcome_for
 from sempy_labs.migration._purview_to_fabric._delegation import (
     CONTINUITY_STATUSES,
@@ -471,8 +475,11 @@ function render({ model, el }) {
     function deviceCodeCard() {
         const c = model.get("connection") || {};
         const d = model.get("device_code") || {};
-        if (c.purview_auth_failure === "notebook_identity_unsupported" && !["waiting", "failed"].includes(d.state)) {
-            return banner("", I.info, `<strong>Purview needs a sign-in.</strong> Fabric does not issue Purview tokens for the notebook identity. <button class="slls-p2f-btn" data-device-sign-in ${busyAttr()}>${I.shield}<span>Sign in to Purview</span></button> or choose a service principal from Key Vault.`);
+        if ((c.purview_sign_in_needed || c.purview_auth_failure === "notebook_identity_unsupported") && !["waiting", "failed"].includes(d.state)) {
+            // A choice, not an error: Fabric does not issue Purview tokens for the notebook identity.
+            const mode = s.form.auth_mode || "default";
+            const lead = c.blocked ? "Choose how to sign in to Purview." : "Your saved migration is open. Sign in to Purview to read it again.";
+            return `<div data-testid="purview-sign-in-choice">${banner("info", I.info, `<strong>${lead}</strong> Fabric does not issue Purview tokens for the notebook identity. <div class="slls-p2f-row" style="margin-top:8px"><button class="slls-p2f-btn ${mode === "key_vault" ? "" : "primary"}" data-device-sign-in data-testid="purview-sign-in-device-code" ${busyAttr()}>${I.shield}<span>Sign in to Purview</span></button><button class="slls-p2f-btn ${mode === "key_vault" ? "primary" : ""}" data-choose-key-vault data-testid="purview-sign-in-key-vault" ${busyAttr()}>${I.link}<span>Use a service principal (Key Vault)</span></button></div>`)}</div>`;
         }
         return "";
     }
@@ -484,10 +491,11 @@ function render({ model, el }) {
             return;
         }
         const exp = Object.values(c.experiences || {}).map((x) => `${pill(`${x.label}: ${x.state}`, x.state === "present" ? "good" : x.state === "absent" ? "" : "bad")} `).join("");
-        const blocked = (c.blocked ? banner("error", I.alert, `<strong>Blocked.</strong> ${esc(c.message)}`) : "") +
-            (c.source_access && c.source_access.available === false ? banner("", I.info, `<strong>Purview not readable.</strong> ${esc(c.source_access.detail)}`) : "") +
+        const choice = deviceCodeCard();
+        const blocked = (c.blocked && !c.purview_sign_in_needed ? banner("error", I.alert, `<strong>Blocked.</strong> ${esc(c.message)}`) : "") +
+            (c.source_access && c.source_access.available === false && !choice ? banner("", I.info, `<strong>Purview not readable.</strong> ${esc(c.source_access.detail)}`) : "") +
             (c.read_only ? banner("error", I.alert, `<strong>Read-only.</strong> ${esc(c.read_only)}`) : "");
-        box.innerHTML = card(I.shield, "Connection", deviceCodeCard() + blocked + facts([
+        box.innerHTML = card(I.shield, "Connection", choice + blocked + facts([
             ["Tenant", c.tenant_id, true], ["Purview account", c.purview_account], ["Purview identity", c.purview_identity],
             ["Purview authentication", c.purview_auth], ["Workspace", c.workspace_name], ["Actor", (c.actor || {}).name],
             ["Migration ID", c.migration_id, true], ["Migration state", c.state_store],
@@ -1370,6 +1378,12 @@ function render({ model, el }) {
         if (event.target.closest("[data-reassess]")) { dispatch("reassess"); return; }
         if (event.target.closest("[data-readiness-refresh]")) { dispatch("readiness"); return; }
         if (event.target.closest("[data-device-sign-in]")) { dispatch("device_sign_in", { form: Object.assign({}, s.form) }); return; }
+        if (event.target.closest("[data-choose-key-vault]")) {
+            s.form.auth_mode = "key_vault"; drawAuth(); drawConnection();
+            const uri = connectPane.querySelector('[data-form="key_vault_uri"]');
+            if (uri) { if (uri.scrollIntoView) uri.scrollIntoView({ block: "center" }); uri.focus(); }
+            return;
+        }
         const homeGo = event.target.closest("[data-home-go]");
         if (homeGo) {
             s.tab = homeGo.dataset.homeGo; model.set("tab", s.tab); model.save_changes();
@@ -1760,7 +1774,7 @@ function render({ model, el }) {
         model.set("auto_connect", false);
         // Shown at once: the kernel may still be starting Spark when the widget appears.
         model.set("status", { message: "Preparing: connecting to the Purview account and opening the migration state. In a new Spark session the first lakehouse read starts Spark, which can take a minute or two.", kind: "info" });
-        dispatch("connect", { form: Object.assign({}, s.form) });
+        dispatch("connect", { form: Object.assign({}, s.form), auto: true });
     }
 }
 export default { render };
@@ -3199,7 +3213,7 @@ class MigrationController:
             for d in state.records("decisions")
             if ((d.get("provenance") or {}).get("decided_at") or "") > at
             and not _decided_by(d, me)
-            and not str(d.get("source_key", "")).startswith("visit|")
+            and not str(d.get("source_key", "")).startswith(("visit|", "auth|"))
         ]
         changed = self._source_changes(
             marker.get("snapshot_id"), (latest or {}).get("snapshot_id")
@@ -3641,6 +3655,7 @@ class MigrationController:
         form = dict(self.widget.form)
         form.update(data.get("form") or {})
         self.widget.form = form
+        auto = bool(data.get("auto"))
         if not (form.get("purview_account") or "").strip():
             self._status("Enter the Purview account to migrate.", "error")
             return
@@ -3663,13 +3678,32 @@ class MigrationController:
         self.session = None
         self._people_cache = None
         self.session = self.session_factory(form)
+        not_tried = False
         if form.get("auth_mode") in (None, "", "default", "device_code"):
             if self.purview_provider is not None:
                 self.session.use_purview_token_provider(self.purview_provider)
             elif form.get("auth_mode") == "device_code":
                 self.device_sign_in({"form": form})
                 return
+            elif auto and notebook_identity_known_to_fail(
+                getattr(self.session, "token_provider", None)
+            ):
+                # Opening the tool does not wait for a request that cannot work; the
+                # person chooses how to sign in (or their last choice is used).
+                self.session.use_purview_token_provider(
+                    purview_sign_in_needed_provider()
+                )
+                not_tried = True
         connection = self.session.connect()
+        if not_tried and not connection.get("blocked"):
+            remembered = self._remembered_auth()
+            if remembered and remembered["auth_mode"] == "key_vault":
+                self.connect({"form": dict(form, **remembered)})
+                return
+            if remembered and remembered["auth_mode"] == "device_code":
+                # Preselected; an interactive sign-in only starts when the person asks.
+                form = dict(form, auth_mode="device_code")
+                self.widget.form = form
         if not connection.get("blocked"):
             timeout = getattr(self.session.fabric, "notebook_session_timeout", None)
             connection = dict(
@@ -3678,17 +3712,86 @@ class MigrationController:
             )
         self.widget.connection = connection
         if connection.get("blocked"):
+            if connection.get("purview_sign_in_needed"):
+                self._status(
+                    "Choose how to sign in to Purview: a service principal from Key "
+                    "Vault, or sign in with a code. Fabric notebooks do not issue Purview "
+                    "tokens for the notebook identity."
+                )
+                return
             self._status(
                 "The migration is blocked; see the connection details.", "error"
             )
             return
+        if (connection.get("source_access") or {}).get("available") is not False:
+            self._remember_auth(form)
         self.preflight({})
         self._publish()
+        if connection.get("purview_sign_in_needed"):
+            self._status(
+                f"Opened the saved migration of '{connection['purview_account']}'. To read "
+                "Purview again, choose how to sign in to Purview on the Connect tab."
+            )
+            return
         self._status(
             f"Connected to '{connection['purview_account']}'. Review the preflight, then run "
             "the inventory.",
             "success",
         )
+
+    # Remembered per person in the migration state: the mode and Key Vault secret
+    # NAMES only (values are read from Key Vault at run time and never stored).
+    _AUTH_NAMES = (
+        "key_vault_uri",
+        "key_vault_tenant_id",
+        "key_vault_client_id",
+        "key_vault_client_secret",
+    )
+
+    def _auth_subject(self) -> Optional[str]:
+        identity = self.session._actor_identity() if self.session else {}
+        if not identity.get("object_id"):
+            return None
+        return f"auth|{identity.get('tenant_id')}|{identity['object_id']}"
+
+    def _auth_preference(self, form: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        mode = form.get("auth_mode") or "default"
+        if mode not in ("default", "key_vault", "device_code"):
+            return None
+        value = {"auth_mode": mode}
+        if mode == "key_vault":
+            names = {k: str(form.get(k) or "").strip() for k in self._AUTH_NAMES}
+            if not all(names.values()):
+                return None
+            value.update(names)
+        return value
+
+    def _remembered_auth(self) -> Optional[Dict[str, str]]:
+        """The Purview authentication this person last connected with, if any."""
+
+        state = getattr(self.session, "state", None)
+        subject = self._auth_subject()
+        if state is None or subject is None:
+            return None
+        latest = None
+        for record in state.records("decisions"):
+            if record.get("source_key") == subject and record.get("choice") == "auth":
+                at = (record.get("provenance") or {}).get("decided_at") or ""
+                if latest is None or at >= latest[0]:
+                    latest = (at, record)
+        value = ((latest[1].get("destination") or {}).get("value")) if latest else None
+        return self._auth_preference(value) if isinstance(value, dict) else None
+
+    def _remember_auth(self, form: Dict[str, Any]) -> None:
+        subject = self._auth_subject()
+        value = self._auth_preference(form)
+        if subject is None or value is None or self._remembered_auth() == value:
+            return
+        try:
+            self.session.decide_many([(subject, "auth", value)], replan=False)
+        except Exception:
+            # Best effort: not remembering a preference never blocks the migration.
+            pass
 
     def device_sign_in(self, data: Dict[str, Any]) -> None:
         """Interactive Purview sign-in (device code); waits for the person to finish."""
@@ -3730,6 +3833,8 @@ class MigrationController:
         self.widget.device_code = {"state": "signed_in"}
         form = dict(self.widget.form)
         form.update(data.get("form") or {})
+        # Remembered as this person's way to sign in to Purview for this migration.
+        form["auth_mode"] = "device_code"
         self.connect({"form": form})
 
     def preflight(self, data: Dict[str, Any]) -> None:
@@ -4630,10 +4735,14 @@ def purview_to_fabric(
     purview_auth : str, default=None
         ``"device_code"`` signs in to Purview interactively right away: the tool
         shows a sign-in URL and code, and you sign in with the account you use in
-        Fabric. Defaults to None, which tries the sources above and offers the same
-        sign-in when the notebook identity cannot obtain a Purview token. Some
-        organizations block device code sign-in with Conditional Access; use a
-        service principal from Azure Key Vault then. The token is kept in memory
+        Fabric. Defaults to None, which uses the way you last signed in to Purview
+        for this migration (remembered per person in the migration state: the
+        mode and Key Vault secret names, never secret values or tokens; a
+        remembered device code sign-in is preselected but starts only when you
+        ask). Inside Fabric the notebook identity, which cannot get Purview
+        tokens, is not tried on opening; the tool asks how to sign in instead.
+        Some organizations block device code sign-in with Conditional Access; use
+        a service principal from Azure Key Vault then. The token is kept in memory
         only.
     """
 

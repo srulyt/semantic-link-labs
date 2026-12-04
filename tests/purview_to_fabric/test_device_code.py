@@ -289,3 +289,180 @@ def test_a_device_code_connect_shows_the_code_before_any_connection_exists():
     # Drawn on every render, outside the tab panes and the Connection card.
     assert "drawStatus(); drawDeviceCode();" in js
     assert js.index("<div data-device-code></div>") < js.index("${TABS.map(")
+
+
+# -- Opening the tool: the last Purview sign-in is remembered, the notebook identity is
+# not tried in Fabric, and needing a sign-in is a choice rather than an error. ---------
+
+
+class _CountedNotebookIdentity(_NotebookIdentity):
+    notebook_identity = True
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, force_refresh=False):
+        self.calls += 1
+        return super().__call__(force_refresh)
+
+
+def _opening(store, actor="adi@contoso.com", monkeypatch=None):
+    """A controller as the tool builds it in Fabric: the default mode is the notebook
+    identity, Key Vault yields a working service principal."""
+
+    from sempy_labs.migration._purview_to_fabric import _auth
+
+    if monkeypatch is not None:
+        monkeypatch.setattr(_auth, "_in_fabric_notebook", lambda: True)
+    widget = _stand_in()
+    fabric = fakes.FakeFabric(actor=actor)
+    seen = {"forms": [], "notebook": []}
+
+    def factory(form):
+        seen["forms"].append(dict(form))
+        if form.get("auth_mode") == "key_vault":
+            token = fakes.FakeTokenProvider()
+        else:
+            token = _CountedNotebookIdentity()
+            seen["notebook"].append(token)
+        session, _ = fakes.make_session(
+            store=store,
+            fabric=fabric,
+            token=token,
+            migration_id=form.get("migration_id") or None,
+            fabric_assets=True,
+        )
+        return session
+
+    def device(tenant, prompt):
+        return device_code_token_provider(
+            tenant, prompt, credential_factory=_FakeDeviceCredential
+        )
+
+    controller = _widget.MigrationController(
+        widget, factory, lambda: [], lambda ws: [], device_code_provider=device
+    )
+    return controller, widget, seen
+
+
+KEY_VAULT_FORM = {
+    "auth_mode": "key_vault",
+    "key_vault_uri": "https://p2f-vault.vault.azure.net/",
+    "key_vault_tenant_id": "p2f-tenant",
+    "key_vault_client_id": "p2f-client",
+    "key_vault_client_secret": "p2f-secret",
+}
+OPEN = {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh", "auth_mode": "default"}
+
+
+def _auth_decisions(store):
+    return [
+        d
+        for doc in store.documents.values()
+        for d in (doc.get("decisions") or [])
+        if d.get("choice") == "auth"
+    ]
+
+
+def test_opening_a_new_migration_in_fabric_offers_the_sign_in_choice_without_an_error(
+    monkeypatch,
+):
+    controller, widget, seen = _opening(MemoryStateStore(), monkeypatch=monkeypatch)
+    controller.handle({"action": "connect", "form": OPEN, "auto": True})
+    # Not tried: Fabric does not issue Purview tokens for the notebook identity.
+    assert [t.calls for t in seen["notebook"]] == [0]
+    assert widget.connection["blocked"] and widget.connection["purview_sign_in_needed"]
+    assert widget.status["kind"] == "info"
+    assert "Choose how to sign in to Purview" in widget.status["message"]
+
+
+def test_clicking_connect_with_the_notebook_identity_still_tries_it_and_explains_neutrally(
+    monkeypatch,
+):
+    controller, widget, seen = _opening(MemoryStateStore(), monkeypatch=monkeypatch)
+    controller.handle({"action": "connect", "form": OPEN})
+    assert [t.calls for t in seen["notebook"]] == [1]
+    assert widget.connection["purview_sign_in_needed"]
+    assert widget.status["kind"] == "info"
+
+
+def test_opening_a_saved_migration_opens_it_and_remembers_the_device_code_choice(
+    monkeypatch,
+):
+    store = MemoryStateStore()
+    first, widget, _ = _opening(store, monkeypatch=monkeypatch)
+    first.handle({"action": "connect", "form": OPEN, "auto": True})
+    first.handle({"action": "device_sign_in", "form": OPEN})
+    assert not widget.connection["blocked"]
+    assert [d["destination"]["value"] for d in _auth_decisions(store)] == [
+        {"auth_mode": "device_code"}
+    ]
+
+    prompts = len(_FakeDeviceCredential.instances)
+    again, widget, seen = _opening(store, monkeypatch=monkeypatch)
+    again.handle({"action": "connect", "form": OPEN, "auto": True})
+    assert [t.calls for t in seen["notebook"]] == [0]
+    # The saved work opens; the remembered sign-in is preselected but not started.
+    assert not widget.connection["blocked"]
+    assert widget.connection["purview_sign_in_needed"]
+    assert widget.form["auth_mode"] == "device_code"
+    assert widget.device_code.get("state") != "waiting"
+    assert len(_FakeDeviceCredential.instances) == prompts
+    assert widget.status["kind"] == "info"
+    assert "Opened the saved migration" in widget.status["message"]
+
+
+def test_a_remembered_key_vault_sign_in_is_used_on_opening_with_secret_names_only(
+    monkeypatch,
+):
+    store = MemoryStateStore()
+    first, widget, _ = _opening(store, monkeypatch=monkeypatch)
+    first.handle({"action": "connect", "form": dict(OPEN, **KEY_VAULT_FORM)})
+    assert widget.connection["source_access"]["available"]
+    remembered = [d["destination"]["value"] for d in _auth_decisions(store)]
+    assert remembered == [KEY_VAULT_FORM]  # the mode and secret names, nothing else
+    # Connecting again the same way records nothing new.
+    first.handle({"action": "connect", "form": dict(OPEN, **KEY_VAULT_FORM)})
+    assert len(_auth_decisions(store)) == 1
+
+    again, widget, seen = _opening(store, monkeypatch=monkeypatch)
+    again.handle({"action": "connect", "form": OPEN, "auto": True})
+    assert seen["forms"][-1]["auth_mode"] == "key_vault"
+    assert widget.form["key_vault_client_secret"] == "p2f-secret"
+    assert widget.connection["source_access"]["available"]
+    assert not widget.connection.get("purview_sign_in_needed")
+    assert widget.status["kind"] == "success"
+
+
+def test_another_person_does_not_get_someone_elses_sign_in(monkeypatch):
+    store = MemoryStateStore()
+    first, _, _ = _opening(store, monkeypatch=monkeypatch)
+    first.handle({"action": "connect", "form": dict(OPEN, **KEY_VAULT_FORM)})
+
+    other, widget, seen = _opening(store, "ren@contoso.com", monkeypatch)
+    other.handle({"action": "connect", "form": OPEN, "auto": True})
+    assert [f["auth_mode"] for f in seen["forms"]] == ["default"]
+    assert widget.form["auth_mode"] == "default"
+    assert widget.connection["purview_sign_in_needed"]
+
+
+def test_real_connection_problems_stay_blocking_errors_on_opening(monkeypatch):
+    controller, widget, _ = _opening(MemoryStateStore(), monkeypatch=monkeypatch)
+    controller.handle(
+        {"action": "connect", "form": dict(OPEN, migration_id="missing"), "auto": True}
+    )
+    assert widget.connection["blocked"]
+    assert not widget.connection["purview_sign_in_needed"]
+    assert "was not found" in widget.connection["message"]
+    assert widget.status["kind"] == "error"
+
+
+def test_the_sign_in_choice_is_a_neutral_card_with_both_ways():
+    js = _widget._WIDGET_JS
+    start = js.index("    function deviceCodeCard()")
+    card = js[start : js.index("    function drawConnection()")]  # noqa: E203
+    assert 'data-testid="purview-sign-in-choice"' in card
+    assert 'banner("info"' in card and 'banner("error"' not in card
+    assert "data-device-sign-in" in card and "data-choose-key-vault" in card
+    assert "c.blocked && !c.purview_sign_in_needed" in js
+    assert 'dispatch("connect", { form: Object.assign({}, s.form), auto: true })' in js
