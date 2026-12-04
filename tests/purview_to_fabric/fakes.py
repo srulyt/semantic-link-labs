@@ -317,7 +317,78 @@ class FakeFabric(FabricAdapter):
         self._maybe_fail("list_workspace_principals")
         return [dict(p) for p in self.principals.get(workspace_id, [])]
 
+    @classmethod
+    def realistic(cls, **kwargs):
+        """A tenant shaped like the P2F demo tenant (names read from it), plus
+        a few messy lookalikes (environment suffixes, abbreviations)."""
+        import uuid
+
+        def uid(name):
+            return str(uuid.uuid5(uuid.NAMESPACE_DNS, "p2f-fake/" + name))
+
+        domains = [
+            ("Manufacturing", None),
+            ("Plant Operations", "Manufacturing"),
+            ("IoT & Telemetry", "Manufacturing"),
+            ("Quality & Compliance", None),
+            ("Supply Chain", None),
+            ("Commercial", None),
+            ("Sales & Demand", "Commercial"),
+            ("Finance", None),
+            ("P2F Lab Domain", None),
+        ]
+        # (workspace, domain, lakehouses)
+        spaces = [
+            ("Enterprise Insights", "Manufacturing", ["EnterpriseLake"]),
+            ("Manufacturing Ops", "Plant Operations", ["PlantTelemetry", "OpsRaw"]),
+            ("Plant Telemetry", "IoT & Telemetry", ["Telemetry"]),
+            ("Quality", "Quality & Compliance", []),
+            ("Supply Chain", "Supply Chain", ["SupplyLake"]),
+            ("Commercial", "Sales & Demand", ["SalesLakehouse", "MarketingLakehouse"]),
+            ("Finance - Prod", "Finance", ["FinanceCurated"]),
+            ("Finance - Dev", "Finance", ["FinanceStaging"]),
+            ("P2F Lab - Sales", "P2F Lab Domain", ["LH_Sales"]),
+            ("P2F Lab - Ops", "P2F Lab Domain", ["LH_Ops"]),
+            ("P2F Lab - Finance", "P2F Lab Domain", []),
+            ("P2F Lab - Databricks", "P2F Lab Domain", ["lab_dbx_landing"]),
+            ("SQL Sandbox", None, []),
+            ("P2F Lab - Landing", "P2F Lab Domain", ["LH_Landing"]),
+            ("P2F Lab - Purview Assets", None, ["p2f_lab_lakehouse"]),
+            ("My workspace", None, []),
+        ]
+        f = cls(workspaces=[{"id": uid(n), "name": n} for n, _, _ in spaces], **kwargs)
+        parents = dict(domains)
+        f.domains = [
+            {
+                "id": uid("domain/" + n),
+                "displayName": n,
+                "description": "",
+                "parentDomainId": uid("domain/" + p) if p else None,
+            }
+            for n, p in domains
+        ]
+        assert all(p is None or p in parents for p in parents.values())
+        f.workspace_domain = {
+            uid(n): (uid("domain/" + d) if d else None) for n, d, _ in spaces
+        }
+        f.items = {
+            uid(n): [
+                {
+                    "id": uid(f"{n}/{lh}"),
+                    "type": "Lakehouse",
+                    "displayName": lh,
+                    "description": "",
+                    "tags": [],
+                }
+                for lh in lhs
+            ]
+            for n, _, lhs in spaces
+        }
+        f.realistic_catalog = True
+        return f
+
     def resolve_workspace(self, workspace=None):
+        return "Governance Migration", WORKSPACE_ID
         return "Governance Migration", WORKSPACE_ID
 
     def list_workspaces(self):
@@ -388,7 +459,25 @@ class FakeFabric(FabricAdapter):
 
     # -- phase 2 writes ---------------------------------------------------------------
     def list_capacities(self):
+        if getattr(self, "realistic_catalog", False):
+            return [
+                {"id": "331d2542", "displayName": "Trial-FTL64", "sku": "FTL64"},
+                {"id": "240450b7", "displayName": "Premium Per User", "sku": "PP3"},
+            ]
         return [{"id": "cap-1", "displayName": "F64 shared", "sku": "F64"}]
+
+    def list_workspaces_detailed(self):
+        if not getattr(self, "realistic_catalog", False):
+            return super().list_workspaces_detailed()
+        return [
+            {
+                "id": w["id"],
+                "name": w["name"],
+                "domainId": self.workspace_domain.get(w["id"]),
+                "role": "Admin",
+            }
+            for w in self.workspaces
+        ]
 
     def create_workspace(self, name, capacity_id):
         self.writes.append(("create_workspace", name, capacity_id))

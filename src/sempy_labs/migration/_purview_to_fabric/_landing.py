@@ -551,9 +551,7 @@ class LandingPlanner:
         collection = destinations.collection_of(parent)
         source = parent.split("|")[2]
         op["destination_group_label"] = (
-            f"{self.p.collection_name(collection)} \u00b7 {source}"
-            if collection
-            else source
+            self.p.collection_name(collection) if collection else source
         )
         own = destinations.entry(self.p.decisions, account)
         if own:

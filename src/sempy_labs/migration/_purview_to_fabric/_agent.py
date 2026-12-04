@@ -847,7 +847,8 @@ class PurviewToFabricSession:
                 gid,
                 {
                     "group": gid,
-                    "label": gid.replace("|", " \u00b7 "),
+                    "label": op.get("destination_group_label")
+                    or gid.replace("|", " \u00b7 "),
                     "items": 0,
                     "open": 0,
                     "resolved_by": {},

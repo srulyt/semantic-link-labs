@@ -1077,12 +1077,14 @@ function render({ model, el }) {
     }
     function wlDestCard(r, i, n) {
         const rec = r.rec;
-        const has = rec && rec.workspace && (r.family !== "shortcut" || rec.lakehouse);
+        const has = rec && rec.workspace;
         const reason = rec ? ((rec.workspace || rec.domain || {}).reason || "") : "";
         const big = r.count > 500;
-        const apply = has && rec.confidence !== "low";
+        const complete = has && (r.family !== "shortcut" || rec.lakehouse);
+        const apply = complete && rec.confidence !== "low";
+        const hint = !has ? "" : !complete ? " It still needs a lakehouse: browse to pick or plan one." : apply ? "" : " This is only a hint; nothing is applied from a Low suggestion.";
         const recBox = has
-            ? `<div class="slls-p2f-rec" data-testid="wl-rec"><div style="flex:1"><div class="slls-p2f-muted">Recommended</div><div class="slls-p2f-path">${rec.domain ? `${esc(rec.domain.name)} \u203a ` : ""}<strong>${esc(rec.workspace.name)}</strong>${rec.lakehouse ? ` \u203a ${esc(rec.lakehouse.name)}` : ""} ${confPill(rec.confidence)}</div><div class="why">${esc(reason)}${apply ? "" : " This is only a hint; nothing is applied from a Low suggestion."}</div></div></div>`
+            ? `<div class="slls-p2f-rec" data-testid="wl-rec"><div style="flex:1"><div class="slls-p2f-muted">Recommended</div><div class="slls-p2f-path">${rec.domain ? `${esc(rec.domain.name)} \u203a ` : ""}<strong>${esc(rec.workspace.name)}</strong>${rec.lakehouse ? ` \u203a ${esc(rec.lakehouse.name)}` : ""} ${confPill(rec.confidence)}</div><div class="why">${esc(reason)}${hint ? esc(`. ${hint.trim()}`) : ""}</div></div></div>`
             : `<div class="slls-p2f-rec none"><div class="why">No suggestion yet: nothing in Fabric resembles this source. Browse for a destination or plan a new one.</div></div>`;
         const confirm = apply && big ? `<label class="slls-p2f-check"><input type="checkbox" data-wl-confirm ${s.wlConfirm === r.id ? "checked" : ""}><span>I understand this sets ${esc(num(r.count))} items at once</span></label>` : "";
         const btn = apply ? `<button class="slls-p2f-btn primary" data-wl-dest-use="${esc(r.gid)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>Apply to ${esc(num(r.count))}</button>` : "";
@@ -1547,7 +1549,7 @@ function render({ model, el }) {
         if (!bar) return;
         const n = typeof selectionCount === "function" ? selectionCount() : 0;
         const parts = [`<b>${esc((TABS.find((t) => t[0] === s.tab) || [0, s.tab])[1])}</b>`];
-        if (s.tab === "decide") {
+        if (s.tab === "decide" && dtab() === "all") {
             const dp = (model.get("decide") || {}).params || {};
             if (dp.queue) parts.push(`Queue: ${esc(label(dp.queue))}`);
             if (dp.sub_label) parts.push(esc(dp.sub_label));

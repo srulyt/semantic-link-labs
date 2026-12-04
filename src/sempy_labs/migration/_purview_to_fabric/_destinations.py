@@ -73,10 +73,13 @@ def group_id(fam: str, source: Optional[str], account: Optional[str]) -> str:
 
 
 def parent_id(fam: str, source: Optional[str], collection: Optional[str]) -> str:
-    """A Purview source group: a collection and one kind of source, e.g.
-    ``shortcut|@p2f-lab-scale|ADLS Gen2``. Its accounts are the exceptions below it."""
+    """A Purview source group: a collection, whatever its sources
+    (``collection|@p2f-lab-scale|*``). Assets without a collection group by source
+    (``shortcut|@-|ADLS Gen2``). Accounts are the exceptions below it."""
 
-    return f"{fam}|@{collection or '-'}|{source or 'Other'}"
+    if collection:
+        return f"collection|@{collection}|*"
+    return f"{fam}|@-|{source or 'Other'}"
 
 
 def is_parent(gid: str) -> bool:
@@ -202,10 +205,28 @@ def best_matches(
                     "confidence": confidence,
                     "reason": f"Its name matches '{why}'"
                     + (" (but is another environment)" if mismatch else ""),
+                    "env": env_b,
                 }
             )
     order = {HIGH: 0, MEDIUM: 1, LOW: 2}
-    ranked.sort(key=lambda r: (order[r["confidence"]], -r["score"], str(r["name"])))
+    env_rank = {"prod": 0, None: 1}
+    ranked.sort(
+        key=lambda r: (
+            order[r["confidence"]],
+            -r["score"],
+            env_rank.get(r["env"], 2),
+            str(r["name"]),
+        )
+    )
+    if len(ranked) > 1 and ranked[0]["confidence"] == HIGH:
+        tied = [r for r in ranked if r["score"] == ranked[0]["score"]]
+        if len(tied) > 1:
+            # Several equally good names ('Finance-Prod' and 'Finance-Dev'): a person decides.
+            others = ", ".join(r["name"] for r in tied[1:3])
+            ranked[0]["confidence"] = MEDIUM
+            ranked[0]["reason"] += f"; {others} match equally well"
+    for r in ranked:
+        r.pop("env", None)
     return ranked[:limit]
 
 

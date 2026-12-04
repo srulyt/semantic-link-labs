@@ -69,3 +69,14 @@ def test_validate_new_workspace_needs_name_and_capacity():
     assert d.validate({"workspace": {"new": {"name": "A", "capacity_id": "c"}}}) is None
     assert d.validate({"workspace": {"id": "w"}}) is None
     assert d.validate({}) is not None
+
+
+def test_prod_dev_tie_prefers_prod_and_is_not_high():
+    ws = [
+        {"id": "a", "name": "Finance - Dev", "domainId": None, "role": "Admin"},
+        {"id": "b", "name": "Finance - Prod", "domainId": None, "role": "Admin"},
+    ]
+    rec = d.recommend(["Finance"], DOMAINS, ws)
+    assert rec["workspace"]["id"] == "b"
+    assert rec["workspace"]["confidence"] != "high"
+    assert "equally well" in rec["workspace"]["reason"]

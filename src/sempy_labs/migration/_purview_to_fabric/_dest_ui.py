@@ -113,7 +113,7 @@ class DestinationsMixin:
                 fam, row.get("source"), row.get("account")
             )
             parts = gid.split("|")
-            gsource = parts[2] if len(parts) > 2 else ""
+            gsource = parts[2] if len(parts) > 2 and parts[2] != "*" else ""
             g = groups.get(gid)
             if g is None:
                 label = row.get("destination_group_label") or (
@@ -122,6 +122,7 @@ class DestinationsMixin:
                 g = groups[gid] = {
                     "gid": gid,
                     "family": fam,
+                    "fams": set(),
                     "source": gsource,
                     "account": "",
                     "collection": label.rsplit(" \u00b7 ", 1)[0],
@@ -132,6 +133,7 @@ class DestinationsMixin:
                     "entry": None,
                     "accounts": {},
                 }
+            g["fams"].add(fam)
             if row.get("queue") == "hidden":
                 continue
             g["items"] += 1
@@ -152,6 +154,10 @@ class DestinationsMixin:
                 a["items"] += 1
                 a["open"] += needs
         for gid, g in groups.items():
+            fams = g.pop("fams")
+            g["family"] = "shortcut" if "shortcut" in fams else "mirror"
+            if len(fams) > 1:
+                g["kind_label"] = "Shortcuts and mirrored databases"
             value = destinations.entry(decisions, gid) if decisions else None
             g["entry"] = destinations.summarize(value) if value else None
             g["value"] = value
@@ -170,19 +176,26 @@ class DestinationsMixin:
 
     def _recommendation(self, g: Dict[str, Any]) -> Dict[str, Any]:
         hints = [h for h in (g.get("collection"), g.get("source")) if h]
+        slug = str(g.get("gid") or "").split("|")[1:2]
+        if slug and slug[0].startswith("@") and slug[0][1:] not in ("-", ""):
+            hints.append(slug[0][1:])
         directory = self._dest_directory()
         rec = destinations.recommend(
             hints, directory["domains"], directory["workspaces"]
         )
         if g["family"] == "shortcut" and rec.get("workspace"):
+            lakehouses = self._dest_lakehouses(rec["workspace"]["id"])
             rec["lakehouse"] = next(
-                iter(
-                    destinations.best_matches(
-                        hints, self._dest_lakehouses(rec["workspace"]["id"]), 1
-                    )
-                ),
-                None,
+                iter(destinations.best_matches(hints, lakehouses, 1)), None
             )
+            if rec["lakehouse"] is None and len(lakehouses) == 1:
+                only = lakehouses[0]
+                rec["lakehouse"] = {
+                    "id": only.get("id"),
+                    "name": only.get("name"),
+                    "confidence": "medium",
+                    "reason": f"The only lakehouse in '{rec['workspace']['name']}'",
+                }
         rec["confidence"] = destinations.overall(rec)
         if g["family"] == "mirror" and rec.get("workspace"):
             rec["confidence"] = rec["workspace"]["confidence"]
