@@ -520,13 +520,29 @@ class PurviewToFabricSession:
         except Exception:
             pass
 
-    def _fresh_context(self) -> proposals.PlanContext:
+    def _fresh_context(
+        self, changes: Optional[List[Any]] = None
+    ) -> proposals.PlanContext:
         """The plan to check changes against: the last one built in this session, after
         adopting others' decisions (planning again takes minutes on large estates; a
-        person accepting a suggestion checks it against the current plan anyway)."""
+        person accepting a suggestion checks it against the current plan anyway).
+
+        Without a plan of this session, the saved plan serves when it still describes
+        the current inventory and decisions; only asset matches (``match`` intents) need
+        a new plan, since a saved plan does not hold them.
+        """
 
         if self._ctx is None:
-            return self._context(refresh=True)
+            if any(
+                isinstance(c, dict) and c.get("intent") == "match"
+                for c in changes or []
+            ):
+                return self._context(refresh=True)
+            if self._saved_ctx is not None:
+                self._adopt(SHARED_COLLECTIONS)
+                self._saved_ctx._decisions = None
+                return self._saved_ctx
+            return self._read_context()
         self._adopt(SHARED_COLLECTIONS)
         self._ctx._decisions = None
         return self._ctx
@@ -1157,7 +1173,7 @@ class PurviewToFabricSession:
                 title=title,
                 evidence=evidence,
                 strict=strict,
-                ctx=self._fresh_context(),
+                ctx=self._fresh_context(changes),
             )
         )
 
@@ -1212,10 +1228,10 @@ class PurviewToFabricSession:
                 self._session,
                 changes,
                 rationale=rationale,
-                ctx=self._fresh_context(),
+                ctx=self._fresh_context(changes),
             )
         )
-        self._ctx = None
+        self._ctx = self._saved_ctx = None
         return json.loads(json.dumps(result, default=str))
 
     def organize(

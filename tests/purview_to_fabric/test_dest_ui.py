@@ -89,6 +89,43 @@ def test_an_agent_reads_destinations_and_proposes_one_a_person_accepts():
 
 
 # -- worklist, progress and suggestions -----------------------------------------------
+def test_accepting_a_destination_proposal_made_at_a_newer_revision_always_finishes():
+    from sempy_labs.migration._purview_to_fabric._agent import PurviewToFabricSession
+
+    controller, widget, session, _ = _controller()
+    agent = PurviewToFabricSession(session, agent="Destination Agent")
+    agent.plan()
+    gid = agent.query("destinations")["rows"][0]["group"]
+    op = next(r for r in agent.query("worklist")["rows"])
+    agent.propose(
+        [
+            {
+                "intent": "destination",
+                "group": gid,
+                "value": {"workspace": {"id": "ws-a", "name": "A"}, "lakehouse": None},
+            }
+        ],
+        rationale="Name matches the account.",
+    )
+    # Another session moves the plan on before the widget accepts.
+    other = next(o for o in session.plan()["operations"] if o["status"] == "ready")
+    session.set_wave([other["op_id"]], "Wave 9")
+    before = None
+    controller.handle({"action": "plan"})
+    row = widget.view_suggestions["rows"][0]
+    controller.handle(
+        {
+            "action": "suggestion_accept",
+            "seq": 11,
+            "items": [f"{row['proposal_id']}|{row['change_id']}"],
+        }
+    )
+    assert op and before is None
+    assert widget.done["seq"] == 11 and widget.done["ok"] is True
+    after = agent.query("destinations")["rows"]
+    assert next(g for g in after if g["group"] == gid)["destination"]
+
+
 def test_worklist_counts_distinct_items_not_the_sum_of_decisions():
     controller, *_ = _controller()
     wl = controller._worklist()

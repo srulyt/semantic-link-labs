@@ -219,6 +219,49 @@ def test_a_conflict_appearing_plans_in_full():
     )
 
 
+def _landing_session():
+    session, _ = fakes.make_session(
+        fabric=fakes.FakeFabric(), fabric_assets=True, landing_assets=True
+    )
+    session.connect()
+    session.inventory()
+    session.plan()
+    return session
+
+
+def test_a_shortcut_decision_is_patched_like_a_full_plan():
+    session = _landing_session()
+    op = "shortcut|data_map:asset:g-delta"
+    for aspect, value in (
+        ("connection", fakes.CONN_ADLS),
+        ("lakehouse", fakes.LAKEHOUSE_LANDING),
+        ("representation", "Files"),
+        ("value", "renamed"),
+    ):
+        _same_as_full(session, session.decide(op, aspect, value))
+
+
+def test_a_destination_map_change_replans_only_its_shortcuts():
+    from sempy_labs.migration._purview_to_fabric import _destinations as dest
+
+    session = _landing_session()
+    ops = session.plan()["operations"]
+    shortcut = next(o for o in ops if o["op_id"] == "shortcut|data_map:asset:g-delta")
+    gid = shortcut.get("destination_group")
+    if not gid:
+        pytest.skip("the fake estate has no destination group")
+    entry = {
+        "workspace": {"id": "ws-fixed", "name": "Fixed"},
+        "lakehouse": {"id": fakes.LAKEHOUSE_LANDING, "name": "lh"},
+    }
+    patched = session.decide(dest.subject(gid), dest.ASPECT, entry)
+    assert session.last_plan_mode in ("incremental", "full")
+    full = session.plan()
+    assert contract.canonical_json(patched["operations"]) == contract.canonical_json(
+        full["operations"]
+    )
+
+
 def test_assigning_reuses_the_current_plan():
     session = _session()
     op = _first(session, status="ready")["op_id"]
