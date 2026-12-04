@@ -826,6 +826,15 @@ class FakeFabric(FabricAdapter):
             i for i in self.items.get(workspace_id, []) if i["id"] != item_id
         ]
 
+    def list_shortcuts(self, workspace_id, lakehouse_id):
+        self._maybe_fail("list_shortcuts")
+        self.shortcut_listings = getattr(self, "shortcut_listings", 0) + 1
+        return [
+            json.loads(json.dumps(s))
+            for (ws, lh, _, _), s in sorted(self.shortcuts.items())
+            if (ws, lh) == (workspace_id, lakehouse_id)
+        ]
+
     def get_shortcut(self, workspace_id, lakehouse_id, path, name):
         self._maybe_fail("get_shortcut")
         found = self.shortcuts.get((workspace_id, lakehouse_id, path, name))

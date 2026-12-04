@@ -2572,6 +2572,38 @@ REPLANNING = frozenset(
         "dest_accept",
     }
 )
+# Paging, drilling down, opening details and checking for others' suggestions.
+_LIGHT_ACTIONS = frozenset(
+    {
+        "view",
+        "detail",
+        "explore",
+        "poll_reviews",
+        "dest_view",
+        "dest_pick",
+        "dest_accept_preview",
+    }
+)
+# Seconds an action may run before it is stopped with an error (see _watchdog.py).
+# Steps that legitimately take long (connecting, inventory, execution) have no limit.
+ACTION_TIME_LIMIT_SECONDS = 600.0
+ACTION_TIME_LIMITS = {"plan": 1800.0}
+UNLIMITED_ACTIONS = frozenset(
+    {
+        "connect",
+        "device_sign_in",
+        "inventory",
+        "execute",
+        "execute_continue",
+        "execute_wave",
+        "undo_execute",
+        "reassess",
+        "landing_readiness",
+        "readiness",
+        "continuity",
+        "export",
+    }
+)
 # Bulk review changes whose operations Undo can still reopen.
 UNDO_KEPT = 20
 COMMENTS_SHOWN = 5
@@ -3085,7 +3117,7 @@ class MigrationController(DestinationsMixin):
         if not items:
             self._status("Select the suggestions to accept first.", "error")
             return
-        result = accept_changes(session, items)
+        result = accept_changes(session, items, ctx=self._ctx)
         self._publish_plan(result.get("plan"))
         refused = result["not_accepted"]
         if result.get("rules"):
@@ -4091,18 +4123,75 @@ class MigrationController(DestinationsMixin):
         self._publish_history()
 
     # -- actions --------------------------------------------------------------
+    # Seconds an action may run; None or 0 for no limit (overridable, e.g. in tests).
+    time_limits: Dict[str, Optional[float]] = {}
+
+    def _time_limit(self, action: Optional[str]) -> Optional[float]:
+        if action in self.time_limits:
+            return self.time_limits[action]
+        if action in UNLIMITED_ACTIONS or action in _LIGHT_ACTIONS:
+            return None
+        return ACTION_TIME_LIMITS.get(action, ACTION_TIME_LIMIT_SECONDS)
+
+    def _report_stage(self, text: str) -> None:
+        """Show the stage a long step is in, so it never looks frozen."""
+
+        self._stage_text = text
+        self._status(f"{text}\u2026")
+        self._stage_status = self.widget.status
+
+    def _note_stop(self) -> None:
+        self._stopped_stage = getattr(self, "_stage_text", None)
+
+    def _stopped(self, limit: float) -> None:
+        stage = getattr(self, "_stopped_stage", None)
+        if self.session is not None:
+            # The next change plans in full rather than patching what was interrupted.
+            self.session._plan_cache = None
+        minutes = max(1, round(limit / 60))
+        self._status(
+            f"This step took longer than {minutes} minute(s) and was stopped"
+            + (f" while: {stage[:1].lower()}{stage[1:]}" if stage else "")
+            + ". What it recorded so far is kept; Build plan brings the plan up to "
+            "date. The tool is usable again.",
+            "error",
+        )
+
     def handle(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric._quiet import quiet_logs
+        from sempy_labs.migration._purview_to_fabric._watchdog import (
+            ActionTimedOut,
+            time_limit,
+        )
+
         status_before = getattr(self.widget, "status", None)
         failed = False
-        from sempy_labs.migration._purview_to_fabric._quiet import quiet_logs
-
+        action = (data or {}).get("action")
+        limit = self._time_limit(action)
+        self._stage_text = self._stage_status = self._stopped_stage = None
+        session = self.session
+        if session is not None:
+            session.progress = self._report_stage
         store = getattr(self.session, "store", None)
         hold = getattr(store, "hold_maintenance", None)
         try:
             # Background table maintenance waits until the action ends (the tool idle).
             with quiet_logs(), hold() if callable(hold) else contextlib.nullcontext():
-                failed = self._handle(data) is False
+                with time_limit(limit, on_stop=self._note_stop):
+                    failed = self._handle(data) is False
+        except ActionTimedOut:
+            failed = True
+            self._stopped(limit)
         finally:
+            if session is not None:
+                session.progress = None
+            if (
+                self._stage_status is not None
+                and getattr(self.widget, "status", None) is self._stage_status
+            ):
+                # The step ended without a message of its own: no stage stays shown.
+                self.widget.status = status_before
+            self._stage_text = self._stage_status = None
             seq = (data or {}).get("seq")
             if seq is not None:
                 status = getattr(self.widget, "status", None) or {}
@@ -4160,15 +4249,7 @@ class MigrationController(DestinationsMixin):
             "dest_accept": self.dest_accept,
         }
         handler = handlers.get(action)
-        if action in (
-            "view",
-            "detail",
-            "explore",
-            "poll_reviews",
-            "dest_view",
-            "dest_pick",
-            "dest_accept_preview",
-        ):
+        if action in _LIGHT_ACTIONS:
             # Paging, drilling down, opening details and checking for others' suggestions
             # are instant and never lock the controls.
             try:

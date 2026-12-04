@@ -433,6 +433,15 @@ def _target_entry(target: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     )
 
 
+def _target_detail(target: Optional[Dict[str, Any]]) -> bool:
+    """Whether a listed shortcut target has its details (a listing leaves them out for
+    targets the caller cannot access)."""
+
+    if not isinstance(target, dict):
+        return False
+    return any(isinstance(v, dict) and v for k, v in target.items() if k != "type")
+
+
 def target_text(target: Optional[Dict[str, Any]]) -> Optional[str]:
     if not target:
         return None
@@ -719,7 +728,17 @@ class LandingPlanner:
                 storage.append((source, asset))
             elif source in GUIDED_PATHS:
                 self._plan_guided(source, asset)
-        for source, asset in shortcut_candidates(storage):
+        candidates = shortcut_candidates(storage)
+        # What each shortcut and mirror was planned from, so one of them can be planned
+        # again alone after a local decision (_incremental.py).
+        self.p.landing_units = {
+            "shortcuts": {
+                f"shortcut|{asset['object_key']}": (source, asset)
+                for source, asset in candidates
+            },
+            "mirrors": dict(units),
+        }
+        for source, asset in candidates:
             self._plan_shortcut(source, asset)
         for unit in sorted(units.values(), key=lambda u: u["key"]):
             self._plan_mirror(unit)
@@ -1384,9 +1403,8 @@ class LandingPlanner:
         if self.p._applied_id(op_id):
             op["status"] = DONE
             return
-        existing, error = self.p._read(
-            f"shortcut|{workspace_id}|{lakehouse_id}|{path}|{name}",
-            lambda: self.p.fabric.get_shortcut(workspace_id, lakehouse_id, path, name),
+        existing, error = self._existing_shortcut(
+            workspace_id, lakehouse_id, path, name
         )
         if error is not None:
             _block(op, BLOCKED, "Existing shortcuts in the lakehouse cannot be read.")
@@ -1415,6 +1433,38 @@ class LandingPlanner:
                     f"A shortcut '{path}/{name}' already exists with a different target; "
                     "rename this one or explicitly choose to overwrite it.",
                 )
+
+    def _existing_shortcut(self, workspace_id, lakehouse_id, path, name):
+        """``(shortcut or None, read error)``: from one listing of the lakehouse's
+        shortcuts (one read per lakehouse, not per shortcut: seen in Fabric, a group of
+        shortcuts landing in an existing lakehouse made one slow read each, for many
+        minutes); a listed shortcut without its target details is read on its own."""
+
+        def key(p, n):
+            return (str(p or "").strip("/").casefold(), str(n or "").casefold())
+
+        def listing_of():
+            try:
+                listed = self.p.fabric.list_shortcuts(workspace_id, lakehouse_id)
+            except NotImplementedError:
+                return None
+            return {key(s.get("path"), s.get("name")): s for s in listed or []}
+
+        listing, error = self.p._read(
+            f"shortcuts|{workspace_id}|{lakehouse_id}", listing_of
+        )
+        if error is not None:
+            return None, error
+        if listing is not None:
+            found = listing.get(key(path, name))
+            if found is None:
+                return None, None
+            if _target_detail(found.get("target")):
+                return found, None
+        return self.p._read(
+            f"shortcut|{workspace_id}|{lakehouse_id}|{path}|{name}",
+            lambda: self.p.fabric.get_shortcut(workspace_id, lakehouse_id, path, name),
+        )
 
     def _shortcut_target(self, target_type, asset, op):
         """The exact target of a shortcut; a path is never widened (AC-23.4)."""

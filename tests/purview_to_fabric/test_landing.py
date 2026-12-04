@@ -463,6 +463,50 @@ def test_an_existing_shortcut_with_another_target_needs_an_explicit_overwrite():
     ]
 
 
+def test_shortcuts_landing_in_one_lakehouse_list_its_shortcuts_once():
+    """Seen in Fabric: a destination for a group of shortcuts in an existing lakehouse
+    read each shortcut on its own, one slow call each, for many minutes."""
+
+    from sempy_labs.migration._purview_to_fabric import _destinations as dest
+
+    fabric = fakes.FakeFabric()
+    fabric.shortcuts[
+        (fakes.WORKSPACE_ID, fakes.LAKEHOUSE_LANDING, "Files", "landing")
+    ] = {
+        "path": "Files",
+        "name": "landing",
+        "target": {
+            "type": "adlsGen2",
+            "adlsGen2": {"location": "https://other.dfs.core.windows.net"},
+        },
+    }
+    listed = fabric.list_shortcuts
+    # A listing leaves out the details of targets the caller cannot access.
+    fabric.list_shortcuts = lambda *a: [
+        dict(s, path="/" + s["path"], name=s["name"].upper(), target={"type": "x"})
+        for s in listed(*a)
+    ]
+    session, _, _ = _session(fabric)
+    singles = []
+    read = fabric.get_shortcut
+    fabric.get_shortcut = lambda *a: singles.append(a[3]) or read(*a)
+    group = _op(session, LAKE)["destination_group"]
+    entry = {
+        "workspace": {"id": fakes.WORKSPACE_ID, "name": "Migration"},
+        "lakehouse": {"id": fakes.LAKEHOUSE_LANDING, "name": "landing"},
+    }
+    plan = session.decide(dest.subject(group), dest.ASPECT, entry)
+    landed = [
+        o
+        for o in plan["operations"]
+        if o.get("destination_group") == group and o["kind"] == "create_shortcut"
+    ]
+    assert len(landed) > 1
+    assert fabric.shortcut_listings == 1
+    # Only a listed shortcut without its target's details is read on its own.
+    assert singles == ["landing"]
+
+
 def test_invalid_names_are_reported_never_renamed():
     session, fabric, _ = _session()
     _prepare_shortcut(session, DELTA)

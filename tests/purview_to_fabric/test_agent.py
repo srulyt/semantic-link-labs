@@ -514,3 +514,30 @@ def test_hidden_work_is_reopened_not_included_and_rules_need_a_person():
         ]
         == 1
     )
+
+
+def test_a_given_credential_is_asked_once_per_scope():
+    """AzureCliCredential starts a process per token (seen: 18 requests, 32 s)."""
+
+    import time
+    from types import SimpleNamespace
+
+    from sempy_labs.migration._purview_to_fabric._agent import _ReusedTokens
+
+    asked = []
+
+    class Credential:
+        def get_token(self, *scopes, **kwargs):
+            asked.append((scopes, kwargs))
+            expires = time.time() + (100 if "short" in scopes else 3600)
+            return SimpleNamespace(token=f"t{len(asked)}", expires_on=expires)
+
+    reused = _ReusedTokens(Credential())
+    for _ in range(3):
+        reused.get_token("pbi", claims=None, tenant_id=None, enable_cae=False)
+    reused.get_token("storage")
+    assert [s for s, _ in asked] == [("pbi",), ("storage",)]
+    reused.get_token("short")
+    reused.get_token("short")  # expires within 5 minutes: asked again
+    reused.get_token("pbi", claims="x")  # anything special is passed through
+    assert len(asked) == 5 and asked[-1] == (("pbi",), {"claims": "x"})

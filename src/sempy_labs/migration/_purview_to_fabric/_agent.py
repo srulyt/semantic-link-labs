@@ -1464,6 +1464,37 @@ def _azure_credential_token(credential: Any, scope: str) -> Callable[[], str]:
     return token
 
 
+class _ReusedTokens:
+    """A credential that reuses each scope's token until shortly before it expires.
+
+    Credentials such as ``AzureCliCredential`` start a process for every token
+    request (seen on a workstation: 18 requests, 32 s of a 3-minute connect).
+    """
+
+    def __init__(self, credential: Any):
+        import threading
+
+        self._credential = credential
+        self._tokens: Dict[Any, Any] = {}
+        self._lock = threading.Lock()
+
+    def get_token(self, *scopes: str, **kwargs: Any) -> Any:
+        import time
+
+        # Default options (claims=None, enable_cae=False, ...) do not change the token.
+        options = {k: v for k, v in kwargs.items() if v is not None and v is not False}
+        if options:
+            return self._credential.get_token(*scopes, **options)
+        with self._lock:
+            access = self._tokens.get(scopes)
+            if access is None or access.expires_on - 300 < time.time():
+                access = self._tokens[scopes] = self._credential.get_token(*scopes)
+            return access
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._credential, name)
+
+
 @log
 def purview_to_fabric_session(
     purview_account: str,
@@ -1557,6 +1588,10 @@ def purview_to_fabric_session(
         in_fabric = False
     around: Optional[Callable[[Callable[[], Any]], Any]] = None
     onelake_token = None
+    if credential is not None:
+        credential = _ReusedTokens(credential)
+    if purview_credential is not None:
+        purview_credential = _ReusedTokens(purview_credential)
     if credential is not None or not in_fabric:
         if credential is None:
             raise ValueError(

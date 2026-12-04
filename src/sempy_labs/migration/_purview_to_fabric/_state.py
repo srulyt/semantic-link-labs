@@ -118,12 +118,16 @@ def _query_delta(table: Any, filters: List[tuple], columns: Optional[List[str]])
     return pa.table(reader).to_pandas()
 
 
-def _read_delta(path: str, storage_options, filters: List[tuple], columns=None):
-    """Rows of a Delta table as a pandas frame, read with deltalake."""
+def _read_delta(
+    path: str, storage_options, filters: List[tuple], columns=None, table=None
+):
+    """Rows of a Delta table as a pandas frame, read with deltalake (``table``: the
+    table already opened)."""
 
-    from deltalake import DeltaTable
+    if table is None:
+        from deltalake import DeltaTable
 
-    table = DeltaTable(path, storage_options=storage_options)
+        table = DeltaTable(path, storage_options=storage_options)
     if _reader_features(table):
         return _query_delta(table, filters, columns)
     return table.to_pandas(filters=filters or None, columns=columns)
@@ -804,6 +808,8 @@ def _checkpoint_version(snapshot: Any) -> Optional[int]:
 CHECKPOINT_IN_BACKGROUND_AFTER = 25
 # A table is maintained at most this often (also when its checkpoint keeps failing).
 MAINTENANCE_MIN_SECONDS = 300
+# Deferred maintenance starts only after the tool has been idle this long.
+MAINTENANCE_IDLE_SECONDS = 30.0
 # deltalake compaction rewrites only files smaller than this: the many tiny files of
 # single commits, not the large files an inventory writes.
 SMALL_FILE_BYTES = 8 * 1024 * 1024
@@ -893,18 +899,39 @@ class LakehouseStateStore(StateStore):
 
         try:
             if self._direct or _pure_python_notebook():
-                from deltalake import DeltaTable
-
                 try:
-                    table = DeltaTable(path, storage_options=self._storage_options())
+                    with self._opened_delta(path) as table:
+                        return table.version()
                 except Exception as exc:
                     if type(exc).__name__ == "TableNotFoundError":
                         return -1
                     raise
-                return table.version()
             return self._spark_version(path)
         except Exception:
             return None
+
+    @contextlib.contextmanager
+    def _opened_delta(self, path: str):
+        """The table at ``path``, opened once per store with deltalake and brought up to
+        date (only the new log entries are read) on each later use. Opening reads the
+        whole log, which over the internet takes seconds per table (seen on a
+        workstation: 36 opens, 96 s of a 3-minute connect)."""
+
+        from deltalake import DeltaTable
+
+        self._cache()
+        with self._cache_lock:
+            opened = self.__dict__.setdefault("_delta_tables", {})
+            entry = opened.setdefault(path, [threading.Lock(), None])
+        with entry[0]:
+            if entry[1] is None:
+                entry[1] = DeltaTable(path, storage_options=self._storage_options())
+            else:
+                try:
+                    entry[1].update_incremental()
+                except Exception:
+                    entry[1] = DeltaTable(path, storage_options=self._storage_options())
+            yield entry[1]
 
     def _spark_version(self, path: str) -> Optional[int]:
         from sempy_labs._helper_functions import _create_spark_session
@@ -1013,11 +1040,9 @@ class LakehouseStateStore(StateStore):
     def _exists_uncached(self, path: str) -> bool:
         if self._direct:
             self._delta_writer()
-            from deltalake import DeltaTable
-
             try:
-                DeltaTable(path, storage_options=self._storage_options())
-                return True
+                with self._opened_delta(path):
+                    return True
             except Exception as exc:
                 if (
                     type(exc).__name__ == "TableNotFoundError"
@@ -1075,7 +1100,8 @@ class LakehouseStateStore(StateStore):
             return []
         if self._direct or _pure_python_notebook():
             self._delta_writer()
-            frame = _read_delta(path, self._storage_options(), filters, columns)
+            with self._opened_delta(path) as table:
+                frame = _read_delta(path, None, filters, columns, table=table)
             return frame.to_dict(orient="records")
         from pyspark.sql.functions import col
         from sempy_labs._helper_functions import _create_spark_session
@@ -1209,15 +1235,17 @@ class LakehouseStateStore(StateStore):
             return []
         if self._direct or _pure_python_notebook():
             self._delta_writer()
-            frame = _read_delta(
-                path,
-                self._storage_options(),
-                (
-                    [("migration_id", "=", migration_id)]
-                    if migration_id is not None
-                    else []
-                ),
-            )
+            with self._opened_delta(path) as table:
+                frame = _read_delta(
+                    path,
+                    None,
+                    (
+                        [("migration_id", "=", migration_id)]
+                        if migration_id is not None
+                        else []
+                    ),
+                    table=table,
+                )
             return frame.to_dict(orient="records")
         from sempy_labs._helper_functions import _read_delta_table
 
@@ -1533,15 +1561,39 @@ class LakehouseStateStore(StateStore):
         finally:
             with self._cache_lock:
                 self._holds -= 1
-                due = (
-                    list(getattr(self, "_deferred", {}).items())
-                    if self._holds == 0
-                    else []
-                )
-                if self._holds == 0:
-                    self._deferred = {}
-            for path, spark in due:
-                self._maintain_in_background(spark, path)
+                self._held_until = time.monotonic()
+                waiting = self._holds == 0 and bool(getattr(self, "_deferred", None))
+            if waiting:
+                self._maintain_when_idle()
+
+    def _maintain_when_idle(self) -> None:
+        """Run the deferred maintenance once the tool has been idle for
+        MAINTENANCE_IDLE_SECONDS: a person deciding clicks again within seconds, and a
+        compaction running meanwhile slowed the next decision's writes (seen in Fabric:
+        an event append took 7.5 s instead of 1 s)."""
+
+        with self._cache_lock:
+            idle = time.monotonic() - getattr(self, "_held_until", 0.0)
+            if self._holds > 0:
+                return  # the hold that ends later starts it again
+            if idle < MAINTENANCE_IDLE_SECONDS:
+                if getattr(self, "_idle_timer", None) is None:
+                    timer = threading.Timer(
+                        MAINTENANCE_IDLE_SECONDS - idle, self._idle_timer_fired
+                    )
+                    timer.daemon = True
+                    self._idle_timer = timer
+                    timer.start()
+                return
+            due = list(getattr(self, "_deferred", {}).items())
+            self._deferred = {}
+        for path, spark in due:
+            self._maintain_in_background(spark, path)
+
+    def _idle_timer_fired(self) -> None:
+        with self._cache_lock:
+            self._idle_timer = None
+        self._maintain_when_idle()
 
     def _maintain_in_background(self, spark: Any, path: str) -> None:
         """Compact the table's small files and write its checkpoint on one background

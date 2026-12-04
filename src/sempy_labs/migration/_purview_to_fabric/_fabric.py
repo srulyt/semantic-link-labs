@@ -207,6 +207,7 @@ CACHED_READS = frozenset(
         "get_mirror_definition",
         "list_databricks_catalogs",
         "get_shortcut",
+        "list_shortcuts",
     }
 )
 # The tenant's admin item list, reused briefly by tag-use scans (see _scan_tag_uses).
@@ -579,6 +580,17 @@ class FabricAdapter:
         self, workspace_id: str, lakehouse_id: str, path: str, name: str
     ) -> Optional[Dict[str, Any]]:
         """The shortcut ``{path, name, target}`` or None when it does not exist."""
+
+        raise NotImplementedError
+
+    def list_shortcuts(
+        self, workspace_id: str, lakehouse_id: str
+    ) -> List[Dict[str, Any]]:
+        """Every shortcut ``{path, name, target}`` of a lakehouse, in one listing.
+
+        Planning reads this once per lakehouse instead of one :meth:`get_shortcut`
+        per planned shortcut (seen in Fabric: thousands of reads, minutes).
+        """
 
         raise NotImplementedError
 
@@ -1517,6 +1529,18 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             if exc.kind == "not_found":
                 return None
             raise
+
+    def list_shortcuts(self, workspace_id, lakehouse_id):
+        from sempy_labs._helper_functions import _base_api
+
+        responses = self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/items/{lakehouse_id}/shortcuts",
+                uses_pagination=True,
+                client="fabric_sp",
+            )
+        )
+        return [v for response in responses for v in response.get("value", [])]
 
     def create_shortcut(
         self, workspace_id, lakehouse_id, path, name, target, overwrite=False

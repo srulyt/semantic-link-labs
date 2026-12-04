@@ -6,6 +6,7 @@ source-coverage table. Percentages are only computed over a fully visible,
 non-empty scope; otherwise they are reported as undefined (AC-06.3).
 """
 
+import functools
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -488,7 +489,12 @@ _FILE_TYPE_PATTERN = re.compile(
 
 
 def normalize_type(value: Optional[str]) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", str(value or "").lower()).strip("_")
+    return _normalized(value if isinstance(value, str) else str(value or ""))
+
+
+@functools.lru_cache(maxsize=8192)
+def _normalized(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
 
 
 # Hosts that identify Fabric and Power BI items whatever their asset type is called.
@@ -538,7 +544,11 @@ _DATABRICKS_SOURCES = (
 
 
 def _source_for_type_name(asset_type: Optional[str]) -> str:
-    normalized = normalize_type(asset_type)
+    return _source_for_normalized(normalize_type(asset_type))
+
+
+@functools.lru_cache(maxsize=4096)
+def _source_for_normalized(normalized: str) -> str:
     if normalized:
         for pattern, source in _COMPILED_PATTERNS:
             if pattern.search(normalized):

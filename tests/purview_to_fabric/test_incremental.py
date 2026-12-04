@@ -262,6 +262,38 @@ def test_a_destination_map_change_replans_only_its_shortcuts():
     )
 
 
+MIRROR = "mirror|azuresqldatabase|contoso.database.windows.net|sales"
+
+
+def test_a_mirror_decision_is_patched_like_a_full_plan():
+    session = _landing_session()
+    for aspect, value in (
+        ("connection", fakes.CONN_SQL),
+        ("value", "sales_copy"),
+        ("tables", []),
+        ("scope", "all"),
+        ("workspace", fakes.WS_SALES),
+        ("prereq:cdc", True),
+        ("connection", None),
+    ):
+        _same_as_full(session, session.decide(MIRROR, aspect, value))
+
+
+def test_a_destination_map_change_on_mirrors_is_patched_like_a_full_plan():
+    from sempy_labs.migration._purview_to_fabric import _destinations as dest
+
+    session = _landing_session()
+    gid = _first(session, op_id=MIRROR)["destination_group"]
+    entry = {"workspace": {"id": fakes.WS_SALES, "name": "Sales EMEA"}}
+    _same_as_full(session, session.decide(dest.subject(gid), dest.ASPECT, entry))
+    _same_as_full(session, session.decide(dest.subject(gid), dest.ASPECT, None))
+    # A planned new workspace adds operations: planned in full.
+    new = {"workspace": {"new": {"name": "Mirrors", "capacity_id": "cap-1"}}}
+    _same_as_full(
+        session, session.decide(dest.subject(gid), dest.ASPECT, new), expect="full"
+    )
+
+
 def test_assigning_reuses_the_current_plan():
     session = _session()
     op = _first(session, status="ready")["op_id"]
@@ -333,3 +365,21 @@ def test_incremental_equals_full_on_a_real_estate(tmp_path):
     )
     result = rules.apply_rule(session, rules.rows_for(session, plan, ctx), rule, ctx)
     _same_as_full(session, result["plan"])
+    # Landing decisions: a connection, a mirror's tables, a destination-map entry.
+    from sempy_labs.migration._purview_to_fabric import _destinations as dest
+
+    _same_as_full(session, session.decide(shortcut["op_id"], "connection", "c-1"))
+    _same_as_full(session, session.decide(mirror["op_id"], "scope", "all"))
+    for kind in ("create_shortcut", "create_mirror"):
+        op = next(
+            o
+            for o in session.plan()["operations"]
+            if o["kind"] == kind and o.get("destination_group")
+        )
+        entry = {
+            "workspace": {"id": fakes.WORKSPACE_ID, "name": "Migration"},
+            "lakehouse": {"id": fakes.LAKEHOUSE_LANDING, "name": "landing"},
+        }
+        subject = dest.subject(op["destination_group"])
+        _same_as_full(session, session.decide(subject, dest.ASPECT, entry))
+        _same_as_full(session, session.decide(subject, dest.ASPECT, None))

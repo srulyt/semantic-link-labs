@@ -14,7 +14,9 @@ from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric._engine import MigrationBlockedError
 from sempy_labs.migration._purview_to_fabric._proposals import (
     PlanContext,
+    accept_changes,
     apply_direct,
+    propose,
 )
 from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
 from tests.purview_to_fabric import fakes
@@ -35,6 +37,17 @@ def test_a_decision_and_its_revised_plan_are_saved_once():
     session = _session(store)
     plan = session.plan()
     ready = _first(plan, status="ready")
+    proposal = propose(
+        session,
+        [{"intent": "wave", "op_id": ready, "value": "W1"}],
+        rationale="First.",
+    )
+    before = store.saves
+    result = accept_changes(
+        session, [(proposal["proposal_id"], "c1")], ctx=PlanContext(session, plan)
+    )
+    # The decision, the revised plan and the closed suggestion: one save.
+    assert result["accepted"] == 1 and store.saves == before + 1
     before = store.saves
     session.assign([ready], actor="ren@contoso.com")
     assert store.saves == before + 1
@@ -279,8 +292,10 @@ def test_spark_tables_get_the_checkpoint_interval_once():
 def test_tables_far_past_their_checkpoint_are_maintained_in_the_background(
     monkeypatch,
 ):
+    from sempy_labs.migration._purview_to_fabric import _state
     from sempy_labs.migration._purview_to_fabric._state import LakehouseStateStore
 
+    monkeypatch.setattr(_state, "MAINTENANCE_IDLE_SECONDS", 0)
     compacted = []
 
     class FakeDeltaTable:
@@ -431,3 +446,84 @@ def test_cached_reads_stay_valid_across_compaction(tmp_path):
         (d.get("destination") or {}).get("value", {}).get("actor") for d in decisions
     }
     assert {"a@x.com", "b@x.com"} <= actors
+
+
+def test_deferred_maintenance_waits_until_the_tool_is_idle(monkeypatch):
+    """A person deciding clicks again within seconds; maintenance started meanwhile
+    slowed the next decision's writes (seen in Fabric)."""
+
+    from sempy_labs.migration._purview_to_fabric import _state
+    from sempy_labs.migration._purview_to_fabric._state import LakehouseStateStore
+
+    now = [100.0]
+    timers = []
+
+    class Timer:
+        def __init__(self, delay, fire):
+            self.delay, self.fire, self.daemon = delay, fire, False
+            timers.append(self)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(_state, "MAINTENANCE_IDLE_SECONDS", 30)
+    monkeypatch.setattr(_state, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(_state.threading, "Timer", Timer)
+    store = object.__new__(LakehouseStateStore)
+    started = []
+    store._maintain_in_background = lambda spark, path: started.append(path)
+    store._cache()
+    with store.hold_maintenance():
+        store._deferred = {"events": None}
+    assert started == [] and [t.delay for t in timers] == [30]
+    now[0] += 20
+    with store.hold_maintenance():  # the next click, 20 s later: not idle yet
+        pass
+    now[0] += 10
+    timers[0].fire()  # 10 s after that click: waits 20 s more
+    assert started == [] and [t.delay for t in timers] == [30, 20]
+    now[0] += 20
+    timers[1].fire()
+    assert started == ["events"] and store._deferred == {}
+
+
+def test_each_delta_table_is_opened_once_per_store(tmp_path, monkeypatch):
+    """Opening reads the whole log, seconds per table over the internet (seen on a
+    workstation: 36 opens, 96 s of a 3-minute connect); later uses read only the
+    new log entries."""
+
+    deltalake = pytest.importorskip("deltalake")
+    store = _LocalLakehouse(str(tmp_path))
+    session = _session(store)
+    session.assign([_first(session.plan(), status="ready")], actor="b@x.com")
+    mid = session.state.migration["migration_id"]
+    opened = []
+    reading = [False]
+    real = deltalake.DeltaTable
+
+    class Counting(real):
+        def __init__(self, path, *args, **kwargs):
+            if reading[0]:
+                opened.append(os.path.basename(str(path)))
+            super().__init__(path, *args, **kwargs)
+
+    def read(fn, *args):
+        reading[0] = True
+        try:
+            return fn(*args)
+        finally:
+            reading[0] = False
+
+    monkeypatch.setattr(deltalake, "DeltaTable", Counting)
+    reader = _LocalLakehouse(str(tmp_path))
+    read(reader.load, mid)
+    first = len(opened)
+    assert first == len(set(opened))
+    read(reader.load_collections, mid, ["decisions", "plans"])
+    session.assign([_first(session.plan(), status="ready")], actor="a@x.com")
+    decisions = read(reader.load_collections, mid, ["decisions"])["decisions"]
+    assert len(opened) == first, opened[first:]
+    assert any(
+        (d.get("destination") or {}).get("value", {}).get("actor") == "a@x.com"
+        for d in decisions
+    )

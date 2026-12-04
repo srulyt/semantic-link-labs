@@ -205,6 +205,8 @@ class MigrationSession:
         # How this session's actor declared it works (e.g. through an AI agent);
         # recorded with every decision and event as audit metadata, never checked.
         self.provenance: Optional[Dict[str, Any]] = None
+        # Told each stage of a long step (for the tool's status line); never required.
+        self.progress: Optional[Callable[[str], None]] = None
 
     # ------------------------------------------------------------------
     # FR-01 Connect
@@ -487,6 +489,16 @@ class MigrationSession:
             )
             return False
 
+    def _stage(self, text: str) -> None:
+        """Tell :attr:`progress` which stage of a step runs now."""
+
+        report = self.progress
+        if report is not None:
+            try:
+                report(text)
+            except Exception:
+                pass
+
     @contextlib.contextmanager
     def one_save(self, what: str):
         """Save everything recorded inside the block (decisions, the revised plan, events)
@@ -509,6 +521,7 @@ class MigrationSession:
         finally:
             self._saving_later = False
             try:
+                self._stage("Saving to the migration state")
                 self.store.save(state)
             except Exception as exc:
                 self.persistence_error = (
@@ -1451,17 +1464,20 @@ class MigrationSession:
         state = self._require_connected()
         snapshot = state.latest_snapshot()
         if cache is None or snapshot is None:
-            return self.plan()
+            self._stage("Planning every operation again")
+            return self.plan(progress=self.progress)
 
         def post_steps(operations, presence):
             self._annotate_permissions(operations)
             self._block_source_dependent(state, snapshot, operations)
             self._annotate_drift(state, operations, cached=presence)
 
+        self._stage("Updating the plan for what changed")
         try:
             operations, fingerprint = incremental.patch(cache, state, post_steps)
         except incremental.NotLocal as exc:
-            plan = self.plan()
+            self._stage(f"Planning every operation again ({exc})")
+            plan = self.plan(progress=self.progress)
             self.last_plan_reason = str(exc)
             return plan
         self.last_plan_mode = "incremental"
@@ -1473,7 +1489,7 @@ class MigrationSession:
             fingerprint,
             cache.deferred,
             cache.matches,
-            lambda text: None,
+            self._stage,
         )
 
     def _finish_plan(
@@ -1655,6 +1671,7 @@ class MigrationSession:
     def _decide_many(self, state, decisions, reason, suggested, rule, replan):
         # Adopt others' recent decisions first, so these are based on the latest
         # known values and a true concurrent conflict is detectable.
+        self._stage("Reading changes others recorded")
         self._adopt_recent(state)
         known = Decisions(state)
         identity = self._actor_identity()

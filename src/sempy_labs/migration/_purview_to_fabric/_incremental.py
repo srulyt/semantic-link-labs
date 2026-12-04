@@ -27,6 +27,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric._planning import (
+    DONE,
+    NOOP,
     Decisions,
     fingerprint,
     plan_fingerprint,
@@ -41,7 +43,19 @@ ORGANIZATION = frozenset({"assign", "wave", "priority", "bind"})
 INCLUDE = "include"
 # Decisions on one shortcut that only that shortcut's planning reads.
 SHORTCUT_ASPECTS = frozenset(
-    {"connection", "representation", "value", "storage_path", "workspace", "lakehouse"}
+    {
+        "connection",
+        "representation",
+        "value",
+        "storage_path",
+        "workspace",
+        "lakehouse",
+        "overwrite",
+    }
+)
+# Decisions on one mirror that only that mirror's planning reads.
+MIRROR_ASPECTS = frozenset(
+    {"connection", "value", "workspace", "tables", "scope", "reuse"}
 )
 MAX_LOCAL_REBUILD = 10000
 # The destination is re-read by a full plan; an incremental plan reuses the reads of
@@ -159,7 +173,7 @@ def patch(
         if aspect == INCLUDE and planner.include_is_local(subject):
             includes.add(subject)
             continue
-        if aspect in SHORTCUT_ASPECTS and subject.startswith("shortcut|"):
+        if _landing_subject(subject, aspect):
             rebuild.add(subject)
             continue
         if aspect == "destination_map" and subject.startswith("destmap:"):
@@ -170,7 +184,7 @@ def patch(
     saved_ops, saved_pre = planner.ops, dict(planner.pre_propagation)
     try:
         operations = cache.operations()
-        rebuilt = _rebuild_shortcuts(cache, state, planner, operations, rebuild, groups)
+        rebuilt = _rebuild_landing(cache, state, planner, operations, rebuild, groups)
         for op in operations:
             status, blockers, warnings, included = planner.pre_propagation[op["op_id"]]
             if op["op_id"] in includes:
@@ -204,7 +218,40 @@ def patch(
     return operations, plan_fingerprint(operations)
 
 
-def _rebuild_shortcuts(
+def _landing_subject(subject: str, aspect: str) -> bool:
+    """Whether a decision is read only by the planning of one shortcut or mirror."""
+
+    if subject.startswith("shortcut|"):
+        return aspect in SHORTCUT_ASPECTS or aspect.startswith("prereq:")
+    if subject.startswith("mirror|"):
+        return aspect in MIRROR_ASPECTS or aspect.startswith("prereq:")
+    return False
+
+
+SHORTCUT_KINDS = ("create_shortcut", "reuse_shortcut")
+MIRROR_KINDS = ("create_mirror", "reuse_mirror", "update_mirror_tables", "start_mirror")
+
+
+def _landing_unit(planner: Any, op_id: str) -> Tuple[str, Any, List[str]]:
+    """``(kind, what it is planned from, the operation IDs it plans)`` of the shortcut
+    or mirror that ``op_id`` belongs to."""
+
+    units = getattr(planner, "landing_units", None) or {}
+    if op_id.startswith("shortcut|"):
+        found = (units.get("shortcuts") or {}).get(op_id)
+        if found is None:
+            raise NotLocal(f"{op_id} is not a planned shortcut")
+        return "shortcut", found, [op_id]
+    if op_id.startswith(("mirror|", "mirror_start|")):
+        key = op_id.split("|", 1)[1]
+        unit = (units.get("mirrors") or {}).get(key)
+        if unit is None:
+            raise NotLocal(f"{op_id} is not a planned mirror")
+        return "mirror", unit, [f"mirror|{key}", f"mirror_start|{key}"]
+    raise NotLocal(f"{op_id} is not a shortcut or a mirror")
+
+
+def _rebuild_landing(
     cache: PlanCache,
     state: contract.MigrationState,
     planner: Any,
@@ -212,17 +259,14 @@ def _rebuild_shortcuts(
     ids: Set[str],
     groups: Set[str],
 ) -> Set[str]:
-    """Plan again the shortcut operations a connection, representation, name, path or
-    destination-map decision changed, in place. A shortcut is planned from its own
-    asset and decisions plus its group's map entry, so nothing else moves. Anything
-    that would add, remove or reorder other operations (a planned create, a mirror, an
-    applied or superseded operation) is not local."""
+    """Plan again, in place, the shortcuts and mirrors a landing decision (connection,
+    representation, name, path, workspace, lakehouse, tables, a destination-map entry)
+    changed. Each is planned from its own source and decisions plus its group's map
+    entry, so nothing else moves. Anything that would add, remove or reorder other
+    operations (a planned create, a reused mirror, an applied or superseded
+    operation) is not local."""
 
-    from sempy_labs.migration._purview_to_fabric._coverage import source_for_type
-    from sempy_labs.migration._purview_to_fabric._landing import (
-        SHORTCUT_FAMILIES,
-        LandingPlanner,
-    )
+    from sempy_labs.migration._purview_to_fabric._landing import LandingPlanner
 
     ids = set(ids)
     for op in operations:
@@ -234,46 +278,60 @@ def _rebuild_shortcuts(
     if not ids:
         return set()
     if len(ids) > MAX_LOCAL_REBUILD:
-        raise NotLocal("too many shortcuts changed")
+        raise NotLocal("too many operations changed")
     index = {op["op_id"]: i for i, op in enumerate(operations)}
+    units: Dict[Tuple[str, ...], Tuple[str, Any]] = {}
+    for op_id in ids:
+        kind, source, unit_ids = _landing_unit(planner, op_id)
+        units[tuple(unit_ids)] = (kind, source)
     landing = LandingPlanner(
         planner,
         cache.matches,
         ((state.migration or {}).get("destination") or {}).get("workspace_id"),
     )
-    for op_id in sorted(ids):
-        position = index.get(op_id)
-        old = operations[position] if position is not None else None
-        if (
-            old is None
-            or old.get("kind") not in ("create_shortcut", "reuse_shortcut")
-            or old.get("status") in ("applied", "noop")
-            or planner.chains.get(op_id)
-            or old.get("supersedes")
-        ):
+    rebuilt: Set[str] = set()
+    for unit_ids in sorted(units):
+        kind, _ = units[unit_ids]
+        allowed = SHORTCUT_KINDS if kind == "shortcut" else MIRROR_KINDS
+        olds = [operations[index[i]] for i in unit_ids if i in index]
+        if len(olds) != len(unit_ids):
             raise NotLocal(
-                f"{op_id} cannot be re-planned alone ({old and old.get('kind')}/{old and old.get('status')})"
+                f"{unit_ids[0]} is not planned as {len(unit_ids)} operation(s)"
             )
-        asset = planner.assets.get(op_id.split("|", 1)[1])
-        source = (
-            source_for_type(asset.get("source_type"), asset.get("qualified_name"))
-            if asset
-            else None
-        )
-        if asset is None or source not in SHORTCUT_FAMILIES:
-            raise NotLocal("the shortcut's source is not a plain storage asset")
-        planner.ops = [o for o in operations if o is not old]
-        before = len(planner.ops)
-        landing._plan_shortcut(source, asset)
-        if len(planner.ops) != before + 1 or planner.ops[-1]["op_id"] != op_id:
-            raise NotLocal("planning the shortcut changed other operations")
-        new = planner.ops.pop()
-        new.setdefault("base_op", op_id)
-        planner.pre_propagation[op_id] = (
-            new["status"],
-            list(new["blockers"]),
-            list(new["warnings"]),
-            new["included"],
-        )
-        operations[position] = new
-    return ids
+        for old in olds:
+            if (
+                old.get("kind") not in allowed
+                or old.get("status") in (DONE, NOOP)
+                or planner.chains.get(old["op_id"])
+                or old.get("supersedes")
+            ):
+                raise NotLocal(
+                    f"{old['op_id']} cannot be re-planned alone "
+                    f"({old.get('kind')}/{old.get('status')})"
+                )
+    # Planned one at a time after every other operation; what each appends is checked
+    # and taken back out, so the next one sees the same operations.
+    replaced = {i for unit_ids in units for i in unit_ids}
+    planner.ops = [o for o in operations if o["op_id"] not in replaced]
+    before = len(planner.ops)
+    for unit_ids in sorted(units):
+        kind, source = units[unit_ids]
+        if kind == "shortcut":
+            landing._plan_shortcut(*source)
+        else:
+            landing._plan_mirror(source)
+        new = planner.ops[before:]
+        del planner.ops[before:]
+        if [o["op_id"] for o in new] != list(unit_ids):
+            raise NotLocal("planning it changed other operations")
+        for op in new:
+            op.setdefault("base_op", op["op_id"])
+            planner.pre_propagation[op["op_id"]] = (
+                op["status"],
+                list(op["blockers"]),
+                list(op["warnings"]),
+                op["included"],
+            )
+            operations[index[op["op_id"]]] = op
+            rebuilt.add(op["op_id"])
+    return rebuilt

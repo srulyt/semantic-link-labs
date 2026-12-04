@@ -910,17 +910,30 @@ def _close_changes(
 
 
 def accept_changes(
-    session: Any, selection: Iterable[Tuple[str, str]], note: Optional[str] = None
+    session: Any,
+    selection: Iterable[Tuple[str, str]],
+    note: Optional[str] = None,
+    ctx: Optional[PlanContext] = None,
 ) -> Dict[str, Any]:
     """Accept suggested changes as this session's own decisions.
 
     Each change is checked against the current plan again; one that no longer
     applies, or that changes the same thing as another selected change, is not
-    accepted and stays open.
+    accepted and stays open. ``ctx`` is the plan the person sees, when there is one:
+    recording the decisions plans again anyway, so it is not planned twice.
     """
 
+    # The decisions, the revised plan and the closed suggestions are saved together.
+    with session.one_save("The accepted suggestions"):
+        return _accept_changes(session, selection, note, ctx)
+
+
+def _accept_changes(session, selection, note, ctx):
     state = _refresh(session)
-    ctx = PlanContext(session, _current_plan(session))
+    if ctx is None:
+        ctx = PlanContext(session, _current_plan(session))
+    else:
+        ctx._decisions = None
     found, not_accepted = _selection(state, selection)
     actor, _ = _author(session)
     decisions: List[Tuple[str, str, Any]] = []
