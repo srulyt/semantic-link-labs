@@ -172,17 +172,20 @@ _WIDGET_CSS = """
 .slls-p2f-wl-stage { font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:var(--ui-fg-secondary); padding:10px 8px 4px; }
 .slls-p2f-wl-row { display:flex; width:100%; justify-content:space-between; gap:8px; text-align:left; border:0; background:none; font:inherit; color:inherit; padding:6px 8px; border-radius:6px; cursor:pointer; }
 .slls-p2f-wl-row span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.slls-p2f-wl-row .n { color:var(--ui-fg-secondary); font-variant-numeric:tabular-nums; }
+.slls-p2f-wl-row .n { color:var(--ui-text); font-variant-numeric:tabular-nums; }
 .slls-p2f-wl-row:hover { background:var(--ui-bg-secondary); }
 .slls-p2f-wl-row[aria-current="true"] { background:var(--ui-accent-bg, rgba(0,120,212,.12)); font-weight:600; }
 .slls-p2f-wl-card h2 { margin:2px 0 4px; font-size:20px; line-height:1.25; }
 .slls-p2f-wl-eyebrow { font-size:12px; color:var(--ui-fg-secondary); }
 .slls-p2f-rec { display:flex; gap:12px; align-items:flex-start; border:1px solid var(--ui-accent); border-radius:10px; padding:12px 14px; margin:12px 0; background:var(--ui-accent-bg, rgba(0,120,212,.08)); }
 .slls-p2f-rec.none { border-color:var(--ui-border); background:var(--ui-bg-secondary); }
-.slls-p2f-rec .why { color:var(--ui-fg-secondary); margin-top:4px; }
+.slls-p2f-rec .slls-p2f-muted, .slls-p2f-rec .why { color:var(--ui-text); }
+.slls-p2f-rec .slls-p2f-pill { background:var(--ui-bg); color:var(--ui-text); border:1px solid var(--ui-border); }
+.slls-p2f-wl-row.active .n, .slls-p2f-wl-row[aria-current] .n { color:var(--ui-text); }
+.slls-p2f-rec .why { color:var(--ui-text); margin-top:4px; }
 .slls-p2f-wl-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:12px; }
 .slls-p2f-wl-sub { margin-top:12px; padding:10px 12px; border:1px solid var(--ui-border); border-radius:8px; }
-.slls-p2f-wl-sub h4 { margin:0 0 6px; font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--ui-fg-secondary); }
+.slls-p2f-wl-sub .slls-p2f-wl-h { margin:0 0 6px; font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--ui-fg-secondary); }
 .slls-p2f-path { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
 .slls-p2f-wrow td { background:var(--ui-bg-secondary); }
 .slls-p2f-wrow .slls-p2f-muted { font-size:12px; }
@@ -1043,7 +1046,7 @@ function render({ model, el }) {
         const counts = { worklist: (wlData().left || 0), where: (t.unassigned || 0) + (t.incomplete || 0), all: (dv.queues || {}).needs || 0, rules: (dv.rules || []).length };
         const tabs = DTABS.map(([k, text]) => `<button class="slls-p2f-subtab" role="tab" data-dtab="${k}" aria-selected="${dtab() === k}" ${dtab() === k ? "" : 'tabindex="-1"'}>${esc(text)}${counts[k] ? `<span class="n">${esc(num(counts[k]))}</span>` : ""}</button>`).join("");
         const side = dtab() === "worklist" ? `<span class="spacer"></span><button class="slls-p2f-btn" data-side-toggle aria-expanded="${!!s.side}">Details ${s.side ? "\u25BE" : "\u25B8"}</button>` : "";
-        return `<div class="slls-p2f-subtabs" role="tablist" aria-label="Decide views" data-testid="decide-tabs">${tabs}${side}</div>`;
+        return `<div class="slls-p2f-subtabs" data-testid="decide-tabs"><div role="tablist" aria-label="Decide views" style="display:flex;gap:4px">${tabs}</div>${side}</div>`;
     }
     function wlRail(rows, at) {
         let stage = null, html = "";
@@ -1073,7 +1076,7 @@ function render({ model, el }) {
         const l = r.lands;
         if (!l) return "";
         const where = l.entry ? entryText(l.entry) : `<span class="slls-p2f-muted">Not chosen yet</span>`;
-        return `<div class="slls-p2f-wl-sub"><h4>Where it will land</h4><div class="slls-p2f-path">${where}</div><div class="slls-p2f-wl-actions" style="margin-top:8px"><button class="slls-p2f-btn" data-dest-choose="${esc(l.gid)}" data-label="${esc(l.label)}" data-family="${esc(l.family)}" data-wl-keep>Change\u2026</button><button class="slls-p2f-link" data-dtab-go="where">See all destinations</button></div></div>`;
+        return `<div class="slls-p2f-wl-sub"><div class="slls-p2f-wl-h">Where it will land</div><div class="slls-p2f-path">${where}</div><div class="slls-p2f-wl-actions" style="margin-top:8px"><button class="slls-p2f-btn" data-dest-choose="${esc(l.gid)}" data-label="${esc(l.label)}" data-family="${esc(l.family)}" data-wl-keep>Change\u2026</button><button class="slls-p2f-link" data-dtab-go="where">See all destinations</button></div></div>`;
     }
     function wlDestCard(r, i, n) {
         const rec = r.rec;
@@ -1091,7 +1094,7 @@ function render({ model, el }) {
         const accts = (r.accounts || []).slice(0, 5).map((a) => `<li>${esc(a.name)} <span class="slls-p2f-muted">${esc(num(a.items))}</span></li>`).join("");
         return `<h2>Where should ${esc(r.label)} land in Fabric?</h2><div class="slls-p2f-muted">${esc(r.kind_label)} \u00b7 ${esc(num(r.count))} item(s)</div>${recBox}${confirm}
             <div class="slls-p2f-wl-actions">${btn}<button class="slls-p2f-btn ${apply ? "" : "primary"}" data-dest-choose="${esc(r.gid)}" data-label="${esc(r.label)}" data-family="${esc(r.family)}" data-wl-keep>Browse\u2026</button><button class="slls-p2f-btn" data-dest-choose="${esc(r.gid)}" data-label="${esc(r.label)}" data-family="${esc(r.family)}" data-wl-keep data-create-first>Create new (planned)</button><button class="slls-p2f-btn" data-wl-later>Decide later</button></div>
-            <div class="slls-p2f-wl-sub"><h4>What this changes</h4>${esc(num(r.count))} item(s) from ${esc(r.label)} land here. Each inherits it unless a rule or its own decision says otherwise.${accts ? `<ul style="margin:6px 0 0 18px;padding:0">${accts}</ul>${(r.accounts_total || 0) > 5 ? `<div class="slls-p2f-muted">and ${esc(num(r.accounts_total - 5))} more accounts, see Where it goes.</div>` : ""}` : ""}</div>`;
+            <div class="slls-p2f-wl-sub"><div class="slls-p2f-wl-h">What this changes</div>${esc(num(r.count))} item(s) from ${esc(r.label)} land here. Each inherits it unless a rule or its own decision says otherwise.${accts ? `<ul style="margin:6px 0 0 18px;padding:0">${accts}</ul>${(r.accounts_total || 0) > 5 ? `<div class="slls-p2f-muted">and ${esc(num(r.accounts_total - 5))} more accounts, see Where it goes.</div>` : ""}` : ""}</div>`;
     }
     function wlGroupCard(r) {
         const ds = r.decisions || [];
@@ -1114,7 +1117,7 @@ function render({ model, el }) {
         const confirm = big ? `<label class="slls-p2f-check"><input type="checkbox" data-wl-confirm ${s.wlConfirm === r.id ? "checked" : ""}><span>I understand this changes ${esc(num(r.count))} items at once</span></label>` : "";
         const excl = s.wlExcl ? `<div class="slls-p2f-wl-actions"><input class="slls-p2f-input" data-wl-excl-reason placeholder="Why is this excluded?" aria-label="Reason to exclude" style="min-width:16em"><button class="slls-p2f-btn" data-wl-exclude="${esc(key)}" ${busyAttr()}>Exclude ${esc(num(r.count))}</button></div>` : "";
         return `<div data-group-form="${esc(key)}"><h2>${esc(kind)}: ${esc(r.label)}</h2><div class="slls-p2f-muted">${esc(r.reason || "")}${r.reason ? " \u00b7 " : ""}${esc(num(r.count))} item(s)${r.critical ? " \u00b7 critical" : ""}</div>${recBox}
-            ${d ? `<div class="slls-p2f-wl-sub"><h4>${rec ? "Or choose yourself" : esc(d.label)}</h4><div class="slls-p2f-row">${aspectPick}${field}</div></div>` : `<div class="slls-p2f-rec none"><div class="why">Nothing can be decided here. Review the items.</div></div>`}${confirm}
+            ${d ? `<div class="slls-p2f-wl-sub"><div class="slls-p2f-wl-h">${rec ? "Or choose yourself" : esc(d.label)}</div><div class="slls-p2f-row">${aspectPick}${field}</div></div>` : `<div class="slls-p2f-rec none"><div class="why">Nothing can be decided here. Review the items.</div></div>`}${confirm}
             <div class="slls-p2f-wl-actions">${applyRec}${apply}<button class="slls-p2f-btn" data-wl-later>Decide later</button><button class="slls-p2f-btn" data-wl-excl-open aria-expanded="${!!s.wlExcl}">Exclude\u2026</button></div>${excl}
             <details class="slls-p2f-inline"><summary>Make this a rule\u2026</summary><div class="slls-p2f-row" style="margin-top:6px"><input class="slls-p2f-input" data-rule-name placeholder="Rule name" aria-label="Rule name">${d ? `<button class="slls-p2f-btn" data-rule-preview="${esc(JSON.stringify(scope))}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" ${busyAttr()}>Preview the rule</button>` : ""}</div><div class="slls-p2f-muted">A rule also covers matching operations that appear later; one with its own decision keeps it.</div></details>
             <details class="slls-p2f-inline"><summary>Review the items</summary><div class="slls-p2f-row" style="margin-top:6px"><button class="slls-p2f-btn" data-wl-items="${esc(JSON.stringify({ queue: "needs", sub: r.sub, sub_label: r.label }))}">Open ${esc(num(r.count))} item(s) in All items</button></div></details></div>
