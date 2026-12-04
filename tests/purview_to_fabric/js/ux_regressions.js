@@ -145,6 +145,22 @@ const live = require("./live.js");
   out(!!notice && /2 new suggestions from Test Agent and 1 new review request/.test(notice.textContent), "the notice says what is new and from whom");
   await click(notice.querySelector("[data-home-go]"));
   out(t.traits.tab === "decide" && !$('[data-testid="review-notice"]') && t.sent.some((a) => a.action === "view" && a.queue === "suggestions"), "Show opens the Agent suggestions queue and the notice goes away");
+  // The real flow: another session proposes, the poll notices it and the notice shows.
+  const realNow = Date.now; let skew = 0; Date.now = () => realNow() + skew;
+  const noticeText = () => ($('[data-testid="review-notice"]') || {}).textContent || "";
+  t.model.set("pending_action", { action: "__external_propose" }); await t.settle();
+  skew += 20000; await click($('[data-tab="home"]') || $('[data-tab="connect"]'));
+  out(/1 new suggestion from Test Agent/.test(noticeText()), "an external proposal is noticed by the poll on a tab switch: " + noticeText());
+  await click($('[data-tab="decide"]'));
+  out(!!$('[data-testid="review-notice"]'), "the notice also shows on Decide");
+  await click($("[data-notice-dismiss]"));
+  // Seen on the tenant: an own action in between (a comment) read the suggestions again,
+  // so the poll then found nothing new and showed no notice.
+  t.model.set("pending_action", { action: "__external_propose" }); await t.settle();
+  t.model.set("pending_action", { action: "comment", subject: "migration", text: "Looks fine." }); await t.settle();
+  skew += 20000; await click($('[data-tab="home"]') || $('[data-tab="connect"]'));
+  out(/1 new suggestion from Test Agent/.test(noticeText()), "a proposal read in by an own action in between is still noticed: " + noticeText());
+  Date.now = realNow;
   // Opening in Fabric without a Purview sign-in: a neutral choice, never a red "Blocked".
   t.apply({ connection: { purview_account: "contoso", tenant_id: "t", blocked: true, purview_sign_in_needed: true, purview_auth_failure: "notebook_identity_unsupported", message: "A Purview access token could not be obtained", source_access: { available: false, detail: "x" } } });
   await t.settle();

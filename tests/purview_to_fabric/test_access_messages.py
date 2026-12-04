@@ -176,6 +176,48 @@ def test_suggestions_from_another_session_are_noticed_without_planning():
     assert reads == []
 
 
+def test_suggestions_read_in_by_an_own_action_are_still_noticed():
+    """Seen on the tenant: a comment (or a decision) between another session's proposal
+    and the next check read the proposals in, so the check found nothing new."""
+
+    from tests.purview_to_fabric.test_agent import _connect, _shared
+
+    agent, controller, widget, store, _ = _shared()
+    agent.plan()
+    ready = agent.query("operations", filters={"status": "ready"})["rows"]
+    agent.propose(
+        [{"intent": "wave", "op_id": ready[0]["op_id"], "value": "W1"}], "First."
+    )
+    _connect(controller)
+    # What was there when the migration opened is not new.
+    assert "notice" not in widget.suggestions
+    controller.handle({"action": "poll_reviews"})
+    assert "notice" not in widget.suggestions
+
+    agent.propose(
+        [{"intent": "wave", "op_id": ready[1]["op_id"], "value": "W2"}], "Then."
+    )
+    controller.handle({"action": "comment", "subject": "migration", "text": "Hi."})
+    first = widget.suggestions["notice"]
+    assert first["suggestions"] == 1 and first["from"] == ["Test Agent"]
+    controller.handle({"action": "poll_reviews"})
+    assert widget.suggestions["notice"] == first  # kept, not counted twice
+
+    agent.request_review("Please look.")
+    controller.handle(
+        {
+            "action": "decide",
+            "subject": ready[2]["op_id"],
+            "aspect": "note",
+            "value": "x",
+        }
+    )
+    controller.handle({"action": "poll_reviews"})
+    second = widget.suggestions["notice"]
+    assert second["id"] != first["id"]
+    assert second["requests"] == 1 and second["suggestions"] == 0
+
+
 def test_handled_rest_failures_print_no_traceback_outside_fabric(capfd, monkeypatch):
     import logging
 

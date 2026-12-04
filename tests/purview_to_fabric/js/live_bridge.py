@@ -49,6 +49,27 @@ def _make_controller():
     return getattr(module, name)()
 
 
+def _external_propose(session):
+    """Another session (an AI agent) proposes a wave on the same migration state."""
+
+    from sempy_labs.migration._purview_to_fabric._agent import PurviewToFabricSession
+    from tests.purview_to_fabric import fakes
+
+    other, _ = fakes.make_session(
+        store=session.store,
+        fabric=session.fabric,
+        migration_id=session.state.migration["migration_id"],
+        fabric_assets=True,
+    )
+    other.connect()
+    agent = PurviewToFabricSession(other, agent="Test Agent")
+    ready = agent.query("operations", filters={"status": "ready"})["rows"][0]
+    agent.propose(
+        [{"intent": "wave", "op_id": ready["op_id"], "value": "Wave 9"}],
+        rationale="Board report first.",
+    )
+
+
 def main():
     # The protocol is UTF-8 JSON whatever the platform's default encoding.
     sys.stdin.reconfigure(encoding="utf-8")
@@ -66,7 +87,11 @@ def main():
     emit({"type": "traits", "traits": traits})
     for line in sys.stdin:
         recorder.changed.clear()
-        controller.handle(json.loads(line))
+        data = json.loads(line)
+        if data.get("action") == "__external_propose":
+            _external_propose(controller.session)
+        else:
+            controller.handle(data)
         emit(
             {
                 "type": "traits",

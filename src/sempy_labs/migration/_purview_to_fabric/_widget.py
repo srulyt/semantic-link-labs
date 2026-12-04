@@ -5,7 +5,7 @@ import contextlib
 import json
 import re
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from uuid import UUID
 
 from sempy._utils._log import log
@@ -2282,6 +2282,8 @@ class MigrationController:
         self._comments: Dict[str, List[Dict[str, Any]]] = {}
         self._open_by_op: Dict[str, int] = {}
         self._lists: Dict[str, List[Dict[str, Any]]] = {v: [] for v in VIEWS}
+        # Suggestion keys and review request IDs already noticed (see _review_notice).
+        self._noticed: Optional[Tuple[set, set]] = None
         self._view_params: Dict[str, Dict[str, Any]] = {v: {"offset": 0} for v in VIEWS}
         self._undo_sets: Dict[str, List[str]] = {}
         self._view_params["groups"] = {"offset": 0, "queue": "needs"}
@@ -2450,6 +2452,7 @@ class MigrationController:
                 }
             )
         reviews = open_review_requests(state)
+        notice = self._review_notice(rows, reviews)
         self.widget.suggestions = {
             "open_total": len(rows),
             "proposals": summaries[:LIST_CAP],
@@ -2457,8 +2460,56 @@ class MigrationController:
             "review_requests": [comment_view(c) for c in reviews[:20]],
             "review_total": len(reviews),
             "intents": list(proposals.INTENTS),
+            **({"notice": notice} if notice else {}),
         }
         self._publish_view("suggestions")
+
+    def _review_notice(
+        self, rows: List[Dict[str, Any]], reviews: List[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """What other sessions suggested or asked for since this one last noticed.
+
+        Compared with everything noticed so far, not with the previous refresh: any
+        action that reads the suggestions again (a comment, a decision, a plan) would
+        otherwise take in new ones silently, and the next check finds nothing new.
+        What was there when the migration opened is not new. A notice stays until a
+        newer one replaces it; the browser hides one the person has seen.
+        """
+
+        keys = {(r["proposal_id"], r["change_id"]) for r in rows}
+        ids = {c["comment_id"] for c in reviews}
+        base = self._noticed
+        previous = (getattr(self.widget, "suggestions", None) or {}).get("notice")
+        if self._ctx is None:
+            # Without a plan no suggestion is listed yet; the first listing is the base.
+            return previous
+        self._noticed = (keys, ids) if base is None else (base[0] | keys, base[1] | ids)
+        if base is None:
+            return None
+        new = [r for r in rows if (r["proposal_id"], r["change_id"]) not in base[0]]
+        requests = [c for c in reviews if c["comment_id"] not in base[1]]
+        if not new and not requests:
+            return previous
+        authors = sorted(
+            {str(x.get("agent") or x.get("author") or "another session") for x in new}
+            | {
+                str(
+                    (c.get("provenance") or {}).get("agent")
+                    or c.get("author")
+                    or "another session"
+                )
+                for c in requests
+            }
+        )
+        return {
+            "id": contract.payload_hash(
+                sorted(f"{r['proposal_id']}|{r['change_id']}" for r in new)
+                + sorted(c["comment_id"] for c in requests)
+            ),
+            "suggestions": len(new),
+            "requests": len(requests),
+            "from": authors[:3],
+        }
 
     def poll_reviews(self, data: Dict[str, Any]) -> None:
         """Notice suggestions, comments and review requests other sessions (people or
@@ -2481,39 +2532,10 @@ class MigrationController:
         if token is not None and token == getattr(self, "_review_token", None):
             return
         self._review_token = token
-        known = {
-            (r["proposal_id"], r["change_id"])
-            for r in self._lists.get("suggestions") or []
-        }
-        requests_before = (self.widget.suggestions or {}).get("review_total", 0)
+        # The notice of what is new is worked out when the suggestions are listed.
         self._republish_annotations()
         self._publish_view("groups")
         self._publish_home()
-        rows = self._lists.get("suggestions") or []
-        new = [r for r in rows if (r["proposal_id"], r["change_id"]) not in known]
-        requests = max(
-            0, (self.widget.suggestions or {}).get("review_total", 0) - requests_before
-        )
-        if not new and not requests:
-            return
-        authors = sorted(
-            {str(r.get("agent") or r.get("author") or "another session") for r in new}
-        )
-        self.widget.suggestions = dict(
-            self.widget.suggestions,
-            notice={
-                "id": contract.payload_hash(
-                    sorted(
-                        f"{p}|{c}"
-                        for p, c in {(r["proposal_id"], r["change_id"]) for r in new}
-                    )
-                    + [str(token), str(requests)]
-                ),
-                "suggestions": len(new),
-                "requests": requests,
-                "from": authors[:3],
-            },
-        )
 
     def _republish_annotations(self) -> None:
         self._annotate()
@@ -3677,6 +3699,7 @@ class MigrationController:
             self.widget.device_code = {}
         self.session = None
         self._people_cache = None
+        self._noticed = None
         self.session = self.session_factory(form)
         not_tried = False
         if form.get("auth_mode") in (None, "", "default", "device_code"):
