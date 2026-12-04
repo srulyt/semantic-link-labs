@@ -287,10 +287,69 @@ def test_a_destination_map_change_on_mirrors_is_patched_like_a_full_plan():
     entry = {"workspace": {"id": fakes.WS_SALES, "name": "Sales EMEA"}}
     _same_as_full(session, session.decide(dest.subject(gid), dest.ASPECT, entry))
     _same_as_full(session, session.decide(dest.subject(gid), dest.ASPECT, None))
-    # A planned new workspace adds operations: planned in full.
-    new = {"workspace": {"new": {"name": "Mirrors", "capacity_id": "cap-1"}}}
+    # A planned new workspace (and its domain) is added and removed with the entry.
+    for entry in (
+        {"workspace": {"new": {"name": "Mirrors", "capacity_id": "cap-1"}}},
+        {
+            "workspace": {
+                "new": {
+                    "name": "Commercial",
+                    "capacity_id": "cap-1",
+                    "domain_id": "d-1",
+                }
+            },
+            "lakehouse": {"new": {"name": "lh_commercial"}},
+        },
+        None,
+    ):
+        _same_as_full(session, session.decide(dest.subject(gid), dest.ASPECT, entry))
+
+
+def test_planned_creates_of_a_shortcut_group_are_patched_like_a_full_plan():
+    from sempy_labs.migration._purview_to_fabric import _destinations as dest
+
+    session = _landing_session()
+    op = _first(session, op_id="shortcut|data_map:asset:g-delta")
+    subject = dest.subject(op["destination_group"])
+    new_ws = {
+        "new": {
+            "name": "Plant Ops",
+            "capacity_id": "cap-1",
+            "domain_id": "d-1",
+            "domain_name": "Manufacturing",
+        }
+    }
+    for entry in (
+        {
+            "workspace": {"id": fakes.WORKSPACE_ID, "name": "Migration"},
+            "lakehouse": {"new": {"name": "lh_plant"}},
+        },
+        {"workspace": new_ws, "lakehouse": {"new": {"name": "lh_plant"}}},
+        {"workspace": new_ws, "lakehouse": {"new": {"name": "lh_plant_2"}}},
+        {
+            "workspace": {"id": fakes.WORKSPACE_ID, "name": "Migration"},
+            "lakehouse": {"id": fakes.LAKEHOUSE_LANDING, "name": "landing"},
+        },
+        {"workspace": new_ws, "lakehouse": {"new": {"name": "lh_plant"}}},
+        None,
+    ):
+        patched = _same_as_full(session, session.decide(subject, dest.ASPECT, entry))
+        kinds = {o["kind"] for o in patched["operations"]}
+        assert ("create_workspace" in kinds) == bool(
+            entry and "new" in entry["workspace"]
+        )
+    # One shortcut's own lakehouse while its group plans creates.
     _same_as_full(
-        session, session.decide(dest.subject(gid), dest.ASPECT, new), expect="full"
+        session,
+        session.decide(
+            subject,
+            dest.ASPECT,
+            {"workspace": new_ws, "lakehouse": {"new": {"name": "x"}}},
+        ),
+    )
+    _same_as_full(
+        session,
+        session.decide(op["op_id"], "lakehouse", fakes.LAKEHOUSE_LANDING),
     )
 
 
@@ -381,5 +440,11 @@ def test_incremental_equals_full_on_a_real_estate(tmp_path):
             "lakehouse": {"id": fakes.LAKEHOUSE_LANDING, "name": "landing"},
         }
         subject = dest.subject(op["destination_group"])
-        _same_as_full(session, session.decide(subject, dest.ASPECT, entry))
-        _same_as_full(session, session.decide(subject, dest.ASPECT, None))
+        planned = {
+            "workspace": {
+                "new": {"name": "Planned", "capacity_id": "cap-1", "domain_id": "d-1"}
+            },
+            "lakehouse": {"new": {"name": "lh_planned"}},
+        }
+        for value in (entry, planned, None):
+            _same_as_full(session, session.decide(subject, dest.ASPECT, value))

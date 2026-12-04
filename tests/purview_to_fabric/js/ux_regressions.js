@@ -196,6 +196,26 @@ const live = require("./live.js");
       out($('[data-conn-pick="c-low"]').getAttribute("aria-pressed") === "true" && $("[data-wl-apply]").dataset.rec === "c-low", "choosing a Low match selects it for Apply, nothing is applied");
     }
   } else out(true, "no connection decision in this fixture (skipped)");
+  // No raw workspace or lakehouse ID on a Worklist card; other decisions are plain links.
+  const rawIds = () => $$('[data-testid="wl-card"] input, [data-testid="wl-card"] select').filter((e) => !e.closest("details:not([open])") && /workspace|lakehouse|connection id/i.test(`${e.getAttribute("aria-label") || ""} ${e.getAttribute("placeholder") || ""}`));
+  let rawSeen = 0;
+  for (const b of $$("[data-wl-pick]").slice(0, 40)) { await click(b); rawSeen += rawIds().length + (/Decide something else/.test(($('[data-testid="wl-card"]') || {}).textContent || "") ? 1 : 0); }
+  out(rawSeen === 0, "no Worklist card shows a raw ID input or the 'Decide something else' select (" + rawSeen + ")");
+  const dv0 = t.traits.decide, wl0 = dv0.worklist;
+  const synth = { id: "g.synth", type: "group", stage: (wl0.rows[0] || {}).stage || "Connections", label: "Azure Data Lake Storage Gen2 · labscale", count: 3, ops: 3, group: "g", sub: "s", digest: "d", kind: "create_shortcut", reason: "", decisions: [{ intent: "input", aspect: "connection", label: "Fabric connection ID" }, { intent: "input", aspect: "lakehouse", label: "Target lakehouse ID" }, { intent: "input", aspect: "workspace", label: "Target workspace ID" }], lands: { gid: "collection|@lab-scale|*", label: "Lab-Scale", family: "shortcut", status: "assigned", entry: { workspace: "P2F Demo", lakehouse: "lh_lab", domain: null } } };
+  const withSynth = () => t.apply({ decide: Object.assign({}, dv0, { worklist: Object.assign({}, wl0, { rows: [synth].concat(wl0.rows) }) }) });
+  await t.settle(); withSynth(); await t.settle();
+  await click($('[data-wl-pick="g.synth"]'));
+  withSynth(); await new Promise((r) => setTimeout(r, 30));
+  const also = $('[data-testid="wl-also"]');
+  out(rawIds().length === 0 && !!also && /Also needed for this source: where it lands/.test(also.textContent) && also.querySelectorAll("[data-wl-aspect-go]").length === 1, "the other decisions are plain links: " + (also && also.textContent));
+  also.querySelector("[data-wl-aspect-go]").dispatchEvent(new t.W.MouseEvent("click", { bubbles: true }));
+  await new Promise((r) => setTimeout(r, 30));
+  const destDefault = $('[data-testid="wl-dest-default"]');
+  out(!!destDefault && /Uses the Lab-Scale destination: .*P2F Demo.*lh_lab/.test(destDefault.textContent) && !!destDefault.querySelector('[data-dest-choose="collection|@lab-scale|*"]') && /Change/.test(destDefault.textContent), "where it lands shows the inherited destination with Change…");
+  out(rawIds().length === 0 && !$('[data-testid="wl-card"] [data-wl-apply]') && /connection/.test(($('[data-testid="wl-also"]') || {}).textContent || ""), "no workspace or lakehouse ID input, and the connection stays one click away");
+  t.apply({ decide: dv0 });
+  await t.settle();
   await click($('[data-wl-pick]'));
   const first = $('[data-wl-pick][aria-current="true"]');
   if ($('[data-wl-pick]:not([aria-current="true"])')) {

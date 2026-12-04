@@ -182,6 +182,7 @@ def patch(
         raise NotLocal(f"a '{aspect}' decision changes planning")
     planner.decisions = decisions
     saved_ops, saved_pre = planner.ops, dict(planner.pre_propagation)
+    saved_defaults = dict(planner.include_defaults)
     try:
         operations = cache.operations()
         rebuilt = _rebuild_landing(cache, state, planner, operations, rebuild, groups)
@@ -210,6 +211,7 @@ def patch(
     except NotLocal:
         planner.decisions = previous
         planner.pre_propagation = saved_pre
+        planner.include_defaults = saved_defaults
         raise
     finally:
         planner.ops = saved_ops
@@ -230,6 +232,8 @@ def _landing_subject(subject: str, aspect: str) -> bool:
 
 SHORTCUT_KINDS = ("create_shortcut", "reuse_shortcut")
 MIRROR_KINDS = ("create_mirror", "reuse_mirror", "update_mirror_tables", "start_mirror")
+# Creates a destination-map entry plans for its group (_landing.LandingPlanner._planned).
+PLANNED_KINDS = ("create_workspace", "create_lakehouse", "assign_workspace_domain")
 
 
 def _landing_unit(planner: Any, op_id: str) -> Tuple[str, Any, List[str]]:
@@ -259,38 +263,78 @@ def _rebuild_landing(
     ids: Set[str],
     groups: Set[str],
 ) -> Set[str]:
-    """Plan again, in place, the shortcuts and mirrors a landing decision (connection,
+    """Plan again the shortcuts and mirrors a landing decision (connection,
     representation, name, path, workspace, lakehouse, tables, a destination-map entry)
-    changed. Each is planned from its own source and decisions plus its group's map
-    entry, so nothing else moves. Anything that would add, remove or reorder other
-    operations (a planned create, a reused mirror, an applied or superseded
-    operation) is not local."""
+    changed, and the creates their group plans (a new workspace, its domain, a new
+    lakehouse). ``operations`` is updated in place to what a full plan builds.
+
+    Each unit is planned from its own source and decisions plus its group's map entry.
+    A group's planned creates are shared by its units and placed right after the first
+    unit that needs them, so when the group has any, all its units are planned again,
+    in plan order, and the creates they need now replace the earlier ones. Anything
+    else (a reused or applied operation, a superseded one, a planned create that was
+    already applied) is not local.
+    """
 
     from sempy_labs.migration._purview_to_fabric._landing import LandingPlanner
 
     ids = set(ids)
     for op in operations:
-        if groups and (
-            op.get("destination_group") in groups
-            or op.get("destination_account") in groups
+        if (
+            groups
+            and op.get("kind") in SHORTCUT_KINDS + MIRROR_KINDS
+            and (
+                op.get("destination_group") in groups
+                or op.get("destination_account") in groups
+            )
         ):
             ids.add(op["op_id"])
     if not ids:
         return set()
-    if len(ids) > MAX_LOCAL_REBUILD:
-        raise NotLocal("too many operations changed")
     index = {op["op_id"]: i for i, op in enumerate(operations)}
     units: Dict[Tuple[str, ...], Tuple[str, Any]] = {}
     for op_id in ids:
         kind, source, unit_ids = _landing_unit(planner, op_id)
         units[tuple(unit_ids)] = (kind, source)
-    landing = LandingPlanner(
-        planner,
-        cache.matches,
-        ((state.migration or {}).get("destination") or {}).get("workspace_id"),
-    )
-    rebuilt: Set[str] = set()
-    for unit_ids in sorted(units):
+
+    def unit_groups(selected):
+        found = set()
+        for unit_ids in selected:
+            op = operations[index[unit_ids[0]]] if unit_ids[0] in index else {}
+            found.update(
+                g
+                for g in (op.get("destination_group"), op.get("destination_account"))
+                if g
+            )
+        return found
+
+    def planned_of(gids):
+        return [
+            o
+            for o in operations
+            if o.get("kind") in PLANNED_KINDS and o.get("destination_group") in gids
+        ]
+
+    parents = {
+        operations[index[u[0]]].get("destination_group") for u in units if u[0] in index
+    } - {None}
+    family = parents | {
+        o.get("destination_account")
+        for o in operations
+        if o.get("destination_group") in parents and o.get("destination_account")
+    }
+    old_planned = planned_of(family)
+    if old_planned:
+        # Every unit that may use the group's planned creates is planned again.
+        for op in operations:
+            if op.get("destination_group") in parents and op.get("kind") in (
+                SHORTCUT_KINDS + MIRROR_KINDS
+            ):
+                kind, source, unit_ids = _landing_unit(planner, op["op_id"])
+                units[tuple(unit_ids)] = (kind, source)
+    if sum(len(u) for u in units) > MAX_LOCAL_REBUILD:
+        raise NotLocal("too many operations changed")
+    for unit_ids in units:
         kind, _ = units[unit_ids]
         allowed = SHORTCUT_KINDS if kind == "shortcut" else MIRROR_KINDS
         olds = [operations[index[i]] for i in unit_ids if i in index]
@@ -309,22 +353,62 @@ def _rebuild_landing(
                     f"{old['op_id']} cannot be re-planned alone "
                     f"({old.get('kind')}/{old.get('status')})"
                 )
-    # Planned one at a time after every other operation; what each appends is checked
-    # and taken back out, so the next one sees the same operations.
+    for old in old_planned:
+        if (
+            old.get("status") in (DONE, NOOP)
+            or planner.chains.get(old["op_id"])
+            or old.get("supersedes")
+        ):
+            raise NotLocal(f"the planned create {old['op_id']} was already applied")
+    allowed_groups = family | unit_groups(units) | set(groups)
     replaced = {i for unit_ids in units for i in unit_ids}
-    planner.ops = [o for o in operations if o["op_id"] not in replaced]
-    before = len(planner.ops)
-    for unit_ids in sorted(units):
+    removed = replaced | {o["op_id"] for o in old_planned}
+    landing = LandingPlanner(
+        planner,
+        cache.matches,
+        ((state.migration or {}).get("destination") or {}).get("workspace_id"),
+    )
+    # Planned in plan order after every other operation; a unit's operations are taken
+    # back out, the creates it planned stay so the next unit of the group finds them.
+    planner.ops = [o for o in operations if o["op_id"] not in removed]
+    kept = {o["op_id"] for o in planner.ops}
+    batches: Dict[str, List[Dict[str, Any]]] = {}
+    for unit_ids in sorted(units, key=lambda u: index[u[0]]):
         kind, source = units[unit_ids]
+        before = len(planner.ops)
         if kind == "shortcut":
             landing._plan_shortcut(*source)
         else:
             landing._plan_mirror(source)
         new = planner.ops[before:]
         del planner.ops[before:]
-        if [o["op_id"] for o in new] != list(unit_ids):
+        if [o["op_id"] for o in new if o["op_id"] in unit_ids] != list(unit_ids):
             raise NotLocal("planning it changed other operations")
         for op in new:
+            if op["op_id"] in unit_ids:
+                continue
+            if (
+                op.get("kind") not in PLANNED_KINDS
+                or op.get("destination_group") not in allowed_groups
+                or op["op_id"] in kept
+                or planner.chains.get(op["op_id"])
+            ):
+                raise NotLocal(f"planning it changed {op['op_id']}")
+            planner.ops.append(op)
+        batches[unit_ids[0]] = new
+    rebuilt: Set[str] = set()
+    result: List[Dict[str, Any]] = []
+    for op in operations:
+        if op["op_id"] in batches:
+            result.extend(batches[op["op_id"]])
+        elif op["op_id"] not in removed:
+            result.append(op)
+    added = {o["op_id"] for batch in batches.values() for o in batch}
+    for op_id in removed - added:
+        planner.pre_propagation.pop(op_id, None)
+        planner.include_defaults.pop(op_id, None)
+    for op in result:
+        if op["op_id"] in added:
             op.setdefault("base_op", op["op_id"])
             planner.pre_propagation[op["op_id"]] = (
                 op["status"],
@@ -332,6 +416,6 @@ def _rebuild_landing(
                 list(op["warnings"]),
                 op["included"],
             )
-            operations[index[op["op_id"]]] = op
             rebuilt.add(op["op_id"])
+    operations[:] = result
     return rebuilt

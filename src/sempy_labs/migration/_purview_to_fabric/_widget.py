@@ -1149,14 +1149,35 @@ function render({ model, el }) {
             <div class="slls-p2f-wl-actions">${btn}<button class="slls-p2f-btn ${apply ? "" : "primary"}" data-dest-choose="${esc(r.gid)}" data-label="${esc(r.label)}" data-family="${esc(r.family)}" data-wl-keep>Browse\u2026</button><button class="slls-p2f-btn" data-dest-choose="${esc(r.gid)}" data-label="${esc(r.label)}" data-family="${esc(r.family)}" data-wl-keep data-create-first>Create new (planned)</button><button class="slls-p2f-btn" data-wl-later>Decide later</button></div>
             <div class="slls-p2f-wl-sub"><div class="slls-p2f-wl-h">What this changes</div>${esc(num(r.count))} item(s) from ${esc(r.label)} land here. Each inherits it unless a rule or its own decision says otherwise.${accts ? `<ul style="margin:6px 0 0 18px;padding:0">${accts}</ul>${(r.accounts_total || 0) > 5 ? `<div class="slls-p2f-muted">and ${esc(num(r.accounts_total - 5))} more accounts, see Where it goes.</div>` : ""}` : ""}</div>`;
     }
+    // Where operations land is chosen with the destination picker, never as typed IDs.
+    const WL_DEST_ASPECTS = ["workspace", "lakehouse"];
+    const wlPlain = (x) => String(x.label || x.aspect).replace(/^Fabric /, "").replace(/ ID$/, "").replace(/^./, (c) => c.toLowerCase());
+    function wlChoices(ds) {
+        const out = [];
+        ds.forEach((x) => {
+            if (WL_DEST_ASPECTS.includes(x.aspect)) {
+                if (!out.some((o) => o.key === "__dest")) out.push({ key: "__dest", plain: "where it lands", d: x, dest: true });
+            } else out.push({ key: x.aspect, plain: wlPlain(x), d: x, dest: false });
+        });
+        return out;
+    }
+    function wlDestChoice(r) {
+        const l = r.lands;
+        if (!l) return `<div class="slls-p2f-wl-sub" data-testid="wl-dest-default"><div class="slls-p2f-wl-h">Where it lands</div><div class="slls-p2f-muted">Choose the destination from the items' details in All items.</div></div>`;
+        const where = l.entry ? `Uses the ${esc(l.label)} destination: ${entryText(l.entry)}` : `The ${esc(l.label)} destination is not chosen yet.`;
+        return `<div class="slls-p2f-wl-sub" data-testid="wl-dest-default"><div class="slls-p2f-wl-h">Where it lands</div><div class="slls-p2f-path">${where}</div><div class="slls-p2f-wl-actions" style="margin-top:8px"><button class="slls-p2f-btn primary" data-dest-choose="${esc(l.gid)}" data-label="${esc(l.label)}" data-family="${esc(l.family)}" data-wl-keep>${l.entry ? "Change\u2026" : "Browse\u2026"}</button><button class="slls-p2f-link" data-dtab-go="where">See all destinations</button></div></div>`;
+    }
     function wlGroupCard(r) {
-        const ds = r.decisions || [];
-        const d = ds.find((x) => x.aspect === s.wlAspect) || ds[0];
+        const choices = wlChoices(r.decisions || []);
+        const cur = choices.find((x) => x.key === s.wlAspect) || choices[0];
+        const d = cur && !cur.dest ? cur.d : null;
+        const isDest = !!cur && cur.dest;
         const rec = wlConnRec(r, d);
         const scope = { group: r.group, sub: r.sub, count: r.ops, digest: r.digest };
         const key = JSON.stringify({ group: r.group, sub: r.sub, count: r.ops, digest: r.digest });
         const kind = kindText(r.kind);
-        const aspectPick = ds.length > 1 ? `<select class="slls-p2f-input" style="width:auto" data-wl-aspect aria-label="What to decide">${ds.map((x) => option(x.aspect, x.label, d.aspect)).join("")}</select>` : "";
+        const others = choices.filter((x) => x !== cur);
+        const also = others.length ? `<div class="slls-p2f-muted" data-testid="wl-also" style="margin-top:8px">Also needed for this source: ${others.map((x) => `<button class="slls-p2f-link" data-wl-aspect-go="${esc(x.key)}">${esc(x.plain)}</button>`).join(" \u00b7 ")}</div>` : "";
         const isConn = !!d && d.aspect === "connection";
         const cm = isConn ? wlConnMatch(r) : null;
         if (isConn && !(model.get("connections") || []).length && !s.connLoaded) {
@@ -1178,13 +1199,13 @@ function render({ model, el }) {
         const applyRec = rec && d && !isConn ? `<button class="slls-p2f-btn primary" data-wl-apply data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" data-rec="${esc(rec.value)}" data-scope="${esc(key)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>Apply to ${esc(num(r.count))}</button>` : "";
         const apply = d ? `<button class="slls-p2f-btn ${rec && !isConn ? "" : "primary"}" data-wl-apply data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" ${pick ? `data-rec="${esc(pick)}"` : ""} data-scope="${esc(key)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>${rec && !isConn ? "Apply my choice" : `Apply to ${esc(num(r.count))}`}</button>` : "";
         const excl = s.wlExcl ? `<div class="slls-p2f-wl-actions"><input class="slls-p2f-input" data-wl-excl-reason placeholder="Why is this excluded?" aria-label="Reason to exclude" style="min-width:16em"><button class="slls-p2f-btn" data-wl-exclude="${esc(key)}" ${busyAttr()}>Exclude ${esc(num(r.count))}</button></div>` : "";
-        const choose = isConn ? wlConnList(r, cm, pick) + (field ? `<div class="slls-p2f-wl-sub">${field}</div>` : "") + (aspectPick ? `<div class="slls-p2f-muted" style="margin-top:6px">Decide something else for this source: ${aspectPick}</div>` : "") : d ? `<div class="slls-p2f-wl-sub"><div class="slls-p2f-wl-h">${rec ? "Or choose yourself" : esc(d.label)}</div><div class="slls-p2f-row">${aspectPick}${field}</div></div>` : "";
+        const choose = (isDest ? wlDestChoice(r) : isConn ? wlConnList(r, cm, pick) + (field ? `<div class="slls-p2f-wl-sub">${field}</div>` : "") : d ? `<div class="slls-p2f-wl-sub"><div class="slls-p2f-wl-h">${rec ? "Or choose yourself" : esc(d.label)}</div><div class="slls-p2f-row">${field}</div></div>` : "") + also;
         return `<div data-group-form="${esc(key)}"><h2>${esc(kind)}: ${esc(r.label)}</h2><div class="slls-p2f-muted">${esc(r.reason || "")}${r.reason ? " \u00b7 " : ""}${esc(num(r.count))} item(s)${r.critical ? " \u00b7 critical" : ""}</div>${recBox}
-            ${d ? choose : r.guided ? `<div class="slls-p2f-rec none"><div class="why">This is guided work: land these by hand, following the steps in the items, then acknowledge it here.</div></div>` : `<div class="slls-p2f-rec none"><div class="why">Nothing can be decided here. Review the items.</div></div>`}
+            ${cur ? choose : r.guided ? `<div class="slls-p2f-rec none"><div class="why">This is guided work: land these by hand, following the steps in the items, then acknowledge it here.</div></div>` : `<div class="slls-p2f-rec none"><div class="why">Nothing can be decided here. Review the items.</div></div>`}
             <div class="slls-p2f-wl-actions">${applyRec}${apply}${confirm}${r.guided ? `<button class="slls-p2f-btn primary" data-wl-ack ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>Acknowledge ${esc(num(r.count))}</button>` : ""}<button class="slls-p2f-btn" data-wl-later>Decide later</button><button class="slls-p2f-btn" data-wl-excl-open aria-expanded="${!!s.wlExcl}">Exclude\u2026</button></div>${excl}
             <details class="slls-p2f-inline"><summary>Make this a rule\u2026</summary><div class="slls-p2f-row" style="margin-top:6px"><input class="slls-p2f-input" data-rule-name placeholder="Rule name" aria-label="Rule name">${d ? `<button class="slls-p2f-btn" data-rule-preview="${esc(JSON.stringify(scope))}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" ${busyAttr()}>Preview the rule</button>` : ""}</div><div class="slls-p2f-muted">A rule also covers matching operations that appear later; one with its own decision keeps it.</div></details>
             <details class="slls-p2f-inline"><summary>Review the items</summary><div class="slls-p2f-row" style="margin-top:6px"><button class="slls-p2f-btn" data-wl-items="${esc(JSON.stringify({ queue: "needs", sub: r.sub, sub_label: r.label }))}">Open ${esc(num(r.count))} item(s) in All items</button></div></details></div>
-            ${wlLands(r)}`;
+            ${isDest ? "" : wlLands(r)}`;
     }
     function worklistHtml(dv) {
         const { rows, at, row } = wlCurrent();
@@ -1843,6 +1864,8 @@ function render({ model, el }) {
             }
             return;
         }
+        const aspectGo = event.target.closest("[data-wl-aspect-go]");
+        if (aspectGo) { s.wlAspect = aspectGo.dataset.wlAspectGo; drawDecide(); return; }
         const wlApply = event.target.closest("[data-wl-apply]");
         if (wlApply) {
             const form = wlApply.closest("[data-group-form]");
@@ -2153,7 +2176,6 @@ function render({ model, el }) {
         if (event.target.matches("[data-pick-newlh]")) { s.pickState = s.pickState || {}; s.pickState.newLakehouse = event.target.value; s.pickState.item = null; }
     });
     root.addEventListener("change", (event) => {
-        if (event.target.matches("[data-wl-aspect]")) { s.wlAspect = event.target.value; drawDecide(); return; }
         if (event.target.matches("[data-dest-search]")) { dispatch("dest_view", { offset: 0, query: event.target.value.trim() }); return; }
         if (event.target.matches("[data-dest-status]")) { dispatch("dest_view", { offset: 0, status: event.target.value }); return; }
         if (event.target.matches("[data-pick-search]")) { pickRequest({ state: { query: event.target.value.trim() } }); return; }
