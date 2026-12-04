@@ -183,6 +183,10 @@ _WIDGET_CSS = """
 .slls-p2f-rec .slls-p2f-pill { background:var(--ui-bg); color:var(--ui-text); border:1px solid var(--ui-border); }
 .slls-p2f-wl-row.active .n, .slls-p2f-wl-row[aria-current] .n { color:var(--ui-text); }
 .slls-p2f-rec .why { color:var(--ui-text); margin-top:4px; }
+.slls-p2f-conn { display:flex; width:100%; gap:8px; align-items:center; text-align:left; font:inherit; color:inherit; background:none; border:1px solid var(--ui-border); border-radius:6px; padding:6px 8px; margin-top:4px; cursor:pointer; }
+.slls-p2f-conn:hover { background:var(--ui-bg-secondary); }
+.slls-p2f-conn[aria-pressed="true"] { border-color:var(--ui-accent, #0078d4); background:var(--ui-accent-bg, rgba(0,120,212,.12)); }
+.slls-p2f-conn .nm { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .slls-p2f-wl-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:12px; }
 .slls-p2f-wl-sub { margin-top:12px; padding:10px 12px; border:1px solid var(--ui-border); border-radius:8px; }
 .slls-p2f-wl-sub .slls-p2f-wl-h { margin:0 0 6px; font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--ui-fg-secondary); }
@@ -1078,16 +1082,49 @@ function render({ model, el }) {
         const more = (w.rows_total || rows.length) > rows.length ? `<div class="slls-p2f-muted" style="padding:8px">The ${esc(num(rows.length))} largest of ${esc(num(w.rows_total))} decisions are listed; the rest are in All items.</div>` : "";
         return `<nav class="slls-p2f-wl-rail" aria-label="Decisions" data-testid="wl-rail">${html}${stage !== null ? "</div>" : ""}${more}</nav>`;
     }
-    const wlConnRec = (r, d) => {
-        if (!d || d.aspect !== "connection") return null;
+    const CONN_TYPES = [[/data lake storage gen2/i, ["azuredatalakestorage"]], [/blob storage/i, ["azureblobs"]], [/azure sql|sql server/i, ["sql"]], [/postgres/i, ["postgresql"]], [/mysql/i, ["mysql"]], [/cosmos/i, ["cosmosdb"]], [/oracle/i, ["oracle"]], [/snowflake/i, ["snowflake"]], [/bigquery/i, ["googlebigquery"]], [/amazon s3/i, ["amazons3"]], [/dataverse/i, ["commondataservice", "dataverse"]], [/databricks/i, ["azuredatabricksworkspace"]]];
+    const wlConnMatch = (r) => {
         const conns = model.get("connections") || [];
-        if (!conns.length) return null;
-        const words = String(r.label || "").toLowerCase().split(/[^a-z0-9]+/).filter((x) => x.length >= 4);
-        const hit = conns.filter((c) => words.some((w) => String(c.name || "").toLowerCase().includes(w)));
-        if (hit.length === 1) return { value: hit[0].id, text: hit[0].name || hit[0].id, confidence: "medium", reason: "The connection's name matches this account." };
-        if (conns.length === 1) return { value: conns[0].id, text: conns[0].name || conns[0].id, confidence: "medium", reason: "It is the only connection you can use." };
-        return null;
+        const i = String(r.label || "").lastIndexOf(" \u00b7 ");
+        const typeLabel = i < 0 ? String(r.label || "") : r.label.slice(0, i);
+        const acct = (i < 0 ? "" : r.label.slice(i + 3)).trim().toLowerCase();
+        const types = (CONN_TYPES.find(([re]) => re.test(typeLabel)) || [])[1];
+        let short = typeLabel;
+        SHORT_TYPE.forEach(([re, t]) => { short = short.replace(re, t); });
+        const hostRe = acct.length >= 4 ? new RegExp(`(^|[/\\s"@])${acct.replace(/[^a-z0-9]/g, "\\$&")}(\\.|[:;,/]|$)`) : null;
+        const squash = (x) => String(x || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+        const rows = [];
+        conns.forEach((c) => {
+            const ctype = String(c.type || "").toLowerCase();
+            const typeOk = !types || types.includes(ctype);
+            const endpoint = !!hostRe && hostRe.test(String(c.path || "").toLowerCase());
+            const named = acct.length >= 4 && squash(c.name).includes(squash(acct));
+            if (!typeOk && !endpoint) return;
+            const level = endpoint ? "high" : named ? "medium" : types ? "low" : "other";
+            const chip = endpoint ? (named ? "endpoint + name" : "endpoint") : named ? "name" : types ? "type" : "";
+            rows.push({ c, level, chip });
+        });
+        const rank = { high: 0, medium: 1, low: 2, other: 3 };
+        rows.sort((a, b) => rank[a.level] - rank[b.level] || String(a.c.name || "").localeCompare(String(b.c.name || "")));
+        const best = rows[0];
+        let rec = null;
+        if (best && best.level === "high") rec = { value: best.c.id, text: best.c.name || best.c.id, confidence: "high", reason: `Its endpoint is ${acct}, the storage account of this group.` };
+        else if (best && best.level === "medium") rec = { value: best.c.id, text: best.c.name || best.c.id, confidence: "medium", reason: `Its name contains the account name "${acct}".` };
+        else if (best && best.level === "low" && rows.length === 1) rec = { value: best.c.id, text: best.c.name || best.c.id, confidence: "low", reason: `The only ${short} connection you can use; nothing ties it to ${acct}.` };
+        return { rows, rec, short, total: conns.length };
     };
+    const wlConnRec = (r, d) => (d && d.aspect === "connection" ? wlConnMatch(r).rec : null);
+    function wlConnList(r, m, pick) {
+        if (!(model.get("connections") || []).length) {
+            return `<div class="slls-p2f-wl-sub"><div class="slls-p2f-wl-h">Connections you can use</div><div class="slls-p2f-muted" data-testid="wl-conn-status">${s.connLoaded === "done" ? "No connections were listed for you." : "Loading your connections\u2026"}</div></div>`;
+        }
+        const shown = s.connSearch != null ? (model.get("connections") || []).filter((c) => `${c.name} ${c.path} ${c.type}`.toLowerCase().includes(String(s.connSearch).toLowerCase())).map((c) => ({ c, level: "other", chip: c.type || "" })) : m.rows;
+        const cap = s.connAll === r.id ? 40 : 3;
+        const items = shown.slice(0, cap).map(({ c, level, chip }) => `<button class="slls-p2f-conn" data-conn-pick="${esc(c.id)}" aria-pressed="${pick === c.id}" title="${esc(c.path || "")}"><span class="nm">${esc(c.name || c.id)}</span>${chip ? `<span class="slls-p2f-pill ${level === "high" ? "ok" : level === "medium" ? "info" : ""}">${esc(chip)}</span>` : ""}</button>`).join("");
+        const more = shown.length > cap ? `<button class="slls-p2f-link" data-conn-all="${esc(r.id)}">Show ${esc(num(shown.length - cap))} more</button> ` : "";
+        const search = s.connSearch != null ? `<input class="slls-p2f-input" data-conn-search placeholder="Search all connections" aria-label="Search all connections" value="${esc(s.connSearch)}" style="margin-top:6px">` : "";
+        return `<div class="slls-p2f-wl-sub" data-testid="wl-conn-list"><div class="slls-p2f-wl-h">${s.connSearch != null ? "All your connections" : `Connections you can use (${esc(m.short)})`}</div>${search}${items || `<div class="slls-p2f-muted">No compatible connections. Search all connections or enter an ID.</div>`}<div style="margin-top:6px">${more}<button class="slls-p2f-link" data-conn-search-toggle>${s.connSearch != null ? "Back to compatible connections" : `Search all ${esc(num(m.total))} connections`}</button></div></div>`;
+    }
     function wlLands(r) {
         const l = r.lands;
         if (!l) return "";
@@ -1120,21 +1157,31 @@ function render({ model, el }) {
         const key = JSON.stringify({ group: r.group, sub: r.sub, count: r.ops, digest: r.digest });
         const kind = kindText(r.kind);
         const aspectPick = ds.length > 1 ? `<select class="slls-p2f-input" style="width:auto" data-wl-aspect aria-label="What to decide">${ds.map((x) => option(x.aspect, x.label, d.aspect)).join("")}</select>` : "";
+        const isConn = !!d && d.aspect === "connection";
+        const cm = isConn ? wlConnMatch(r) : null;
+        if (isConn && !(model.get("connections") || []).length && !s.connLoaded) {
+            s.connLoaded = "loading";
+            setTimeout(() => { dispatch("load_connections", { auto: true }); setTimeout(() => { s.connLoaded = "done"; if (!(model.get("connections") || []).length && dtab() === "worklist") drawDecide(); }, 2500); }, 0);
+        }
+        const pick = isConn ? ((s.connPick || {})[r.id] || (rec && rec.confidence !== "low" ? rec.value : null)) : null;
         let field = "";
         if (d) {
             field = d.options
                 ? `<select class="slls-p2f-input" data-group-value aria-label="${esc(d.label)}"><option value="">Choose\u2026</option>${d.options.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("")}</select>`
-                : `<input class="slls-p2f-input" data-group-value placeholder="${esc(d.label)}" aria-label="${esc(d.label)}" ${d.aspect === "connection" ? 'list="slls-p2f-connections"' : ""} style="min-width:18em">${d.aspect === "connection" ? ` <button class="slls-p2f-link" data-load-connections>List my connections</button>` : ""}`;
+                : `<input class="slls-p2f-input" data-group-value placeholder="${esc(d.label)}" aria-label="${esc(d.label)}" style="min-width:18em">`;
+            if (isConn) field = `<details class="slls-p2f-inline"><summary>Enter a connection ID</summary><div style="margin-top:6px">${field}</div></details>`;
         }
-        const recBox = rec ? `<div class="slls-p2f-rec" data-testid="wl-rec"><div style="flex:1"><div class="slls-p2f-muted">Recommended</div><div class="slls-p2f-path"><strong>${esc(rec.text)}</strong> ${confPill(rec.confidence)}</div><div class="why">${esc(rec.reason)}</div></div></div>` : "";
+        const recBox = rec ? `<div class="slls-p2f-rec" data-testid="wl-rec"><div style="flex:1"><div class="slls-p2f-muted">${isConn ? "Recommended connection" : "Recommended"}</div><div class="slls-p2f-path"><strong>${esc(rec.text)}</strong> ${confPill(rec.confidence)}</div><div class="why">${esc(rec.reason)}</div></div>${isConn ? `<button class="slls-p2f-btn ${pick === rec.value ? "" : "primary"}" data-conn-pick="${esc(rec.value)}" ${pick === rec.value ? "disabled" : ""}>${pick === rec.value ? "Selected" : "Use this"}</button>` : ""}</div>` : "";
         const big = r.ops > 500;
-        const applyRec = rec && d ? `<button class="slls-p2f-btn primary" data-wl-apply data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" data-rec="${esc(rec.value)}" data-scope="${esc(key)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>Apply to ${esc(num(r.count))}</button>` : "";
-        const apply = d ? `<button class="slls-p2f-btn ${rec ? "" : "primary"}" data-wl-apply data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" data-scope="${esc(key)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>${rec ? "Apply my choice" : `Apply to ${esc(num(r.count))}`}</button>` : "";
-        const confirm = big ? `<label class="slls-p2f-check"><input type="checkbox" data-wl-confirm ${s.wlConfirm === r.id ? "checked" : ""}><span>I understand this changes ${esc(num(r.count))} items at once</span></label>` : "";
+        const noun = r.kind === "create_shortcut" ? "shortcuts" : r.kind === "create_mirror" ? "mirrored databases" : "items";
+        const confirm = big ? `<label class="slls-p2f-check"><input type="checkbox" data-wl-confirm ${s.wlConfirm === r.id ? "checked" : ""}><span>Applies to ${esc(num(r.count))} ${noun}</span></label>` : "";
+        const applyRec = rec && d && !isConn ? `<button class="slls-p2f-btn primary" data-wl-apply data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" data-rec="${esc(rec.value)}" data-scope="${esc(key)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>Apply to ${esc(num(r.count))}</button>` : "";
+        const apply = d ? `<button class="slls-p2f-btn ${rec && !isConn ? "" : "primary"}" data-wl-apply data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" ${pick ? `data-rec="${esc(pick)}"` : ""} data-scope="${esc(key)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>${rec && !isConn ? "Apply my choice" : `Apply to ${esc(num(r.count))}`}</button>` : "";
         const excl = s.wlExcl ? `<div class="slls-p2f-wl-actions"><input class="slls-p2f-input" data-wl-excl-reason placeholder="Why is this excluded?" aria-label="Reason to exclude" style="min-width:16em"><button class="slls-p2f-btn" data-wl-exclude="${esc(key)}" ${busyAttr()}>Exclude ${esc(num(r.count))}</button></div>` : "";
+        const choose = isConn ? wlConnList(r, cm, pick) + (field ? `<div class="slls-p2f-wl-sub">${field}</div>` : "") + (aspectPick ? `<div class="slls-p2f-muted" style="margin-top:6px">Decide something else for this source: ${aspectPick}</div>` : "") : d ? `<div class="slls-p2f-wl-sub"><div class="slls-p2f-wl-h">${rec ? "Or choose yourself" : esc(d.label)}</div><div class="slls-p2f-row">${aspectPick}${field}</div></div>` : "";
         return `<div data-group-form="${esc(key)}"><h2>${esc(kind)}: ${esc(r.label)}</h2><div class="slls-p2f-muted">${esc(r.reason || "")}${r.reason ? " \u00b7 " : ""}${esc(num(r.count))} item(s)${r.critical ? " \u00b7 critical" : ""}</div>${recBox}
-            ${d ? `<div class="slls-p2f-wl-sub"><div class="slls-p2f-wl-h">${rec ? "Or choose yourself" : esc(d.label)}</div><div class="slls-p2f-row">${aspectPick}${field}</div></div>` : r.guided ? `<div class="slls-p2f-rec none"><div class="why">This is guided work: land these by hand, following the steps in the items, then acknowledge it here.</div></div>` : `<div class="slls-p2f-rec none"><div class="why">Nothing can be decided here. Review the items.</div></div>`}${confirm}
-            <div class="slls-p2f-wl-actions">${applyRec}${apply}${r.guided ? `<button class="slls-p2f-btn primary" data-wl-ack ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>Acknowledge ${esc(num(r.count))}</button>` : ""}<button class="slls-p2f-btn" data-wl-later>Decide later</button><button class="slls-p2f-btn" data-wl-excl-open aria-expanded="${!!s.wlExcl}">Exclude\u2026</button></div>${excl}
+            ${d ? choose : r.guided ? `<div class="slls-p2f-rec none"><div class="why">This is guided work: land these by hand, following the steps in the items, then acknowledge it here.</div></div>` : `<div class="slls-p2f-rec none"><div class="why">Nothing can be decided here. Review the items.</div></div>`}
+            <div class="slls-p2f-wl-actions">${applyRec}${apply}${confirm}${r.guided ? `<button class="slls-p2f-btn primary" data-wl-ack ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>Acknowledge ${esc(num(r.count))}</button>` : ""}<button class="slls-p2f-btn" data-wl-later>Decide later</button><button class="slls-p2f-btn" data-wl-excl-open aria-expanded="${!!s.wlExcl}">Exclude\u2026</button></div>${excl}
             <details class="slls-p2f-inline"><summary>Make this a rule\u2026</summary><div class="slls-p2f-row" style="margin-top:6px"><input class="slls-p2f-input" data-rule-name placeholder="Rule name" aria-label="Rule name">${d ? `<button class="slls-p2f-btn" data-rule-preview="${esc(JSON.stringify(scope))}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" ${busyAttr()}>Preview the rule</button>` : ""}</div><div class="slls-p2f-muted">A rule also covers matching operations that appear later; one with its own decision keeps it.</div></details>
             <details class="slls-p2f-inline"><summary>Review the items</summary><div class="slls-p2f-row" style="margin-top:6px"><button class="slls-p2f-btn" data-wl-items="${esc(JSON.stringify({ queue: "needs", sub: r.sub, sub_label: r.label }))}">Open ${esc(num(r.count))} item(s) in All items</button></div></details></div>
             ${wlLands(r)}`;
@@ -1722,6 +1769,10 @@ function render({ model, el }) {
         if (viewDelete) { dispatch("view_delete", { id: viewDelete.dataset.viewDelete }); return; }
         if (event.target.closest("[data-view-save]")) { saveView(); return; }
         if (event.target.closest("[data-load-connections]")) { dispatch("load_connections"); return; }
+        const cPick = event.target.closest("[data-conn-pick]");
+        if (cPick) { const cur = wlCurrent().row; if (cur) { s.connPick = s.connPick || {}; s.connPick[cur.id] = cPick.dataset.connPick; drawDecide(); } return; }
+        if (event.target.closest("[data-conn-all]")) { s.connAll = (wlCurrent().row || {}).id; drawDecide(); return; }
+        if (event.target.closest("[data-conn-search-toggle]")) { s.connSearch = s.connSearch != null ? null : ""; s.connAll = null; drawDecide(); const i = root.querySelector("[data-conn-search]"); if (i) i.focus(); return; }
         const clearScope = event.target.closest("[data-clear-scope]");
         if (clearScope) {
             const k = clearScope.dataset.clearScope, p = decideView().params || {};
@@ -1797,7 +1848,7 @@ function render({ model, el }) {
             const form = wlApply.closest("[data-group-form]");
             const scope = JSON.parse(wlApply.dataset.scope);
             const typed = ((form && form.querySelector("[data-group-value]")) || {}).value;
-            const value = wlApply.dataset.rec !== undefined ? wlApply.dataset.rec : (typed || "").trim();
+            const value = wlApply.dataset.rec !== undefined && !(wlApply.dataset.aspect === "connection" && (typed || "").trim()) ? wlApply.dataset.rec : (typed || "").trim();
             if (!value) { K.toast("Choose or type an answer first."); return; }
             const extra = { intent: wlApply.dataset.intent, aspect: wlApply.dataset.aspect, value };
             const payload = bulkPayload("set", allSel(Object.assign({ wl: true }, scope)), extra);
@@ -2093,6 +2144,11 @@ function render({ model, el }) {
         if (event.target.matches("[data-bulk-wave]")) { s.bulkWave = event.target.value; }
         if (event.target.matches("[data-bulk-until]")) { s.bulkUntil = event.target.value; }
         if (event.target.matches("[data-view-name]")) { s.viewName = event.target.value; }
+        if (event.target.matches("[data-conn-search]")) {
+            const pos = event.target.selectionStart;
+            s.connSearch = event.target.value; drawDecide();
+            const i = root.querySelector("[data-conn-search]"); if (i) { i.focus(); try { i.setSelectionRange(pos, pos); } catch (e) { /* not a text input */ } }
+        }
         if (event.target.matches("[data-create]")) { s.createForm = s.createForm || {}; s.createForm[event.target.dataset.create] = event.target.value; }
         if (event.target.matches("[data-pick-newlh]")) { s.pickState = s.pickState || {}; s.pickState.newLakehouse = event.target.value; s.pickState.item = null; }
     });
@@ -3655,9 +3711,10 @@ class MigrationController(DestinationsMixin):
             )
             return
         self.widget.connections = rows[:LIST_CAP]
-        self._status(
-            f"{len(rows):,} connection(s) you can use are listed in the connection boxes."
-        )
+        if not data.get("auto"):
+            self._status(
+                f"{len(rows):,} connection(s) you can use are listed in the connection boxes."
+            )
 
     # -- P3: Home, drill-down, export ------------------------------------------------------------
     def _visit_subject(self) -> Optional[str]:

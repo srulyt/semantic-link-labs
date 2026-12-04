@@ -156,3 +156,23 @@ def test_a_planned_recommendation_can_be_chosen_and_cleared():
     assert landed() and all(r["destination_source"] == "map" for r in landed())
     controller.handle({"action": "dest_set", "gid": row["gid"], "value": None})
     assert all(r["destination_source"] != "map" for r in landed())
+
+
+def test_realistic_fabric_lists_connections_mirroring_the_tenant():
+    from tests.purview_to_fabric.fakes import FakeFabric
+
+    names = {c["name"] for c in FakeFabric.realistic().list_connections()}
+    assert {
+        "P2F Lab adls",
+        "P2F Demo adls",
+        "P2F Demo adls 2",
+        "Gen2 landing (demo)",
+    } <= names
+    assert len(names) >= 15
+
+
+def test_auto_loading_connections_is_silent():
+    controller, widget, *_ = _controller()
+    controller.handle({"action": "load_connections", "auto": True})
+    assert widget.connections
+    assert not widget.status or "connection" not in json.dumps(widget.status).lower()

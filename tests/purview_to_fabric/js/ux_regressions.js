@@ -171,6 +171,32 @@ const live = require("./live.js");
   out(outside <= 6, "the Worklist has at most 6 controls outside the card (" + outside + ")");
   const railTab = [...doc.querySelectorAll(".slls-p2f-wl-row")].filter((b) => b.tabIndex === 0).length;
   out(railTab <= 1, "the rail is one tab stop");
+  const railRows = $$("[data-wl-pick]");
+  const bad = railRows.filter((b) => { const ti = b.title || ""; const i = ti.lastIndexOf(" · "); return i >= 0 && !b.firstElementChild.textContent.trim().startsWith(ti.slice(i + 3).trim()); });
+  out(bad.length === 0, "rail labels lead with the account, full text in the tooltip" + (bad[0] ? ": " + bad[0].textContent : ""));
+  let connRow = null;
+  for (const b of railRows.slice(0, 30)) {
+    if (!(b.title || "").includes(" · ")) continue;
+    await click(b);
+    if ($("[data-testid=\"wl-conn-list\"]") || $("[data-testid=\"wl-conn-status\"]")) { connRow = b; break; }
+  }
+  if (connRow) {
+    const acct = connRow.title.slice(connRow.title.lastIndexOf(" · ") + 3).trim();
+    out(!/List my connections/.test($('[data-testid="wl-card"]').textContent), "the connection card has no 'List my connections' step");
+    out(t.sent.some((a) => a.action === "load_connections" && a.auto), "the connection card loads the connections by itself");
+    t.apply({ connections: [{ id: "c-low", name: "Some other lake", type: "AzureDataLakeStorage", path: "https://other.dfs.core.windows.net/x" }, { id: "c-high", name: "Landing", type: "AzureDataLakeStorage", path: `https://${acct}.dfs.core.windows.net/landing` }, { id: "c-sql", name: "A SQL one", type: "SQL", path: "h;db" }] });
+    await t.settle();
+    const card = $('[data-testid="wl-card"]');
+    if (/Data Lake|ADLS/i.test(connRow.title)) {
+      out(/Recommended connection/.test(card.textContent) && /Landing/.test($('[data-testid="wl-rec"]').textContent) && /High confidence/.test($('[data-testid="wl-rec"]').textContent), "an endpoint match is the High recommendation");
+      const rowsTxt = $$(".slls-p2f-conn").map((b) => b.textContent);
+      out(rowsTxt.length === 2 && !rowsTxt.some((x) => /A SQL one/.test(x)) && rowsTxt.some((x) => /endpoint/.test(x)) && rowsTxt.some((x) => /type/.test(x)), "the list shows only compatible connections, each with a match chip");
+      out(!!card.querySelector("details.slls-p2f-inline summary") && /Enter a connection ID/.test(card.textContent), "a manual connection ID is a disclosure");
+      await click($('[data-conn-pick="c-low"]'));
+      out($('[data-conn-pick="c-low"]').getAttribute("aria-pressed") === "true" && $("[data-wl-apply]").dataset.rec === "c-low", "choosing a Low match selects it for Apply, nothing is applied");
+    }
+  } else out(true, "no connection decision in this fixture (skipped)");
+  await click($('[data-wl-pick]'));
   const first = $('[data-wl-pick][aria-current="true"]');
   if ($('[data-wl-pick]:not([aria-current="true"])')) {
     await key(first || doc.body, "j");
@@ -184,6 +210,7 @@ const live = require("./live.js");
   if (whereBtn) {
     await click(whereBtn);
     out(!!$('[data-testid="dest-row"]') && !!$("[data-dest-status]"), "'Where it goes' lists one row per source");
+    out($$('[data-testid="dest-summary"] .slls-p2f-chip').length >= 4 && /sources/.test($('[data-testid="dest-summary"]').textContent) && !!$('[data-testid="dest-summary"] .slls-p2f-sharebar'), "the summary is a share bar plus chips");
     const choose = $("[data-dest-choose]");
     await click(choose);
     out(!!$('[data-testid="dest-picker"]'), "Choose opens the picker");

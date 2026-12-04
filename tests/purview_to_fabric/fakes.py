@@ -385,6 +385,89 @@ class FakeFabric(FabricAdapter):
             for n, _, lhs in spaces
         }
         f.realistic_catalog = True
+        live = [
+            (
+                "P2F Lab adls",
+                "AzureDataLakeStorage",
+                "https://p2flabadlsb72492.dfs.core.windows.net/lake",
+            ),
+            (
+                "P2F Lab blob",
+                "AzureBlobs",
+                "https://p2flabblobb72492.blob.core.windows.net/",
+            ),
+            (
+                "P2F Lab cosmos",
+                "CosmosDB",
+                '{"host":"https://p2f-lab-cosmos-b72492.documents.azure.com:443/"}',
+            ),
+            (
+                "P2F Lab mysql",
+                "MySql",
+                "p2f-lab-mysql-b72492.mysql.database.azure.com;p2f_webapp",
+            ),
+            (
+                "P2F Lab postgres",
+                "PostgreSQL",
+                "p2f-pg-609604.postgres.database.azure.com;p2f_logistics",
+            ),
+            ("P2F Lab sqldb", "SQL", "p2f-sql-609604.database.windows.net;p2f_sales"),
+            (
+                "P2F Lab sqlmi",
+                "SQL",
+                "p2f-sqlmi-609604.public.764c36361078.database.windows.net,3342;p2f_hr",
+            ),
+            (
+                "p2f-lab-dbx-workspace",
+                "AzureDatabricksWorkspace",
+                "https://adb-7405607064181584.4.azuredatabricks.net",
+            ),
+            (
+                "p2f-lab-dbx-adls-uc-managed",
+                "AzureDataLakeStorage",
+                "https://p2flabdbxf06a67.dfs.core.windows.net/uc-managed",
+            ),
+            (
+                "p2f-lab-dbx-adls-uc-external",
+                "AzureDataLakeStorage",
+                "https://p2flabdbxf06a67.dfs.core.windows.net/uc-external",
+            ),
+            (
+                "p2f-lab-dbx-adls-hive-external",
+                "AzureDataLakeStorage",
+                "https://p2flabdbxf06a67.dfs.core.windows.net/hive-external",
+            ),
+            (
+                "P2F Demo adls",
+                "AzureDataLakeStorage",
+                "https://p2flabadlsb72492.dfs.core.windows.net/lake",
+            ),
+            (
+                "P2F Demo adls 2",
+                "AzureDataLakeStorage",
+                "https://p2flabadlsb72492.dfs.core.windows.net/lake",
+            ),
+            ("p2f-lab-vm-sqlserver-SalesOLTP", "SQL", "10.62.1.10;SalesOLTP"),
+            ("p2f-lab-vm-oracle-FREEPDB1", "Oracle", "10.62.1.11:1521/FREEPDB1"),
+            # Not in the live tenant: gives the preview a High (endpoint) and a Medium (name) match.
+            (
+                "Gen2 landing (demo)",
+                "AzureDataLakeStorage",
+                "https://p2fsadlsgen200.dfs.core.windows.net/landing",
+            ),
+            (
+                "p2fsblob00 reader (demo)",
+                "AzureBlobs",
+                "https://shared.blob.core.windows.net/",
+            ),
+        ]
+        for n, t, p in live:
+            f.connections[uid("conn/" + n)] = {
+                "id": uid("conn/" + n),
+                "displayName": n,
+                "connectivityType": "ShareableCloud",
+                "connectionDetails": {"type": t, "path": p},
+            }
         return f
 
     def resolve_workspace(self, workspace=None):
