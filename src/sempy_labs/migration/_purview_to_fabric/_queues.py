@@ -456,6 +456,12 @@ def item_key(row: Dict[str, Any]) -> str:
     return row.get("source_qn") or row.get("source_label") or row["op_id"]
 
 
+def _is_open(row: Dict[str, Any]) -> bool:
+    """Waiting on a person: a missing answer, or guided landing work to acknowledge."""
+
+    return row["queue"] == "needs" and row.get("status") in ("needs_decision", "guided")
+
+
 def worklist(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The decisions left: open operations that ask the same question about the same
     source, account or workspace are one decision. Ordered by stage, then by how many
@@ -463,7 +469,7 @@ def worklist(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     units: Dict[Any, List[Dict[str, Any]]] = {}
     for row in rows:
-        if row["queue"] == "needs" and row.get("status") == "needs_decision":
+        if _is_open(row):
             units.setdefault((group_key(row), sub_key(row)), []).append(row)
     result = []
     for (gk, sk), members in units.items():
@@ -481,6 +487,8 @@ def worklist(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "count": len({item_key(r) for r in members}),
                 "ops": len(members),
                 "digest": digest(members),
+                "guided": all(r.get("status") == "guided" for r in members),
+                "item_keys": sorted({item_key(r) for r in members}),
                 "critical": sum(1 for r in members if r.get("priority") == "critical"),
                 "decisions": common_decisions(members, reason_text),
                 "example": first.get("title"),
@@ -510,7 +518,7 @@ def progress(rows: List[Dict[str, Any]]) -> Dict[str, int]:
         if row["queue"] == "hidden":
             continue
         key = item_key(row)
-        open_ = row["queue"] == "needs" and row.get("status") == "needs_decision"
+        open_ = _is_open(row)
         items[key] = items.get(key, False) or open_
     return {
         "items": len(items),

@@ -103,6 +103,8 @@ class DestinationsMixin:
     def _dest_groups(self) -> List[Dict[str, Any]]:
         """One row per source group: its items and the entry recorded for it."""
 
+        from sempy_labs.migration._purview_to_fabric import _queues as queues
+
         groups: Dict[str, Dict[str, Any]] = {}
         decisions = self._ctx.decisions if self._ctx is not None else None
         for row in self.rows:
@@ -140,6 +142,7 @@ class DestinationsMixin:
             needs = row.get("status") == "needs_decision"
             if needs:
                 g["open"] += 1
+                g.setdefault("_keys", set()).add(queues.item_key(row))
             acct = row.get("destination_account")
             if acct:
                 a = g["accounts"].setdefault(
@@ -196,10 +199,70 @@ class DestinationsMixin:
                     "confidence": "medium",
                     "reason": f"The only lakehouse in '{rec['workspace']['name']}'",
                 }
+        self._plan_new_parts(g, hints, rec, directory)
         rec["confidence"] = destinations.overall(rec)
         if g["family"] == "mirror" and rec.get("workspace"):
             rec["confidence"] = rec["workspace"]["confidence"]
         return rec
+
+    @staticmethod
+    def _plan_new_parts(
+        g: Dict[str, Any],
+        hints: List[str],
+        rec: Dict[str, Any],
+        directory: Dict[str, Any],
+    ) -> None:
+        """Fill what Fabric lacks with a planned create, so there is a starting point.
+
+        A recommended workspace without a suitable lakehouse gets a planned new one
+        (never above Medium); a source nothing resembles gets a planned new workspace
+        named for its collection on the first capacity the person can assign (Medium
+        when a matching domain is known, otherwise Low). Nothing is created until the
+        plan is approved."""
+
+        collection = hints[0] if hints else (g.get("label") or "landing")
+        if rec.get("workspace") is None:
+            capacity = next((c for c in directory["capacities"] if c.get("id")), None)
+            if capacity is None:
+                return
+            domain = rec.get("domain")
+            conf = destinations.MEDIUM if domain else destinations.LOW
+            cap_name = capacity.get("displayName") or capacity["id"]
+            new = {
+                "name": collection,
+                "capacity_id": capacity["id"],
+                "capacity_name": capacity.get("displayName") or "",
+            }
+            reason = (
+                f"Nothing in Fabric resembles it; plan a new workspace on '{cap_name}'"
+            )
+            if domain:
+                new["domain_id"] = domain["id"]
+                new["domain_name"] = domain["name"]
+                reason += f" in the domain '{domain['name']}'"
+            rec["workspace"] = {
+                "id": None,
+                "name": collection,
+                "new": new,
+                "confidence": conf,
+                "reason": reason,
+            }
+        if g["family"] == "shortcut" and rec.get("lakehouse") is None:
+            ws = rec["workspace"]
+            name = destinations.lakehouse_name(collection)
+            rec["lakehouse"] = {
+                "id": None,
+                "name": name,
+                "new": {"name": name},
+                "confidence": destinations.cap_confidence(
+                    ws["confidence"], destinations.MEDIUM
+                ),
+                "reason": (
+                    f"No lakehouse in '{ws['name']}' resembles it; plan a new one"
+                    if ws.get("id")
+                    else "A new workspace starts with a new lakehouse"
+                ),
+            }
 
     def _worklist(self) -> Dict[str, Any]:
         """The finite list of decisions left, for the Worklist view.
@@ -267,15 +330,26 @@ class DestinationsMixin:
             )
         order = {s: i for i, s in enumerate(queues.STAGES)}
         rows.sort(key=lambda r: (order.get(r["stage"], 99), -r["count"], r["label"]))
-        counts = sorted((r["count"] for r in rows), reverse=True)
-        covered = sum(counts)
+        keysets = []
+        for r in rows:
+            if r["type"] == "dest":
+                keysets.append((r["count"], by_gid[r["gid"]].get("_keys") or set()))
+            else:
+                keysets.append((r["count"], set(r.get("item_keys") or [])))
+        for r in rows:
+            r.pop("item_keys", None)
+        keys = set().union(*(k for _, k in keysets)) if keysets else set()
+        covered = len(keys)
+        top = set().union(
+            *(k for _, k in sorted(keysets, key=lambda x: -x[0])[:25]), set()
+        )
         stages: Dict[str, int] = {}
         for r in rows:
             stages[r["stage"]] = stages.get(r["stage"], 0) + 1
         return {
             "left": len(rows),
             "covered": covered,
-            "top25": round(100 * sum(counts[:25]) / covered) if covered else 0,
+            "top25": round(100 * len(top) / covered) if covered else 0,
             "items": prog["items"],
             "items_open": prog["open"],
             "items_resolved": prog["resolved"],
@@ -376,12 +450,31 @@ class DestinationsMixin:
         if not rec or not (rec.get("workspace") or rec.get("domain")):
             return None
         pick = lambda x: (  # noqa: E731
-            {k: x.get(k) for k in ("id", "name", "confidence", "reason")} if x else None
+            dict(
+                {k: x.get(k) for k in ("id", "name", "confidence", "reason")},
+                new=bool(x.get("new")),
+            )
+            if x
+            else None
         )
+
+        def part(x):
+            if not x:
+                return None
+            if x.get("new"):
+                return {"new": x["new"]}
+            return {"id": x["id"], "name": x["name"]}
+
+        value = {
+            "workspace": part(rec.get("workspace")),
+            "lakehouse": part(rec.get("lakehouse")),
+            "domain": part(rec.get("domain")),
+        }
         return {
             "domain": pick(rec.get("domain")),
             "workspace": pick(rec.get("workspace")),
             "lakehouse": pick(rec.get("lakehouse")),
+            "value": value,
             "confidence": rec.get("confidence"),
             "bulk": destinations.may_bulk_accept(rec.get("confidence")),
         }

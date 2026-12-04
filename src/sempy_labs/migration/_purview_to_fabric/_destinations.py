@@ -270,6 +270,20 @@ def recommend(
     return {"domain": domain, "workspace": workspace, "lakehouse": lakehouse}
 
 
+def lakehouse_name(hint: str) -> str:
+    """A lakehouse name derived from a collection or source name: ``lh_finance``."""
+
+    words = re.findall(r"[a-z0-9]+", (hint or "").casefold())
+    return "lh_" + "_".join(words) if words else "lh_landing"
+
+
+def cap_confidence(level: Optional[str], ceiling: str) -> str:
+    """``level`` but no higher than ``ceiling``."""
+
+    order = {HIGH: 0, MEDIUM: 1, LOW: 2}
+    return max(level or ceiling, ceiling, key=lambda c: order[c])
+
+
 def overall(rec: Dict[str, Any]) -> Optional[str]:
     """The weakest confidence among the parts that were recommended."""
 

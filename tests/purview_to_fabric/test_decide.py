@@ -951,3 +951,22 @@ def test_a_failed_request_is_reported_as_done_with_an_error():
         }
     )
     assert widget.done == {"seq": 3, "action": "bulk", "ok": False}
+
+
+def test_unset_clears_a_group_decision_and_reopens_the_items():
+    controller, widget, *_ = _controller()
+    page = _queue(controller, widget, "needs")
+    group = next(
+        g
+        for g in page["rows"]
+        if (g.get("decisions") or [{}])[0].get("aspect") == "connection"
+    )
+    scope = {"all": {"group": group["key"], "sub": "", "count": group["count"]}}
+    before = controller._worklist()["items_open"]
+    base = {"action": "bulk", "intent": "input", "aspect": "connection"}
+    controller.handle(
+        dict(base, op="set", value="conn-1", selection=scope, undo_key="u1")
+    )
+    assert controller._worklist()["items_open"] < before
+    controller.handle(dict(base, op="unset", selection={"undo_key": "u1"}))
+    assert controller._worklist()["items_open"] == before

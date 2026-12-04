@@ -146,6 +146,8 @@ The plan is cached in the session. Until this session builds one, `query` (excep
 | `comments` | Comment or review request: `comment_id`, `subject`, `kind`, `text`, `author`, `agent`, `via`, `created_at`, `resolved_by` | `text`, `subject` |
 | `events` | History event, newest first: `at`, `kind`, `actor`, `properties` | `kind`, `actor` |
 | `destinations` | Source group (shortcut or mirror source and account): `group`, `label`, `items`, `open`, `resolved_by` (counts by `operation`, `map`, `default`), `destination` (the recorded workspace, lakehouse and domain, or `null`) | `group`, `label` |
+
+A destination `value` may describe planned creates (`workspace.new` with name and capacity, `lakehouse.new` with name). They are never High confidence and never applied without human approval.
 | `worklist` | Decision still open, grouped by `kind`, `source` and `account`: `items`, `example`, `group` | `kind`, `source`, `account` |
 
 - `filters` are equalities. A list value matches any of its values, for example `{"status": ["needs_decision", "blocked"]}`, and `None` matches empty values.

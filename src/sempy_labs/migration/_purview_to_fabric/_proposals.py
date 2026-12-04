@@ -470,7 +470,8 @@ def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
             raise _Invalid(
                 f"'{aspect}' takes a list of: {', '.join(map(str, sorted(options, key=str)))}."
             )
-    else:
+    elif value is not None:
+        # None clears the input again (what Undo sends).
         value = _text(value, spec.get("label") or aspect)
     result.update(
         subject=subject, aspect=aspect, value=value, current=spec.get("value")

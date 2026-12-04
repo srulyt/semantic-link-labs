@@ -86,3 +86,73 @@ def test_an_agent_reads_destinations_and_proposes_one_a_person_accepts():
     )
     after = agent.query("destinations")["rows"]
     assert next(g for g in after if g["group"] == gid)["destination"]
+
+
+# -- worklist, progress and suggestions -----------------------------------------------
+def test_worklist_counts_distinct_items_not_the_sum_of_decisions():
+    controller, *_ = _controller()
+    wl = controller._worklist()
+    assert wl["left"] == len(wl["rows"]) or wl["left"] >= len(wl["rows"])
+    assert wl["covered"] <= wl["items_open"] + wl["items_resolved"]
+    assert wl["covered"] < sum(r["count"] for r in wl["rows"]) or len(wl["rows"]) < 2
+    assert 0 <= wl["top25"] <= 100
+    assert all("item_keys" not in r for r in wl["rows"])
+    assert len(json.dumps(wl)) < 250_000
+
+
+def test_progress_has_open_and_resolved_items():
+    controller, *_ = _controller()
+    wl = controller._worklist()
+    assert wl["items_open"] > 0
+    assert wl["items_resolved"] >= 0
+
+
+def test_a_source_nothing_resembles_gets_a_low_planned_workspace_never_applied():
+    controller, widget, *_ = _controller()
+    controller.handle({"action": "dest_view"})
+    recs = [r["recommendation"] for r in widget.dest_view["rows"]]
+    planned = [x for x in recs if x and x["workspace"].get("new")]
+    assert planned, "nothing resembles the sample sources"
+    for rec in planned:
+        assert rec["workspace"]["confidence"] in ("low", "medium")
+        assert rec["value"]["workspace"]["new"]["capacity_id"]
+        assert rec["bulk"] is False
+        if rec["lakehouse"]:
+            assert rec["lakehouse"]["name"].startswith("lh_")
+    controller.handle({"action": "dest_accept_preview"})
+    preview = widget.dest_view.get("preview") or {}
+    assert not preview.get("gids")
+
+
+def test_lakehouse_names_are_derived_from_the_collection():
+    from sempy_labs.migration._purview_to_fabric import _destinations as d
+
+    assert d.lakehouse_name("Finance - Prod") == "lh_finance_prod"
+    assert d.lakehouse_name("") == "lh_landing"
+    assert d.cap_confidence("high", d.MEDIUM) == d.MEDIUM
+    assert d.cap_confidence("low", d.MEDIUM) == d.LOW
+
+
+def test_a_planned_recommendation_can_be_chosen_and_cleared():
+    controller, widget, *_ = _controller()
+    controller.handle({"action": "dest_view"})
+    row = widget.dest_view["rows"][0]
+    controller.handle(
+        {
+            "action": "dest_set",
+            "gid": row["gid"],
+            "value": row["recommendation"]["value"],
+        }
+    )
+
+    def landed():
+        return [
+            r
+            for r in controller.rows
+            if r.get("destination_group") == row["gid"]
+            and r["kind"] in ("create_shortcut", "create_mirrored_database")
+        ]
+
+    assert landed() and all(r["destination_source"] == "map" for r in landed())
+    controller.handle({"action": "dest_set", "gid": row["gid"], "value": None})
+    assert all(r["destination_source"] != "map" for r in landed())
