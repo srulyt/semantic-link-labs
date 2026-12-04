@@ -423,3 +423,97 @@ def in_group(
         for r in rows
         if (not group or group_key(r) == group) and (not sub or sub_key(r) == sub)
     ]
+
+
+STAGES = (
+    "Where it goes",
+    "Guided landing",
+    "Connections",
+    "Mirrored databases",
+    "Hive backing storage",
+    "Domains",
+    "Other",
+)
+
+
+def stage_of(row: Dict[str, Any]) -> str:
+    kind = str(row.get("kind") or "")
+    source = str(row.get("source") or "").casefold()
+    if kind == "guided_landing":
+        return "Guided landing"
+    if "hive" in source:
+        return "Hive backing storage"
+    if "shortcut" in kind:
+        return "Connections"
+    if "mirror" in kind:
+        return "Mirrored databases"
+    if "domain" in kind:
+        return "Domains"
+    return "Other"
+
+
+def item_key(row: Dict[str, Any]) -> str:
+    return row.get("source_qn") or row.get("source_label") or row["op_id"]
+
+
+def worklist(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The decisions left: open operations that ask the same question about the same
+    source, account or workspace are one decision. Ordered by stage, then by how many
+    items each settles."""
+
+    units: Dict[Any, List[Dict[str, Any]]] = {}
+    for row in rows:
+        if row["queue"] == "needs" and row.get("status") == "needs_decision":
+            units.setdefault((group_key(row), sub_key(row)), []).append(row)
+    result = []
+    for (gk, sk), members in units.items():
+        first = members[0]
+        reason_text = (first.get("blockers") or [""])[0]
+        result.append(
+            {
+                "id": f"{gk}.{sk}",
+                "group": gk,
+                "sub": sk,
+                "kind": first.get("kind"),
+                "stage": stage_of(first),
+                "label": sub_label(first),
+                "reason": reason_label(reason_text) if first.get("reason") else "",
+                "count": len({item_key(r) for r in members}),
+                "ops": len(members),
+                "digest": digest(members),
+                "critical": sum(1 for r in members if r.get("priority") == "critical"),
+                "decisions": common_decisions(members, reason_text),
+                "example": first.get("title"),
+                "destination_group": first.get("destination_group"),
+            }
+        )
+    order = {s: i for i, s in enumerate(STAGES)}
+    result.sort(
+        key=lambda d: (
+            order.get(d["stage"], 99),
+            -d["critical"],
+            -d["count"],
+            d["label"],
+        )
+    )
+    return result
+
+
+def progress(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Items with every required decision resolved, of the items still in the plan.
+
+    Computed from the current rows each time (it can go down when a change reopens
+    work), not from the most that was ever open."""
+
+    items: Dict[str, bool] = {}
+    for row in rows:
+        if row["queue"] == "hidden":
+            continue
+        key = item_key(row)
+        open_ = row["queue"] == "needs" and row.get("status") == "needs_decision"
+        items[key] = items.get(key, False) or open_
+    return {
+        "items": len(items),
+        "open": sum(1 for v in items.values() if v),
+        "resolved": sum(1 for v in items.values() if not v),
+    }

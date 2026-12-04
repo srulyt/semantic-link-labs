@@ -159,6 +159,33 @@ _WIDGET_CSS = """
 .slls-p2f-hero-n { font-size:34px; font-weight:600; font-variant-numeric:tabular-nums; line-height:1; min-width:64px; text-align:right; }
 .slls-p2f-hero-text { flex:1; min-width:0; }
 .slls-p2f-hero-text .slls-p2f-track { margin-top:8px; }
+.slls-p2f-subtabs, .slls-p2f-wl { --ui-fg-primary:var(--ui-text); --ui-fg-secondary:var(--ui-text-secondary); --ui-accent-bg:var(--ui-accent-soft); }
+.slls-p2f-subtabs .spacer { flex:1; }
+.slls-p2f-subtabs { display:flex; align-items:center; gap:4px; margin-bottom:12px; border-bottom:1px solid var(--ui-border); }
+.slls-p2f-subtab { border:0; background:none; padding:8px 14px; font:inherit; color:var(--ui-fg-secondary); cursor:pointer; border-bottom:2px solid transparent; margin-bottom:-1px; }
+.slls-p2f-subtab[aria-selected="true"] { color:var(--ui-fg-primary); border-bottom-color:var(--ui-accent); font-weight:600; }
+.slls-p2f-subtab .n { margin-left:6px; color:var(--ui-fg-secondary); font-size:12px; }
+.slls-p2f-subtabs .spacer { flex:1; }
+.slls-p2f-wl { display:grid; grid-template-columns:270px minmax(0,1fr); gap:16px; align-items:start; }
+.slls-p2f-wl.with-side { grid-template-columns:270px minmax(0,1fr) minmax(300px,380px); }
+.slls-p2f-wl-rail { max-height:calc(100vh - 250px); min-height:320px; overflow:auto; border:1px solid var(--ui-border); border-radius:10px; padding:6px; background:var(--ui-bg-primary); }
+.slls-p2f-wl-stage { font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:var(--ui-fg-secondary); padding:10px 8px 4px; }
+.slls-p2f-wl-row { display:flex; width:100%; justify-content:space-between; gap:8px; text-align:left; border:0; background:none; font:inherit; color:inherit; padding:6px 8px; border-radius:6px; cursor:pointer; }
+.slls-p2f-wl-row span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.slls-p2f-wl-row .n { color:var(--ui-fg-secondary); font-variant-numeric:tabular-nums; }
+.slls-p2f-wl-row:hover { background:var(--ui-bg-secondary); }
+.slls-p2f-wl-row[aria-current="true"] { background:var(--ui-accent-bg, rgba(0,120,212,.12)); font-weight:600; }
+.slls-p2f-wl-card h2 { margin:2px 0 4px; font-size:20px; line-height:1.25; }
+.slls-p2f-wl-eyebrow { font-size:12px; color:var(--ui-fg-secondary); }
+.slls-p2f-rec { display:flex; gap:12px; align-items:flex-start; border:1px solid var(--ui-accent); border-radius:10px; padding:12px 14px; margin:12px 0; background:var(--ui-accent-bg, rgba(0,120,212,.08)); }
+.slls-p2f-rec.none { border-color:var(--ui-border); background:var(--ui-bg-secondary); }
+.slls-p2f-rec .why { color:var(--ui-fg-secondary); margin-top:4px; }
+.slls-p2f-wl-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:12px; }
+.slls-p2f-wl-sub { margin-top:12px; padding:10px 12px; border:1px solid var(--ui-border); border-radius:8px; }
+.slls-p2f-wl-sub h4 { margin:0 0 6px; font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--ui-fg-secondary); }
+.slls-p2f-path { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.slls-p2f-wrow td { background:var(--ui-bg-secondary); }
+.slls-p2f-wrow .slls-p2f-muted { font-size:12px; }
 .slls-p2f-pickgrid { display:grid; grid-template-columns:1fr 1.4fr; gap:12px; margin-top:10px; }
 .slls-p2f-pickgrid.grouped { grid-template-columns:200px 1.2fr 1.4fr; }
 .slls-p2f-pickcol { min-width:0; max-height:340px; overflow:auto; border:1px solid var(--ui-border); border-radius:8px; padding:6px; }
@@ -906,19 +933,14 @@ function render({ model, el }) {
         return { workspace: part(rec.workspace), lakehouse: part(rec.lakehouse), domain: part(rec.domain) };
     }
     function heroHtml(dv) {
-        const left = dv.left || 0;
-        const groups = (view("groups").rows || []).slice().sort((a, b) => b.count - a.count);
-        const total = groups.reduce((n, g) => n + g.count, 0);
-        const top = groups.slice(0, 5).reduce((n, g) => n + g.count, 0);
-        const share = total ? Math.round(100 * top / total) : 0;
-        const done = Math.max(0, (dv.total || 0) - left);
-        const pct = dv.total ? Math.round(100 * done / dv.total) : (left ? 0 : 100);
-        const where = destView().totals || {};
-        const hint = groups.length > 5 && share >= 50 ? `The largest 5 groups cover ${share}% of the work.` : "";
+        const w = wlData();
+        const left = w.left || 0;
+        const items = w.items || 0, resolved = w.items_resolved || 0;
+        const pct = items ? Math.round(100 * resolved / items) : (left ? 0 : 100);
+        const sub = left ? `covering ${num(w.covered || 0)} items${w.top25 && (w.rows_total || 0) > 25 ? ` \u00b7 top 25 cover ${w.top25}%` : ""}` : "Nothing needs a decision";
         return `<div class="slls-p2f-hero" data-testid="decide-hero"><div class="slls-p2f-hero-n" data-testid="decisions-left">${esc(num(left))}</div>
-            <div class="slls-p2f-hero-text"><strong>${left === 1 ? "decision left" : "decisions left"}</strong><div class="slls-p2f-muted">${esc(num(done))} of ${esc(num(dv.total || 0))} resolved${hint ? ` \u00b7 ${esc(hint)}` : ""}</div>
-            <div class="slls-p2f-track" role="progressbar" aria-label="Decisions resolved" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="slls-p2f-fill" style="width:${pct}%"></div></div></div>
-            ${where.groups ? `<button class="slls-p2f-btn" data-where-open title="Choose where each source lands in Fabric">Where it goes: ${esc(num(where.assigned))} of ${esc(num(where.groups))} set</button>` : ""}</div>`;
+            <div class="slls-p2f-hero-text"><strong>${left === 1 ? "decision left" : "decisions left"}</strong><div class="slls-p2f-muted">${esc(sub)} \u00b7 ${esc(num(resolved))} of ${esc(num(items))} items fully decided</div>
+            <div class="slls-p2f-track" role="progressbar" aria-label="Items fully decided" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="slls-p2f-fill" style="width:${pct}%"></div></div></div></div>`;
     }
     function previewHtml(v) {
         const p = v.preview;
@@ -944,7 +966,10 @@ function render({ model, el }) {
             else cell = `<span class="slls-p2f-muted">${v.params && v.params.active === undefined && !(g.recommendation) ? "No suggestion yet" : "No suggestion"}</span>`;
             const canUse = !g.entry && rec && rec.workspace && rec.confidence && rec.confidence !== "low" && (g.family !== "shortcut" || rec.lakehouse);
             const acts = `${canUse ? `<button class="slls-p2f-btn" data-dest-use="${esc(g.gid)}" ${busyAttr()}>Use suggestion</button> ` : ""}<button class="slls-p2f-btn ${g.entry ? "" : "primary"}" data-dest-choose="${esc(g.gid)}" data-label="${esc(g.label)}" data-family="${esc(g.family)}">${g.entry ? "Change" : "Choose\u2026"}</button>${g.entry ? ` <button class="slls-p2f-link" data-dest-clear="${esc(g.gid)}" ${busyAttr()}>Clear</button>` : ""}`;
-            return `<tr class="${s.pickGid === g.gid ? "sel" : ""}" data-testid="dest-row"><td><strong>${esc(g.label)}</strong><div class="slls-p2f-muted">${esc(g.kind_label)} \u00b7 ${esc(num(g.items))} item(s)${g.open ? ` \u00b7 ${esc(num(g.open))} open` : ""}</div></td><td>${cell}</td><td>${acts}</td></tr>`;
+            const isOpen = !!(s.whereOpen || {})[g.gid];
+            const accts = isOpen ? (g.accounts || []).map((a) => `<tr class="slls-p2f-wrow" data-testid="dest-account"><td style="padding-left:28px">${esc(a.name)}<div class="slls-p2f-muted">${esc(num(a.items))} item(s)</div></td><td>${a.entry ? `${entryText(a.entry)} ${pill("exception", "warn")}` : `<span class="slls-p2f-muted">Same as ${esc(g.label)}</span>`}</td><td><button class="slls-p2f-btn" data-dest-choose="${esc(a.gid)}" data-label="${esc(`${a.name} (${g.label})`)}" data-family="${esc(g.family)}">${a.entry ? "Change" : "Override\u2026"}</button>${a.entry ? ` <button class="slls-p2f-link" data-dest-clear="${esc(a.gid)}" ${busyAttr()}>Clear</button>` : ""}</td></tr>`).join("") + ((g.accounts_total || 0) > (g.accounts || []).length ? `<tr class="slls-p2f-wrow"><td colspan="3" class="slls-p2f-muted" style="padding-left:28px">The ${esc(num((g.accounts || []).length))} largest of ${esc(num(g.accounts_total))} accounts are listed.</td></tr>` : "") : "";
+            const caret = (g.accounts_total || 0) > 0 ? `<button class="slls-p2f-caret" data-where-expand="${esc(g.gid)}" aria-expanded="${isOpen}" aria-label="Show the accounts in ${esc(g.label)}">${isOpen ? "\u25BE" : "\u25B8"}</button> ` : "";
+            return `<tr class="${s.pickGid === g.gid ? "sel" : ""}" data-testid="dest-row"><td>${caret}<strong>${esc(g.label)}</strong><div class="slls-p2f-muted">${esc(g.kind_label)} \u00b7 ${esc(num(g.items))} item(s)${g.accounts_total > 1 ? ` \u00b7 ${esc(num(g.accounts_total))} accounts` : ""}${g.open ? ` \u00b7 ${esc(num(g.open))} open` : ""}</div></td><td>${cell}</td><td>${acts}</td></tr>${accts}`;
         });
         const first = (v.offset || 0) + 1, last = Math.min(v.rows_total, (v.offset || 0) + (v.page || 25));
         const pager2 = `<div class="slls-p2f-toolbar"><div class="slls-p2f-search">${I.search}<input class="slls-p2f-input" data-dest-search placeholder="Search sources (press Enter)" aria-label="Search sources" value="${esc(params.query || "")}"></div>
@@ -992,10 +1017,134 @@ function render({ model, el }) {
         if (pk.workspace) { payload.workspace_id = pk.workspace; payload.types = ["Lakehouse"]; }
         dispatch("dest_pick", payload);
     }
+    // ---------------------------------------------------------------- Worklist: one decision at a time
+    const DTABS = [["worklist", "Worklist"], ["where", "Where it goes"], ["all", "All items"], ["rules", "Rules & views"]];
+    const dtab = () => s.dtab || "worklist";
+    const wlData = () => decideView().worklist || { rows: [], stages: [], left: 0 };
+    function wlCurrent() {
+        const rows = wlData().rows || [];
+        if (!rows.length) return { rows, at: -1, row: null };
+        let at = rows.findIndex((r) => r.id === s.wlId);
+        if (at < 0) at = Math.max(0, Math.min(rows.length - 1, s.wlIdx || 0));
+        s.wlId = rows[at].id; s.wlIdx = at;
+        return { rows, at, row: rows[at] };
+    }
+    function wlMove(delta) {
+        const { rows, at } = wlCurrent();
+        if (!rows.length) return;
+        const next = Math.max(0, Math.min(rows.length - 1, at + delta));
+        s.wlId = rows[next].id; s.wlIdx = next; s.wlExcl = false;
+        drawDecide();
+        const b = root.querySelector('[data-wl-pick][aria-current="true"]');
+        if (b) { b.focus(); if (b.scrollIntoView) b.scrollIntoView({ block: "nearest" }); }
+    }
+    function subtabsHtml(dv) {
+        const t = destView().totals || {};
+        const counts = { worklist: (wlData().left || 0), where: (t.unassigned || 0) + (t.incomplete || 0), all: (dv.queues || {}).needs || 0, rules: (dv.rules || []).length };
+        const tabs = DTABS.map(([k, text]) => `<button class="slls-p2f-subtab" role="tab" data-dtab="${k}" aria-selected="${dtab() === k}" ${dtab() === k ? "" : 'tabindex="-1"'}>${esc(text)}${counts[k] ? `<span class="n">${esc(num(counts[k]))}</span>` : ""}</button>`).join("");
+        const side = dtab() === "worklist" ? `<span class="spacer"></span><button class="slls-p2f-btn" data-side-toggle aria-expanded="${!!s.side}">Details ${s.side ? "\u25BE" : "\u25B8"}</button>` : "";
+        return `<div class="slls-p2f-subtabs" role="tablist" aria-label="Decide views" data-testid="decide-tabs">${tabs}${side}</div>`;
+    }
+    function wlRail(rows, at) {
+        let stage = null, html = "";
+        rows.forEach((r, i) => {
+            if (r.stage !== stage) {
+                if (stage !== null) html += "</div>";
+                stage = r.stage;
+                html += `<div role="group" aria-label="${esc(stage)}"><div class="slls-p2f-wl-stage">${esc(stage)}</div>`;
+            }
+            html += `<button class="slls-p2f-wl-row" data-wl-pick="${esc(r.id)}" data-i="${i}" aria-current="${i === at}" ${i === at ? "" : 'tabindex="-1"'} title="${esc(r.label)}"><span>${esc(r.label)}</span><span class="n">${esc(num(r.count))}</span></button>`;
+        });
+        const w = wlData();
+        const more = (w.rows_total || rows.length) > rows.length ? `<div class="slls-p2f-muted" style="padding:8px">The ${esc(num(rows.length))} largest of ${esc(num(w.rows_total))} decisions are listed; the rest are in All items.</div>` : "";
+        return `<nav class="slls-p2f-wl-rail" aria-label="Decisions" data-testid="wl-rail">${html}${stage !== null ? "</div>" : ""}${more}</nav>`;
+    }
+    const wlConnRec = (r, d) => {
+        if (!d || d.aspect !== "connection") return null;
+        const conns = model.get("connections") || [];
+        if (!conns.length) return null;
+        const words = String(r.label || "").toLowerCase().split(/[^a-z0-9]+/).filter((x) => x.length >= 4);
+        const hit = conns.filter((c) => words.some((w) => String(c.name || "").toLowerCase().includes(w)));
+        if (hit.length === 1) return { value: hit[0].id, text: hit[0].name || hit[0].id, confidence: "medium", reason: "The connection's name matches this account." };
+        if (conns.length === 1) return { value: conns[0].id, text: conns[0].name || conns[0].id, confidence: "medium", reason: "It is the only connection you can use." };
+        return null;
+    };
+    function wlLands(r) {
+        const l = r.lands;
+        if (!l) return "";
+        const where = l.entry ? entryText(l.entry) : `<span class="slls-p2f-muted">Not chosen yet</span>`;
+        return `<div class="slls-p2f-wl-sub"><h4>Where it will land</h4><div class="slls-p2f-path">${where}</div><div class="slls-p2f-wl-actions" style="margin-top:8px"><button class="slls-p2f-btn" data-dest-choose="${esc(l.gid)}" data-label="${esc(l.label)}" data-family="${esc(l.family)}" data-wl-keep>Change\u2026</button><button class="slls-p2f-link" data-dtab-go="where">See all destinations</button></div></div>`;
+    }
+    function wlDestCard(r, i, n) {
+        const rec = r.rec;
+        const has = rec && rec.workspace && (r.family !== "shortcut" || rec.lakehouse);
+        const reason = rec ? ((rec.workspace || rec.domain || {}).reason || "") : "";
+        const big = r.count > 500;
+        const apply = has && rec.confidence !== "low";
+        const recBox = has
+            ? `<div class="slls-p2f-rec" data-testid="wl-rec"><div style="flex:1"><div class="slls-p2f-muted">Recommended</div><div class="slls-p2f-path">${rec.domain ? `${esc(rec.domain.name)} \u203a ` : ""}<strong>${esc(rec.workspace.name)}</strong>${rec.lakehouse ? ` \u203a ${esc(rec.lakehouse.name)}` : ""} ${confPill(rec.confidence)}</div><div class="why">${esc(reason)}${apply ? "" : " This is only a hint; nothing is applied from a Low suggestion."}</div></div></div>`
+            : `<div class="slls-p2f-rec none"><div class="why">No suggestion yet: nothing in Fabric resembles this source. Browse for a destination or plan a new one.</div></div>`;
+        const confirm = apply && big ? `<label class="slls-p2f-check"><input type="checkbox" data-wl-confirm ${s.wlConfirm === r.id ? "checked" : ""}><span>I understand this sets ${esc(num(r.count))} items at once</span></label>` : "";
+        const btn = apply ? `<button class="slls-p2f-btn primary" data-wl-dest-use="${esc(r.gid)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>Apply to ${esc(num(r.count))}</button>` : "";
+        const accts = (r.accounts || []).slice(0, 5).map((a) => `<li>${esc(a.name)} <span class="slls-p2f-muted">${esc(num(a.items))}</span></li>`).join("");
+        return `<h2>Where should ${esc(r.label)} land in Fabric?</h2><div class="slls-p2f-muted">${esc(r.kind_label)} \u00b7 ${esc(num(r.count))} item(s)</div>${recBox}${confirm}
+            <div class="slls-p2f-wl-actions">${btn}<button class="slls-p2f-btn ${apply ? "" : "primary"}" data-dest-choose="${esc(r.gid)}" data-label="${esc(r.label)}" data-family="${esc(r.family)}" data-wl-keep>Browse\u2026</button><button class="slls-p2f-btn" data-dest-choose="${esc(r.gid)}" data-label="${esc(r.label)}" data-family="${esc(r.family)}" data-wl-keep data-create-first>Create new (planned)</button><button class="slls-p2f-btn" data-wl-later>Decide later</button></div>
+            <div class="slls-p2f-wl-sub"><h4>What this changes</h4>${esc(num(r.count))} item(s) from ${esc(r.label)} land here. Each inherits it unless a rule or its own decision says otherwise.${accts ? `<ul style="margin:6px 0 0 18px;padding:0">${accts}</ul>${(r.accounts_total || 0) > 5 ? `<div class="slls-p2f-muted">and ${esc(num(r.accounts_total - 5))} more accounts, see Where it goes.</div>` : ""}` : ""}</div>`;
+    }
+    function wlGroupCard(r) {
+        const ds = r.decisions || [];
+        const d = ds.find((x) => x.aspect === s.wlAspect) || ds[0];
+        const rec = wlConnRec(r, d);
+        const scope = { group: r.group, sub: r.sub, count: r.ops, digest: r.digest };
+        const key = JSON.stringify({ group: r.group, sub: r.sub, count: r.ops, digest: r.digest });
+        const kind = kindText(r.kind);
+        const aspectPick = ds.length > 1 ? `<select class="slls-p2f-input" style="width:auto" data-wl-aspect aria-label="What to decide">${ds.map((x) => option(x.aspect, x.label, d.aspect)).join("")}</select>` : "";
+        let field = "";
+        if (d) {
+            field = d.options
+                ? `<select class="slls-p2f-input" data-group-value aria-label="${esc(d.label)}"><option value="">Choose\u2026</option>${d.options.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("")}</select>`
+                : `<input class="slls-p2f-input" data-group-value placeholder="${esc(d.label)}" aria-label="${esc(d.label)}" ${d.aspect === "connection" ? 'list="slls-p2f-connections"' : ""} style="min-width:18em">${d.aspect === "connection" ? ` <button class="slls-p2f-link" data-load-connections>List my connections</button>` : ""}`;
+        }
+        const recBox = rec ? `<div class="slls-p2f-rec" data-testid="wl-rec"><div style="flex:1"><div class="slls-p2f-muted">Recommended</div><div class="slls-p2f-path"><strong>${esc(rec.text)}</strong> ${confPill(rec.confidence)}</div><div class="why">${esc(rec.reason)}</div></div></div>` : "";
+        const big = r.ops > 500;
+        const applyRec = rec && d ? `<button class="slls-p2f-btn primary" data-wl-apply data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" data-rec="${esc(rec.value)}" data-scope="${esc(key)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>Apply to ${esc(num(r.count))}</button>` : "";
+        const apply = d ? `<button class="slls-p2f-btn ${rec ? "" : "primary"}" data-wl-apply data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" data-scope="${esc(key)}" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>${rec ? "Apply my choice" : `Apply to ${esc(num(r.count))}`}</button>` : "";
+        const confirm = big ? `<label class="slls-p2f-check"><input type="checkbox" data-wl-confirm ${s.wlConfirm === r.id ? "checked" : ""}><span>I understand this changes ${esc(num(r.count))} items at once</span></label>` : "";
+        const excl = s.wlExcl ? `<div class="slls-p2f-wl-actions"><input class="slls-p2f-input" data-wl-excl-reason placeholder="Why is this excluded?" aria-label="Reason to exclude" style="min-width:16em"><button class="slls-p2f-btn" data-wl-exclude="${esc(key)}" ${busyAttr()}>Exclude ${esc(num(r.count))}</button></div>` : "";
+        return `<div data-group-form="${esc(key)}"><h2>${esc(kind)}: ${esc(r.label)}</h2><div class="slls-p2f-muted">${esc(r.reason || "")}${r.reason ? " \u00b7 " : ""}${esc(num(r.count))} item(s)${r.critical ? " \u00b7 critical" : ""}</div>${recBox}
+            ${d ? `<div class="slls-p2f-wl-sub"><h4>${rec ? "Or choose yourself" : esc(d.label)}</h4><div class="slls-p2f-row">${aspectPick}${field}</div></div>` : `<div class="slls-p2f-rec none"><div class="why">Nothing can be decided here. Review the items.</div></div>`}${confirm}
+            <div class="slls-p2f-wl-actions">${applyRec}${apply}<button class="slls-p2f-btn" data-wl-later>Decide later</button><button class="slls-p2f-btn" data-wl-excl-open aria-expanded="${!!s.wlExcl}">Exclude\u2026</button></div>${excl}
+            <details class="slls-p2f-inline"><summary>Make this a rule\u2026</summary><div class="slls-p2f-row" style="margin-top:6px"><input class="slls-p2f-input" data-rule-name placeholder="Rule name" aria-label="Rule name">${d ? `<button class="slls-p2f-btn" data-rule-preview="${esc(JSON.stringify(scope))}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" ${busyAttr()}>Preview the rule</button>` : ""}</div><div class="slls-p2f-muted">A rule also covers matching operations that appear later; one with its own decision keeps it.</div></details>
+            <details class="slls-p2f-inline"><summary>Review the items</summary><div class="slls-p2f-row" style="margin-top:6px"><button class="slls-p2f-btn" data-wl-items="${esc(JSON.stringify({ queue: "needs", sub: r.sub, sub_label: r.label }))}">Open ${esc(num(r.count))} item(s) in All items</button></div></details></div>
+            ${wlLands(r)}`;
+    }
+    function worklistHtml(dv) {
+        const { rows, at, row } = wlCurrent();
+        const w = wlData();
+        if (!row) {
+            const t = destView().totals || {};
+            return `<div class="slls-p2f-card" data-testid="wl-empty">${K.empty("check", "No decisions waiting", w.items ? "Every item has the decisions it needs. Review and approve is next." : "Build a plan to see the decisions it needs.")}</div>`;
+        }
+        const confirm = s.confirm ? banner("", I.alert, `${esc(s.confirm.text)} <button class="slls-p2f-btn primary" data-confirm ${busyAttr()}>Confirm</button> <button class="slls-p2f-btn" data-confirm-cancel>Cancel</button>`) : "";
+        const eyebrow = `<div class="slls-p2f-wl-eyebrow">${esc(row.stage)} \u00b7 decision ${esc(num(at + 1))} of ${esc(num(w.rows_total || rows.length))}${s.wlSkip && s.wlSkip[row.id] ? " \u00b7 postponed" : ""}</div>`;
+        const body = row.type === "dest" ? wlDestCard(row, at, rows.length) : wlGroupCard(row);
+        const side = s.side ? (detailHtml() || `<aside class="slls-p2f-detail slls-p2f-detail-empty" aria-label="Operation details">${K.empty("inbox", "Details", "Open an item from All items to see its details, comments and agent suggestions here.")}</aside>`) : "";
+        return `<div class="slls-p2f-wl ${side ? "with-side" : ""}">${wlRail(rows, at)}<div class="slls-p2f-card slls-p2f-wl-card" data-testid="wl-card">${confirm}${eyebrow}${body}</div>${side}</div>${pickerHtml()}`;
+    }
+    function viewsCard(dv) {
+        const views = (dv.views || []).map((v) => `<div class="slls-p2f-row"><button class="slls-p2f-queue" style="flex:1" data-view-open="${esc(v.id)}" title="Saved by ${esc(v.by)}">${esc(v.name)}</button><button class="slls-p2f-caret" data-view-delete="${esc(v.id)}" aria-label="Delete the view ${esc(v.name)}" title="Delete">\u00d7</button></div>`).join("");
+        return card(I.workflow, "Saved views", `<p class="slls-p2f-hint">A saved view remembers the filters of All items. Opening one takes you there.</p>${views || '<div class="slls-p2f-muted">None yet.</div>'}<div class="slls-p2f-row" style="padding:4px 0"><input class="slls-p2f-input" data-view-name placeholder="Name this view" aria-label="View name" value="${esc(s.viewName || "")}"><button class="slls-p2f-btn" data-view-save ${busyAttr()}>Save the current filters</button></div>`);
+    }
+    function wlAdvance() { s.wlConfirm = null; s.wlExcl = false; }
     function drawDecide() {
         const box = pane("decide");
         if (needPlan(box)) return;
         const dv = decideView();
+        s.where = dtab() === "where";
+        const conns0 = `<datalist id="slls-p2f-connections">${(model.get("connections") || []).map((c) => `<option value="${esc(c.id)}" label="${esc(`${c.name || ""} (${c.type || ""})`)}">`).join("")}</datalist><datalist id="slls-p2f-until">${(((dv.facets || {}).wave || []).filter(([v]) => v && v !== "__none")).map(([v]) => `<option value="${esc(v)}">`).join("")}</datalist>`;
+        if (dtab() === "worklist") { box.innerHTML = conns0 + heroHtml(dv) + subtabsHtml(dv) + worklistHtml(dv); return; }
+        if (dtab() === "where") { box.innerHTML = conns0 + heroHtml(dv) + subtabsHtml(dv) + whereHtml(); return; }
+        if (dtab() === "rules") { box.innerHTML = conns0 + heroHtml(dv) + subtabsHtml(dv) + (rulesHtml(dv) || "") + ((dv.rules || []).length || dv.rule_preview ? "" : card(I.workflow, "Rules", `<p class="slls-p2f-hint">A rule records one decision for every operation that matches, now and later. Make one from a decision in the Worklist.</p>`)) + viewsCard(dv); return; }
         const dp = Object.assign({}, dv.params || {}, s.pendingScope || {});
         const q = dp.rule && !dp.queue ? "" : dp.queue || "needs";
         let main;
@@ -1007,11 +1156,10 @@ function render({ model, el }) {
             const confirm = s.confirm ? banner("", I.alert, `${esc(s.confirm.text)} <button class="slls-p2f-btn primary" data-confirm ${busyAttr()}>Confirm</button> <button class="slls-p2f-btn" data-confirm-cancel>Cancel</button>`) : "";
             main = confirm + rulesHtml(dv) + bulkBar() + facetBar(dv) + groupsHtml();
         }
-        const grouped = !s.where && q !== "suggestions" && q !== "matching";
-        const detail = s.where ? "" : (detailHtml() || (grouped ? `<aside class="slls-p2f-detail slls-p2f-detail-empty" aria-label="Operation details">${K.empty("inbox", "Select an operation", "Expand a group and pick an operation to see what changes, why, and what you can do. Use j / k to move between operations.")}</aside>` : ""));
+        const detail = detailHtml();
         const waves = ((dv.facets || {}).wave || []).filter(([v]) => v && v !== "__none");
         const conns = `<datalist id="slls-p2f-until">${waves.map(([v]) => `<option value="${esc(v)}">`).join("")}</datalist><datalist id="slls-p2f-connections">${(model.get("connections") || []).map((c) => `<option value="${esc(c.id)}" label="${esc(`${c.name || ""} (${c.type || ""})`)}">`).join("")}</datalist>`;
-        box.innerHTML = conns + heroHtml(dv) + `<div class="slls-p2f-decide ${detail ? "with-detail" : ""}">${decideRail(dv.queues || {}, q)}<div class="slls-p2f-decide-main">${main}</div>${detail}</div>`;
+        box.innerHTML = conns + heroHtml(dv) + subtabsHtml(dv) + `<div class="slls-p2f-decide ${detail ? "with-detail" : ""}">${decideRail(dv.queues || {}, q)}<div class="slls-p2f-decide-main">${main}</div>${detail}</div>`;
     }
     function drawExecute() {
         const box = pane("execute");
@@ -1422,7 +1570,7 @@ function render({ model, el }) {
         ]));
     }
     function showSheet() {
-        K.sheet([["Ctrl+K", "Command palette"], ["j / k", "Next / previous row"], ["a / r", "Accept / reject the focused suggestion"], ["/", "Focus search"], ["?", "This cheat sheet"], ["Esc", "Close dialogs"]], "Keyboard shortcuts");
+        K.sheet([["Ctrl+K", "Command palette"], ["j / k", "Next / previous decision (Worklist) or row"], ["a / r", "Accept / reject the focused suggestion"], ["/", "Focus search"], ["?", "This cheat sheet"], ["Esc", "Close dialogs"]], "Keyboard shortcuts");
     }
     function startTour(force) {
         K.tour([
@@ -1450,6 +1598,7 @@ function render({ model, el }) {
             return true;
         }
         const rows = Array.from(root.querySelectorAll(".slls-p2f-pane.active [data-detail], .active [data-detail]"));
+        if ((k === "j" || k === "k") && s.tab === "decide" && dtab() === "worklist" && !s.pickGid) { wlMove(k === "j" ? 1 : -1); return true; }
         if ((k === "j" || k === "k") && rows.length) {
             const at = rows.indexOf(document.activeElement);
             rows[Math.max(0, Math.min(rows.length - 1, at + (k === "j" ? 1 : -1)))].focus();
@@ -1503,7 +1652,7 @@ function render({ model, el }) {
             s.tab = homeGo.dataset.homeGo; model.set("tab", s.tab); model.save_changes();
             const exact = homeGo.dataset.homeReason ? { reason: homeGo.dataset.homeReason, reason_label: homeGo.dataset.homeLabel || "", query: "" } : {};
             s.pendingScope = homeGo.dataset.homeReason ? Object.assign({ queue: homeGo.dataset.homeQueue }, exact) : null;
-            if (homeGo.dataset.homeQueue) { s.pick = {}; s.allSel = null; dispatch("view", Object.assign({ view: "groups", queue: homeGo.dataset.homeQueue }, homeGo.dataset.homeKind ? { kind: homeGo.dataset.homeKind } : {}, exact)); }
+            if (homeGo.dataset.homeQueue) { s.dtab = "all"; s.pick = {}; s.allSel = null; dispatch("view", Object.assign({ view: "groups", queue: homeGo.dataset.homeQueue }, homeGo.dataset.homeKind ? { kind: homeGo.dataset.homeKind } : {}, exact)); }
             if (s.tab === "inventory") dispatch("explore", { path: [] });
             draw();
             return;
@@ -1561,7 +1710,74 @@ function render({ model, el }) {
             dispatch("view", Object.assign({ view: "groups", [k]: "", [`${k}_label`]: "" }, k === "sub" && !p.sub ? { source: "" } : {}, k === "rule" ? { queue: "needs" } : {}));
             return;
         }
-        if (event.target.closest("[data-where-open]")) { s.where = true; s.pickGid = null; dispatch("dest_view", { offset: 0, query: "", status: "" }); drawDecide(); return; }
+        if (event.target.closest("[data-where-open]")) { s.dtab = "where"; s.where = true; s.pickGid = null; dispatch("dest_view", { offset: 0, query: "", status: "" }); drawDecide(); return; }
+        const dtabBtn = event.target.closest("[data-dtab], [data-dtab-go]");
+        if (dtabBtn) {
+            const k = dtabBtn.dataset.dtab || dtabBtn.dataset.dtabGo;
+            s.dtab = k; s.pickGid = null; s.confirm = null;
+            if (k === "where") { s.where = true; dispatch("dest_view", { offset: 0, query: "", status: "" }); }
+            else if (k === "all") { s.where = false; dispatch("view", { view: "groups", queue: (decideView().params || {}).queue || "needs" }); }
+            drawDecide();
+            return;
+        }
+        if (event.target.closest("[data-side-toggle]")) { s.side = !s.side; drawDecide(); return; }
+        const wlPick = event.target.closest("[data-wl-pick]");
+        if (wlPick) { s.wlId = wlPick.dataset.wlPick; s.wlIdx = Number(wlPick.dataset.i) || 0; s.wlExcl = false; s.wlConfirm = null; drawDecide(); return; }
+        const whereExp = event.target.closest("[data-where-expand]");
+        if (whereExp) { s.whereOpen = s.whereOpen || {}; s.whereOpen[whereExp.dataset.whereExpand] = !s.whereOpen[whereExp.dataset.whereExpand]; drawDecide(); return; }
+        if (event.target.closest("[data-wl-later]")) {
+            const cur = wlCurrent().row;
+            if (!cur) return;
+            if (cur.type === "dest") { s.wlSkip = s.wlSkip || {}; s.wlSkip[cur.id] = true; wlMove(1); return; }
+            const payload = bulkPayload("defer", allSel({ wl: true, group: cur.group, sub: cur.sub, count: cur.ops, digest: cur.digest }));
+            dispatch("bulk", payload); toastReview(payload); wlAdvance();
+            return;
+        }
+        const wlConf = event.target.closest("[data-wl-confirm]");
+        if (wlConf) { s.wlConfirm = wlConf.checked ? (wlCurrent().row || {}).id : null; drawDecide(); return; }
+        if (event.target.closest("[data-wl-excl-open]")) { s.wlExcl = !s.wlExcl; drawDecide(); const i = root.querySelector("[data-wl-excl-reason]"); if (i) i.focus(); return; }
+        const wlExcl = event.target.closest("[data-wl-exclude]");
+        if (wlExcl) {
+            const reason = ((root.querySelector("[data-wl-excl-reason]") || {}).value || "").trim();
+            if (!reason) { K.toast("Say why this is excluded."); return; }
+            const cur = wlCurrent().row;
+            const payload = bulkPayload("exclude", allSel({ wl: true, group: cur.group, sub: cur.sub, count: cur.ops, digest: cur.digest }), { reason });
+            dispatch("bulk", payload); toastReview(payload); wlAdvance();
+            return;
+        }
+        const wlItems = event.target.closest("[data-wl-items]");
+        if (wlItems) {
+            const p = JSON.parse(wlItems.dataset.wlItems);
+            s.dtab = "all"; s.where = false; s.pick = {}; s.allSel = null;
+            dispatch("view", Object.assign({ view: "groups" }, p));
+            drawDecide();
+            return;
+        }
+        const wlDest = event.target.closest("[data-wl-dest-use]");
+        if (wlDest) {
+            const cur = wlCurrent().row;
+            if (cur && cur.rec && cur.rec.confidence !== "low") {
+                const gid = cur.gid;
+                dispatch("dest_set", { gid, value: recToValue(cur.rec) });
+                K.toast(`${cur.label} will land in ${cur.rec.workspace.name}.`, { undo: () => dispatch("dest_set", { gid, value: null }), hold: () => !!model.get("busy") || !!s.pending });
+                wlAdvance();
+            }
+            return;
+        }
+        const wlApply = event.target.closest("[data-wl-apply]");
+        if (wlApply) {
+            const form = wlApply.closest("[data-group-form]");
+            const scope = JSON.parse(wlApply.dataset.scope);
+            const typed = ((form && form.querySelector("[data-group-value]")) || {}).value;
+            const value = wlApply.dataset.rec !== undefined ? wlApply.dataset.rec : (typed || "").trim();
+            if (!value) { K.toast("Choose or type an answer first."); return; }
+            const extra = { intent: wlApply.dataset.intent, aspect: wlApply.dataset.aspect, value };
+            const payload = bulkPayload("set", allSel(Object.assign({ wl: true }, scope)), extra);
+            dispatch("bulk", payload);
+            K.toast(`Applied to ${num(scope.count)} operation(s).`, { undo: () => dispatch("bulk", bulkPayload("unset", { undo_key: payload.undo_key }, { intent: extra.intent, aspect: extra.aspect })), hold: () => !!model.get("busy") || !!s.pending });
+            wlAdvance();
+            return;
+        }
         const dUse = event.target.closest("[data-dest-use]");
         if (dUse) {
             const row = (destView().rows || []).find((r) => r.gid === dUse.dataset.destUse);
@@ -1573,7 +1789,7 @@ function render({ model, el }) {
         const dChoose = event.target.closest("[data-dest-choose]");
         if (dChoose) {
             s.pickGid = dChoose.dataset.destChoose; s.pickLabel = dChoose.dataset.label; s.pickFamily = dChoose.dataset.family;
-            s.pickState = { query: "", domain: null }; s.createForm = null;
+            s.pickState = { query: "", domain: null }; s.createForm = dChoose.dataset.createFirst !== undefined ? { name: "", capacity: "", domain: "", lakehouse: "" } : null;
             pickRequest();
             drawDecide();
             return;
@@ -1640,7 +1856,7 @@ function render({ model, el }) {
             return;
         }
         const queueBtn = event.target.closest("[data-queue]");
-        if (queueBtn) { s.where = false; s.pickGid = null; s.pick = {}; s.allSel = null; s.confirm = null; s.groupForm = null; s.expanded = null; dispatch("view", { view: "groups", queue: queueBtn.dataset.queue }); return; }
+        if (queueBtn) { s.dtab = "all"; s.where = false; s.pickGid = null; s.pick = {}; s.allSel = null; s.confirm = null; s.groupForm = null; s.expanded = null; dispatch("view", { view: "groups", queue: queueBtn.dataset.queue }); return; }
         const chip = event.target.closest("[data-chip]");
         if (chip) { const p = decideView().params || {}; s.allSel = null; dispatch("view", { view: "groups", [chip.dataset.chip]: !p[chip.dataset.chip] }); return; }
         const gToggle = event.target.closest("[data-group-toggle]");
@@ -1852,6 +2068,7 @@ function render({ model, el }) {
         if (event.target.matches("[data-pick-newlh]")) { s.pickState = s.pickState || {}; s.pickState.newLakehouse = event.target.value; s.pickState.item = null; }
     });
     root.addEventListener("change", (event) => {
+        if (event.target.matches("[data-wl-aspect]")) { s.wlAspect = event.target.value; drawDecide(); return; }
         if (event.target.matches("[data-dest-search]")) { dispatch("dest_view", { offset: 0, query: event.target.value.trim() }); return; }
         if (event.target.matches("[data-dest-status]")) { dispatch("dest_view", { offset: 0, status: event.target.value }); return; }
         if (event.target.matches("[data-pick-search]")) { pickRequest({ state: { query: event.target.value.trim() } }); return; }
@@ -2089,6 +2306,8 @@ _OP_FIELDS = (
     "edit_value",
     "wave",
     "destination_group",
+    "destination_account",
+    "destination_group_label",
     "destination_source",
 )
 
@@ -2937,8 +3156,13 @@ class MigrationController(DestinationsMixin):
         )
         # The meter's denominator is the most decisions that were ever open.
         self._decide_total = max(getattr(self, "_decide_total", 0), left)
+        try:
+            worklist = self._worklist()
+        except Exception:
+            worklist = {"left": 0, "rows": [], "rows_total": 0, "stages": []}
         self.widget.decide = {
             "total": self._decide_total,
+            "worklist": worklist,
             "queues": queues.queue_counts(
                 self.rows,
                 len(self._lists.get("suggestions") or []),
@@ -2989,11 +3213,21 @@ class MigrationController(DestinationsMixin):
             return [r for r in self.rows if r["op_id"] in wanted]
         if isinstance(selection.get("all"), dict):
             scope = selection["all"]
-            rows = queues.in_group(
-                queues.matching(self.rows, self._view_params["groups"]),
-                scope.get("group") or None,
-                scope.get("sub") or None,
-            )
+            if scope.get("wl"):
+                # A Worklist decision: its own open operations, whatever the list shows.
+                rows = [
+                    r
+                    for r in queues.in_group(
+                        self.rows, scope.get("group") or None, scope.get("sub") or None
+                    )
+                    if r["queue"] == "needs" and r.get("status") == "needs_decision"
+                ]
+            else:
+                rows = queues.in_group(
+                    queues.matching(self.rows, self._view_params["groups"]),
+                    scope.get("group") or None,
+                    scope.get("sub") or None,
+                )
             expected = scope.get("count")
             if (
                 expected is None
@@ -3067,6 +3301,16 @@ class MigrationController(DestinationsMixin):
                 }
                 for r in rows
             ]
+        if op == "unset":
+            return [
+                {
+                    "intent": data.get("intent"),
+                    "op_id": r["op_id"],
+                    "aspect": data.get("aspect"),
+                    "value": None,
+                }
+                for r in rows
+            ]
         return None
 
     def bulk(self, data: Dict[str, Any]) -> None:
@@ -3108,7 +3352,9 @@ class MigrationController(DestinationsMixin):
         except ProposalError as exc:
             self._status(f"Nothing was recorded: {exc}", "error")
             return
-        if data.get("undo_key") and data.get("op") in self._BULK_REVIEW:
+        if data.get("undo_key") and (
+            data.get("op") in self._BULK_REVIEW or data.get("op") == "set"
+        ):
             # What Undo reopens, kept for the last few changes of this session.
             self._undo_sets[str(data["undo_key"])] = [
                 i["op_id"] for n, i in enumerate(intents) if n not in skipped

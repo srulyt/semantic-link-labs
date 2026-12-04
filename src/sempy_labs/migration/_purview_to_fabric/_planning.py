@@ -376,6 +376,7 @@ class Planner:
             for a in canonical_assets(self.objects, self.relationships)
         }
         self.ops: List[Dict[str, Any]] = []
+        self._collection_names: Optional[Dict[str, str]] = None
         self.deferred: Dict[str, Dict[str, Any]] = {}
         # For incremental re-planning (_incremental.py): each operation's 'included'
         # before its include decision applied, the operations whose 'included' other
@@ -392,6 +393,20 @@ class Planner:
             self.chains.setdefault(base, []).append((generation, task))
         for chain in self.chains.values():
             chain.sort(key=lambda entry: entry[0])
+
+    def collection_name(self, collection_id: Optional[str]) -> Optional[str]:
+        """The Purview collection's display name (its id when it was not read)."""
+
+        if not collection_id:
+            return None
+        if self._collection_names is None:
+            self._collection_names = {
+                str(o.get("source_id")): (o.get("payload") or {}).get("friendlyName")
+                or o.get("name")
+                for o in self.objects
+                if o.get("object_type") == "collection"
+            }
+        return self._collection_names.get(collection_id) or collection_id
 
     def _latest_task(self, base: str) -> Optional[Dict[str, Any]]:
         chain = self.chains.get(base)

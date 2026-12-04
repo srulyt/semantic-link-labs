@@ -80,9 +80,10 @@ class PlanContext:
         for op in self.ops.values():
             self.source_keys.update(op.get("source_keys") or [])
         self.dest_groups = {
-            op["destination_group"]
+            g
             for op in self.ops.values()
-            if op.get("destination_group")
+            for g in (op.get("destination_group"), op.get("destination_account"))
+            if g
         }
         self._people: Optional[List[Dict[str, Any]]] = None
         self._decisions: Any = None

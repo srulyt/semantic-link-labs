@@ -72,20 +72,55 @@ def group_id(fam: str, source: Optional[str], account: Optional[str]) -> str:
     return f"{fam}|{source or 'Other'}|{account or '-'}"
 
 
+def parent_id(fam: str, source: Optional[str], collection: Optional[str]) -> str:
+    """A Purview source group: a collection and one kind of source, e.g.
+    ``shortcut|@p2f-lab-scale|ADLS Gen2``. Its accounts are the exceptions below it."""
+
+    return f"{fam}|@{collection or '-'}|{source or 'Other'}"
+
+
+def is_parent(gid: str) -> bool:
+    return gid.split("|")[1:2] != [] and gid.split("|")[1].startswith("@")
+
+
+def collection_of(gid: str) -> Optional[str]:
+    parts = gid.split("|")
+    if len(parts) > 1 and parts[1].startswith("@") and parts[1] != "@-":
+        return parts[1][1:]
+    return None
+
+
 def subject(gid: str) -> str:
     return SUBJECT_PREFIX + gid
 
 
-def op_group(op: Dict[str, Any], asset: Optional[Dict[str, Any]]) -> Optional[str]:
-    """The source group of a landing operation (``asset`` is its canonical asset)."""
+def op_groups(
+    op: Dict[str, Any], asset: Optional[Dict[str, Any]]
+) -> Tuple[Optional[str], Optional[str]]:
+    """``(source group, account)`` of a landing operation (``asset`` is its canonical
+    asset): the group is the Purview collection and source; the account is an exception
+    key below it."""
 
     from sempy_labs.migration._purview_to_fabric._queues import host_of
 
     fam = family(op.get("kind"))
     if fam is None:
-        return None
+        return None, None
     asset = asset or {}
-    return group_id(fam, asset.get("source"), host_of(asset.get("qualified_name")))
+    from sempy_labs.migration._purview_to_fabric._coverage import source_for_type
+
+    source = asset.get("source") or source_for_type(
+        asset.get("source_type"), asset.get("qualified_name")
+    )
+    collection = (asset.get("payload") or {}).get("collectionId")
+    return (
+        parent_id(fam, source, collection),
+        group_id(fam, source, host_of(asset.get("qualified_name"))),
+    )
+
+
+def op_group(op: Dict[str, Any], asset: Optional[Dict[str, Any]]) -> Optional[str]:
+    return op_groups(op, asset)[0]
 
 
 def tokens(name: Optional[str]) -> Tuple[List[str], Optional[str]]:

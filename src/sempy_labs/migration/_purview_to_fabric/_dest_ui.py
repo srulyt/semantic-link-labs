@@ -15,6 +15,7 @@ from sempy_labs.migration._purview_to_fabric import _destinations as destination
 GROUP_PAGE = 25
 PICK_PAGE = 40
 ITEM_PAGE = 40
+WORKLIST_CAP = 150
 # Primary operations that stand for one item landing in Fabric.
 _PRIMARY = {
     "shortcut": ("create_shortcut", "reuse_shortcut"),
@@ -111,29 +112,54 @@ class DestinationsMixin:
             gid = row.get("destination_group") or destinations.group_id(
                 fam, row.get("source"), row.get("account")
             )
-            _, gsource, gaccount = (gid.split("|") + ["", ""])[:3]
+            parts = gid.split("|")
+            gsource = parts[2] if len(parts) > 2 else ""
             g = groups.get(gid)
             if g is None:
+                label = row.get("destination_group_label") or (
+                    f"{row.get('source') or 'Other'} \u00b7 {row.get('account') or 'unknown account'}"
+                )
                 g = groups[gid] = {
                     "gid": gid,
                     "family": fam,
                     "source": gsource,
-                    "account": gaccount,
-                    "label": f"{gsource} \u00b7 {gaccount if gaccount != '-' else 'unknown account'}",
+                    "account": "",
+                    "collection": label.rsplit(" \u00b7 ", 1)[0],
+                    "label": label,
                     "kind_label": _family_label(fam),
                     "items": 0,
                     "open": 0,
                     "entry": None,
+                    "accounts": {},
                 }
             if row.get("queue") == "hidden":
                 continue
             g["items"] += 1
-            if row.get("status") == "needs_decision":
+            needs = row.get("status") == "needs_decision"
+            if needs:
                 g["open"] += 1
+            acct = row.get("destination_account")
+            if acct:
+                a = g["accounts"].setdefault(
+                    acct,
+                    {
+                        "gid": acct,
+                        "name": acct.split("|")[2] if acct.count("|") > 1 else acct,
+                        "items": 0,
+                        "open": 0,
+                    },
+                )
+                a["items"] += 1
+                a["open"] += needs
         for gid, g in groups.items():
             value = destinations.entry(decisions, gid) if decisions else None
             g["entry"] = destinations.summarize(value) if value else None
             g["value"] = value
+            accounts = sorted(g["accounts"].values(), key=lambda a: -a["items"])
+            for a in accounts:
+                own = destinations.entry(decisions, a["gid"]) if decisions else None
+                a["entry"] = destinations.summarize(own) if own else None
+            g["accounts"] = accounts
         return list(groups.values())
 
     def _dest_status(self, g: Dict[str, Any]) -> str:
@@ -143,7 +169,7 @@ class DestinationsMixin:
         return "incomplete" if needs_lakehouse else "assigned"
 
     def _recommendation(self, g: Dict[str, Any]) -> Dict[str, Any]:
-        hints = [h for h in (g.get("account"), g.get("source")) if h]
+        hints = [h for h in (g.get("collection"), g.get("source")) if h]
         directory = self._dest_directory()
         rec = destinations.recommend(
             hints, directory["domains"], directory["workspaces"]
@@ -161,6 +187,89 @@ class DestinationsMixin:
         if g["family"] == "mirror" and rec.get("workspace"):
             rec["confidence"] = rec["workspace"]["confidence"]
         return rec
+
+    def _worklist(self) -> Dict[str, Any]:
+        """The finite list of decisions left, for the Worklist view.
+
+        A decision is one question about one source: the shared question of a group of
+        open operations (for example "choose the connection" for one storage account),
+        or where one Purview source group lands in Fabric. Progress counts items, not
+        decisions, and is recomputed from the current rows each time."""
+
+        from sempy_labs.migration._purview_to_fabric import _queues as queues
+
+        units = queues.worklist(self.rows)
+        prog = queues.progress(self.rows)
+        groups = self._dest_groups() if self.session is not None else []
+        by_gid = {}
+        for g in groups:
+            g["status"] = self._dest_status(g)
+            by_gid[g["gid"]] = g
+        rows: List[Dict[str, Any]] = []
+        for g in groups:
+            if g["status"] == "assigned":
+                continue
+            try:
+                rec = self._rec_view(self._recommendation(g))
+            except Exception:
+                rec = None
+            rows.append(
+                {
+                    "id": f"dest.{g['gid']}",
+                    "type": "dest",
+                    "stage": "Where it goes",
+                    "label": g["label"],
+                    "gid": g["gid"],
+                    "family": g["family"],
+                    "kind_label": g["kind_label"],
+                    "count": g["open"] or g["items"],
+                    "status": g["status"],
+                    "rec": rec,
+                    "entry": g["entry"],
+                    "accounts": [
+                        {"name": a["name"], "items": a["items"]}
+                        for a in g["accounts"][:8]
+                    ],
+                    "accounts_total": len(g["accounts"]),
+                }
+            )
+        for u in units:
+            g = by_gid.get(u.get("destination_group") or "")
+            rows.append(
+                dict(
+                    u,
+                    type="group",
+                    lands=(
+                        {
+                            "gid": g["gid"],
+                            "label": g["label"],
+                            "family": g["family"],
+                            "entry": g["entry"],
+                            "status": g["status"],
+                        }
+                        if g
+                        else None
+                    ),
+                )
+            )
+        order = {s: i for i, s in enumerate(queues.STAGES)}
+        rows.sort(key=lambda r: (order.get(r["stage"], 99), -r["count"], r["label"]))
+        counts = sorted((r["count"] for r in rows), reverse=True)
+        covered = sum(counts)
+        stages: Dict[str, int] = {}
+        for r in rows:
+            stages[r["stage"]] = stages.get(r["stage"], 0) + 1
+        return {
+            "left": len(rows),
+            "covered": covered,
+            "top25": round(100 * sum(counts[:25]) / covered) if covered else 0,
+            "items": prog["items"],
+            "items_open": prog["open"],
+            "items_resolved": prog["resolved"],
+            "stages": [[s, stages[s]] for s in queues.STAGES if s in stages],
+            "rows": rows[:WORKLIST_CAP],
+            "rows_total": len(rows),
+        }
 
     def _publish_destinations(self) -> None:
         """Publish totals and one page of the destination map."""
@@ -222,8 +331,11 @@ class DestinationsMixin:
                     "open",
                     "entry",
                     "status",
+                    "accounts",
                 )
             }
+            row["accounts_total"] = len(g["accounts"])
+            row["accounts"] = g["accounts"][:12]
             if g["status"] != "assigned" and params.get("active"):
                 try:
                     rec = self._recommendation(g)

@@ -19,6 +19,7 @@ const live = require("./live.js");
   out(!$(".ui-tour"), "#1 Esc closes the tour");
   await click($("[data-palette]")); await click([...doc.querySelectorAll(".ui-pal-list li")].find((li) => /quick tour/.test(li.textContent)));
   await click($('[data-tab="decide"]'));
+  await click($('[data-dtab="all"]'));
   out(!$(".ui-tour"), "#1 switching tabs closes the tour");
   // 2. "/" focuses the Decide search box and is not typed.
   await click($(".slls-p2f-rail .slls-p2f-railhead") || plain());
@@ -163,9 +164,23 @@ const live = require("./live.js");
   Date.now = realNow;
   // Decide redesign: the hero, the destination map, the picker and the planned create.
   await click($('[data-tab="decide"]'));
-  if ($('[data-queue="needs"]')) await click($('[data-queue="needs"]'));
   out(!!$('[data-testid="decisions-left"]') && /\d/.test($('[data-testid="decisions-left"]').textContent), "Decide shows the decisions-left hero");
-  const whereBtn = $('[data-testid="queue-where"]');
+  await click($('[data-dtab="worklist"]'));
+  out(!!$('[data-testid="wl-rail"]') && !!$('[data-testid="wl-card"]'), "the Worklist is a rail of decisions plus one card");
+  const outside = [...doc.querySelectorAll(".slls-p2f-pane.active button, .slls-p2f-pane.active select, .slls-p2f-pane.active input, .slls-p2f-pane.active summary")].filter((e) => !e.closest('[data-testid="wl-card"]') && !e.closest(".slls-p2f-wl-rail")).length;
+  out(outside <= 6, "the Worklist has at most 6 controls outside the card (" + outside + ")");
+  const railTab = [...doc.querySelectorAll(".slls-p2f-wl-row")].filter((b) => b.tabIndex === 0).length;
+  out(railTab <= 1, "the rail is one tab stop");
+  const first = $('[data-wl-pick][aria-current="true"]');
+  if ($('[data-wl-pick]:not([aria-current="true"])')) {
+    await key(first || doc.body, "j");
+    out(!!$('[data-wl-pick][aria-current="true"]') && $('[data-wl-pick][aria-current="true"]') !== first, "j moves to the next decision");
+  }
+  await click($('[data-dtab="all"]')); await click($('[data-queue="needs"]'));
+  out(!!$('[data-queue="needs"]') && !!$("[data-decide-search]"), "All items holds the queues and the search");
+  await click($('[data-dtab="rules"]'));
+  out(!!$("[data-view-name]") && !$('[data-testid="wl-card"]'), "Rules & views holds the saved views");
+  const whereBtn = $('[data-dtab="where"]');
   if (whereBtn) {
     await click(whereBtn);
     out(!!$('[data-testid="dest-row"]') && !!$("[data-dest-status]"), "'Where it goes' lists one row per source");
@@ -177,9 +192,9 @@ const live = require("./live.js");
     await click($("[data-pick-close]"));
     out(!$('[data-testid="dest-picker"]'), "Close dismisses the picker");
     await click($("[data-accept-preview]"));
-    out(!!$("[data-accept-apply]") || /No High-confidence/.test($(".slls-p2f-decide-main").textContent), "accepting recommendations shows a preview first");
-    await click($('[data-queue="needs"]'));
-    out(!$('[data-testid="dest-row"]'), "a queue leaves the map");
+    out(!!$("[data-accept-apply]") || /No High-confidence/.test($(".slls-p2f-decide-main, .slls-p2f-pane.active").textContent), "accepting recommendations shows a preview first");
+    await click($('[data-dtab="all"]'));
+    out(!$('[data-testid="dest-row"]'), "All items leaves the map");
   } else out(true, "no destination groups in this estate (skipped)");
   // Opening in Fabric without a Purview sign-in: a neutral choice, never a red "Blocked".
   t.apply({ connection: { purview_account: "contoso", tenant_id: "t", blocked: true, purview_sign_in_needed: true, purview_auth_failure: "notebook_identity_unsupported", message: "A Purview access token could not be obtained", source_access: { available: false, detail: "x" } } });

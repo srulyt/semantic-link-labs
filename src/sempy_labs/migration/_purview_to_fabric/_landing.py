@@ -543,9 +543,22 @@ class LandingPlanner:
             ),
             None,
         )
-        gid = destinations.op_group(op, asset)
-        op["destination_group"] = gid
-        return gid, (destinations.entry(self.p.decisions, gid) if gid else None)
+        parent, account = destinations.op_groups(op, asset)
+        op["destination_group"] = parent
+        if parent is None:
+            return None, None
+        op["destination_account"] = account
+        collection = destinations.collection_of(parent)
+        source = parent.split("|")[2]
+        op["destination_group_label"] = (
+            f"{self.p.collection_name(collection)} \u00b7 {source}"
+            if collection
+            else source
+        )
+        own = destinations.entry(self.p.decisions, account)
+        if own:
+            return account, own
+        return parent, destinations.entry(self.p.decisions, parent)
 
     def _planned(self, kind: str, gid: str, destination: Dict[str, Any], title, **f):
         """One planned create per group and kind, shared by the group's operations."""
