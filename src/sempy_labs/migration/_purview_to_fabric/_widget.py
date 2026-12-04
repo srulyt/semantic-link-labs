@@ -29,6 +29,7 @@ from sempy_labs._ui_components import (
 )
 from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric import _queues as queues
+from sempy_labs.migration._purview_to_fabric._dest_ui import DestinationsMixin
 from sempy_labs.migration._purview_to_fabric._auth import (
     device_code_token_provider,
     notebook_identity_known_to_fail,
@@ -1889,6 +1890,8 @@ _OP_FIELDS = (
     "landing",
     "edit_value",
     "wave",
+    "destination_group",
+    "destination_source",
 )
 
 
@@ -2063,6 +2066,8 @@ REPLANNING = frozenset(
         "rule_save",
         "suggestion_accept",
         "undo_plan",
+        "dest_set",
+        "dest_accept",
     }
 )
 # Bulk review changes whose operations Undo can still reopen.
@@ -2238,7 +2243,7 @@ def plan_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-class MigrationController:
+class MigrationController(DestinationsMixin):
     """Python side of the widget: turns UI actions into engine calls.
 
     Kept independent of anywidget so it can be driven by tests and by the
@@ -2737,6 +2742,13 @@ class MigrationController:
             ),
             "facets": queues.facet_counts(self.rows, params, labels),
             "params": page["params"],
+            "left": len(
+                {
+                    r.get("source_qn") or r.get("source_label") or r["op_id"]
+                    for r in self.rows
+                    if r["queue"] == "needs" and r.get("status") == "needs_decision"
+                }
+            ),
             "rows_total": len(rows),
             "rows_digest": queues.digest(rows),
             "hidden": sum(
@@ -3610,9 +3622,19 @@ class MigrationController:
             "suggestion_reject": self.suggestion_reject,
             "comment": self.comment,
             "review_seen": self.review_seen,
+            "dest_set": self.dest_set,
+            "dest_accept": self.dest_accept,
         }
         handler = handlers.get(action)
-        if action in ("view", "detail", "explore", "poll_reviews"):
+        if action in (
+            "view",
+            "detail",
+            "explore",
+            "poll_reviews",
+            "dest_view",
+            "dest_pick",
+            "dest_accept_preview",
+        ):
             # Paging, drilling down, opening details and checking for others' suggestions
             # are instant and never lock the controls.
             try:
@@ -3621,6 +3643,9 @@ class MigrationController:
                     "detail": self.detail,
                     "explore": self.explore,
                     "poll_reviews": self.poll_reviews,
+                    "dest_view": self.dest_view,
+                    "dest_pick": self.dest_pick,
+                    "dest_accept_preview": self.dest_accept_preview,
                 }[action](data)
             except Exception as exc:
                 self._status(
@@ -4002,6 +4027,7 @@ class MigrationController:
         }
         for name in ("groups", "items", "matches", "ready", "outcomes", "tasks"):
             self._publish_view(name)
+        self._publish_destinations()
         self._publish_home()
         if self._detail_op:
             self._publish_detail()
@@ -4586,6 +4612,8 @@ def _widget_class():
             run = traitlets.Int(0).tag(sync=True)
             # The browser action the notebook finished last: {seq, action, ok}.
             done = traitlets.Dict(default_value={}).tag(sync=True)
+            dest_view = traitlets.Dict(default_value={}).tag(sync=True)
+            dest_pick = traitlets.Dict(default_value={}).tag(sync=True)
 
         _WIDGET_CLASS = type(
             "_PurviewToFabricWidget",

@@ -2380,7 +2380,19 @@ class MigrationSession:
             for c in (self.preflight_result or {}).get("checks", [])
         }
         admin = checks.get("Create or update Fabric domains")
+        make_workspace = checks.get("Create Fabric workspaces")
         for op in operations:
+            if op["kind"] == "create_workspace" and (
+                make_workspace == contract.DENIED_PERMISSION
+            ):
+                op["actor_permission"] = make_workspace
+                if op["status"] == READY:
+                    op["status"] = BLOCKED
+                    op["blockers"].append(
+                        "Your identity cannot create workspaces on an assignable capacity; "
+                        "it stays available for someone who can."
+                    )
+                continue
             admin_only = op["kind"] in _ADMIN_ONLY or (
                 op["kind"] == "create_tag"
                 and (op["destination"].get("scope") or {}).get("type") == "Tenant"

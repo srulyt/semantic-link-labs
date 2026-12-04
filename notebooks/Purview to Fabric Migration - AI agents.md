@@ -145,6 +145,8 @@ The plan is cached in the session. Until this session builds one, `query` (excep
 | `proposals` | Suggested change: `proposal_id`, `change_id`, `created_at`, `author`, `via`, `agent`, `model`, `title`, `rationale`, `intent`, `op_id`, `source_key`, `aspect`, `value`, `base`, `status`, `decided_by`, `decided_at`, `decision_note` | `title`, `rationale`, `op_id`, `source_key` |
 | `comments` | Comment or review request: `comment_id`, `subject`, `kind`, `text`, `author`, `agent`, `via`, `created_at`, `resolved_by` | `text`, `subject` |
 | `events` | History event, newest first: `at`, `kind`, `actor`, `properties` | `kind`, `actor` |
+| `destinations` | Source group (shortcut or mirror source and account): `group`, `label`, `items`, `open`, `resolved_by` (counts by `operation`, `map`, `default`), `destination` (the recorded workspace, lakehouse and domain, or `null`) | `group`, `label` |
+| `worklist` | Decision still open, grouped by `kind`, `source` and `account`: `items`, `example`, `group` | `kind`, `source`, `account` |
 
 - `filters` are equalities. A list value matches any of its values, for example `{"status": ["needs_decision", "blocked"]}`, and `None` matches empty values.
 - `search` is case-insensitive.
@@ -342,6 +344,9 @@ One example per intent (the IDs come from `query`/`explain`):
 {"intent": "input", "op_id": "<op_id>", "aspect": "<input aspect from allowed.input>", "value": "<text>"}
 {"intent": "match", "source_key": "<source_key>", "value": {"workspace_id": "<candidate workspace_id>", "item_id": "<candidate item_id>"}}
 {"intent": "wave", "op_id": "<op_id>", "value": "Wave 1"}
+{"intent": "destination", "group": "<group from query('destinations')>", "value": {"workspace": {"id": "<workspace_id>", "name": "Sales"}, "lakehouse": {"id": "<lakehouse_id>", "name": "sales_lh"}, "domain": {"id": "<domain_id>", "name": "Sales"}}}
+{"intent": "destination", "group": "<group>", "value": {"workspace": {"new": {"name": "Sales-Prod", "capacity_id": "<capacity_id>", "domain_id": "<domain_id>"}}, "lakehouse": {"new": {"name": "raw"}}}}
+{"intent": "destination", "group": "<group>", "value": null}
 {"intent": "priority", "op_id": "<op_id>", "value": {"level": "high", "rationale": "Month-end close", "evidence": "Used by 40 reports", "evidence_source": "Fabric usage metrics"}}
 {"intent": "assign", "op_id": "<op_id>", "value": {"upn": "ren@contoso.com", "scope": "Sales workspace"}}
 {"intent": "note", "op_id": "<op_id>", "value": "The CFO team owns Finance."}

@@ -1610,6 +1610,34 @@ def run_preflight(
             ),
         }
     )
+    capacities: List[Any] = []
+    capacity_result, capacity_detail = check_from_probe(
+        lambda: capacities.extend(fabric.list_capacities())
+    )
+    if capacity_result == AUTHORIZED and not capacities:
+        capacity_result = DENIED_PERMISSION
+        capacity_detail = (
+            "No active capacity can be assigned by this identity, so no new "
+            "workspace can be created."
+        )
+    checks.append(
+        {
+            "operation": "Create Fabric workspaces",
+            "requires": "Permission to create workspaces and assign them to a capacity "
+            "(capacity contributor)",
+            "result": capacity_result,
+            "detail": capacity_detail
+            or "Creation is only verified by the service when an approved operation runs.",
+        }
+    )
+    checks.append(
+        {
+            "operation": "Assign workspaces to a domain",
+            "requires": "Domain admin or domain contributor, and Admin on the workspace",
+            "result": UNKNOWN,
+            "detail": "Checked by the service when an approved operation runs.",
+        }
+    )
     tags, tags_detail = check_from_probe(fabric.probe_tags)
     checks.append(
         {

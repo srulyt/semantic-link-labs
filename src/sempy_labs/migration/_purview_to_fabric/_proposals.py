@@ -43,6 +43,7 @@ INTENTS = (
     "note",
     "review",
     "rule",
+    "destination",
 )
 REVIEW_STATUSES = ("deferred", "excluded", "acknowledged")
 MAX_TEXT = 4000
@@ -78,6 +79,11 @@ class PlanContext:
         self.source_keys = set(self.matches)
         for op in self.ops.values():
             self.source_keys.update(op.get("source_keys") or [])
+        self.dest_groups = {
+            op["destination_group"]
+            for op in self.ops.values()
+            if op.get("destination_group")
+        }
         self._people: Optional[List[Dict[str, Any]]] = None
         self._decisions: Any = None
 
@@ -270,6 +276,29 @@ def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
             aspect="match",
             value=value,
             current={"status": match.get("status"), "item_id": item.get("id")},
+        )
+        return result
+
+    if intent == "destination":
+        from sempy_labs.migration._purview_to_fabric import _destinations as dest
+
+        group = change.get("group") or change.get("source_key")
+        if group not in ctx.dest_groups:
+            raise _Invalid(
+                f"No source group {group!r} is in the current plan; "
+                "read the groups with query('destinations')."
+            )
+        if value is not None:
+            problem = dest.validate(value)
+            if problem:
+                raise _Invalid(problem)
+        current = dest.entry(ctx.decisions, group)
+        result.update(
+            source_key=group,
+            subject=dest.subject(group),
+            aspect=dest.ASPECT,
+            value=value,
+            current=dest.summarize(current) if current else None,
         )
         return result
 

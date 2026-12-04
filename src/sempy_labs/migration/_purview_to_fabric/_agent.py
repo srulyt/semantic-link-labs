@@ -44,6 +44,8 @@ VIEWS = (
     "proposals",
     "comments",
     "events",
+    "destinations",
+    "worklist",
 )
 _HUMAN_ONLY = (
     "approve",
@@ -801,6 +803,12 @@ class PurviewToFabricSession:
                 if m.get("status") != "not_applicable"
             ]
             fields = ("name", "qualified_name", "source")
+        elif view == "destinations":
+            rows = self._destination_rows()
+            fields = ("group", "label")
+        elif view == "worklist":
+            rows = self._worklist_rows()
+            fields = ("kind", "source", "account")
         elif view == "proposals":
             rows = self._proposal_rows()
             fields = ("title", "rationale", "op_id", "source_key")
@@ -823,6 +831,59 @@ class PurviewToFabricSession:
             ]
             fields = ("kind", "actor")
         return _page(_filtered(rows, filters, search, fields), offset, limit, columns)
+
+    def _destination_rows(self) -> List[Dict[str, Any]]:
+        """One row per source group: items, open items, and the destination recorded for it."""
+
+        from sempy_labs.migration._purview_to_fabric import _destinations as dest
+
+        ctx = self._read_context()
+        groups: Dict[str, Dict[str, Any]] = {}
+        for op in ctx.ops.values():
+            gid = op.get("destination_group")
+            if not gid:
+                continue
+            g = groups.setdefault(
+                gid,
+                {
+                    "group": gid,
+                    "label": gid.replace("|", " \u00b7 "),
+                    "items": 0,
+                    "open": 0,
+                    "resolved_by": {},
+                },
+            )
+            g["items"] += 1
+            g["open"] += op.get("status") == "needs_decision"
+            how = op.get("destination_source") or "default"
+            g["resolved_by"][how] = g["resolved_by"].get(how, 0) + 1
+        decisions = Decisions(self._session.state)
+        for gid, g in groups.items():
+            value = dest.entry(decisions, gid)
+            g["destination"] = dest.summarize(value) if value else None
+        return sorted(groups.values(), key=lambda g: -g["items"])
+
+    def _worklist_rows(self) -> List[Dict[str, Any]]:
+        """The decisions left: open operations grouped by kind and source."""
+
+        groups: Dict[Any, Dict[str, Any]] = {}
+        for row in self._operation_rows():
+            if row.get("queue") != "needs":
+                continue
+            key = (row.get("kind"), row.get("source"), row.get("account"))
+            g = groups.setdefault(
+                key,
+                {
+                    "kind": key[0],
+                    "source": key[1],
+                    "account": key[2],
+                    "items": 0,
+                    "example": row.get("title"),
+                    "group": row.get("destination_group"),
+                },
+            )
+            g["items"] += 1
+        return sorted(groups.values(), key=lambda g: -g["items"])
 
     def _proposal_rows(self) -> List[Dict[str, Any]]:
         rows = []
@@ -1077,6 +1138,8 @@ class PurviewToFabricSession:
         * ``{"intent": "review", "op_id": ..., "value": {"status": "deferred" | "excluded" | "acknowledged", "reason", "until"} | null}``
           (hide, or reopen with null; excluding needs a reason)
         * ``{"intent": "rule", "value": {"name", "criteria": {...}, "action": {"intent", "aspect", "value"}}}``
+        * ``{"intent": "destination", "group": "<gid from query('destinations')>", "value": <entry> | null}`` where an entry is
+          ``{"workspace": {"id","name"} | {"new": {"name","capacity_id"}}, "lakehouse": {"id","name"} | {"new": {"name"}} | null, "domain": {"id","name"}}``
           (proposals only: a person applies a rule after its preview)
 
         A change may carry its own ``rationale``. :meth:`explain` lists what each

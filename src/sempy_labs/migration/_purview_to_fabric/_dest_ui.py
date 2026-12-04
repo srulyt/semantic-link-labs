@@ -1,0 +1,498 @@
+"""Destination map for the Decide screen: where each group of shortcuts or mirrored
+databases lands in Fabric, the catalog-style picker data, and bulk accepting
+recommendations.
+
+The map is recorded as ordinary decisions (``destmap:<group>`` / ``destination_map``),
+so it is shared, undoable and re-planned like every other decision. Everything the
+browser receives is paged and kept well below the message budget.
+"""
+
+import time
+from typing import Any, Dict, List, Optional
+
+from sempy_labs.migration._purview_to_fabric import _destinations as destinations
+
+GROUP_PAGE = 25
+PICK_PAGE = 40
+ITEM_PAGE = 40
+# Primary operations that stand for one item landing in Fabric.
+_PRIMARY = {
+    "shortcut": ("create_shortcut", "reuse_shortcut"),
+    "mirror": ("create_mirror", "reuse_mirror"),
+}
+ITEM_TYPES = (
+    "Lakehouse",
+    "Warehouse",
+    "KQLDatabase",
+    "SQLDatabase",
+    "MirroredDatabase",
+)
+
+
+def _family_label(fam: str) -> str:
+    return "Shortcuts" if fam == "shortcut" else "Mirrored databases"
+
+
+class DestinationsMixin:
+    """Mixed into the controller; uses ``self.rows``, ``self._ctx`` and ``self.session``."""
+
+    _dest_cache: Optional[Dict[str, Any]] = None
+    _dest_params: Optional[Dict[str, Any]] = None
+    _dest_replan_seconds: Optional[float] = None
+
+    # -- reads ---------------------------------------------------------------------------
+    def _dest_directory(self, refresh: bool = False) -> Dict[str, Any]:
+        """Domains, workspaces and capacities the person can see (cached)."""
+
+        if self._dest_cache is not None and not refresh:
+            return self._dest_cache
+        fabric = self.session.fabric
+        note = None
+        try:
+            workspaces = fabric.list_workspaces_detailed()
+        except Exception:
+            workspaces = [
+                dict(w, domainId=None, role=None) for w in self.list_workspaces()
+            ]
+            note = "Workspace roles and domains could not be read."
+        try:
+            domains = fabric.list_visible_domains()
+        except Exception:
+            domains = []
+        try:
+            capacities = fabric.list_capacities()
+        except Exception:
+            capacities = []
+        domain_rows = [
+            {
+                "id": d.get("id"),
+                "name": d.get("displayName") or d.get("name"),
+                "parent": d.get("parentDomainId"),
+            }
+            for d in domains
+        ]
+        has_domains = any(w.get("domainId") for w in workspaces)
+        if not domain_rows and not note:
+            note = (
+                "Fabric domains are not visible to you, so workspaces are shown as one "
+                "list. Domain membership comes from a domain admin or contributor."
+            )
+        self._dest_cache = {
+            "domains": domain_rows,
+            "workspaces": workspaces,
+            "capacities": capacities,
+            "lakehouses": {},
+            "note": note,
+            "grouped": bool(domain_rows) and has_domains,
+        }
+        return self._dest_cache
+
+    def _dest_lakehouses(self, workspace_id: str) -> List[Dict[str, Any]]:
+        cache = self._dest_directory()["lakehouses"]
+        if workspace_id not in cache:
+            try:
+                cache[workspace_id] = [
+                    {"id": x["id"], "name": x["name"]}
+                    for x in self.list_lakehouses(workspace_id)
+                ]
+            except Exception:
+                cache[workspace_id] = []
+        return cache[workspace_id]
+
+    def _dest_groups(self) -> List[Dict[str, Any]]:
+        """One row per source group: its items and the entry recorded for it."""
+
+        groups: Dict[str, Dict[str, Any]] = {}
+        decisions = self._ctx.decisions if self._ctx is not None else None
+        for row in self.rows:
+            fam = destinations.family(row.get("kind"))
+            if not fam or row.get("kind") not in _PRIMARY[fam]:
+                continue
+            gid = row.get("destination_group") or destinations.group_id(
+                fam, row.get("source"), row.get("account")
+            )
+            _, gsource, gaccount = (gid.split("|") + ["", ""])[:3]
+            g = groups.get(gid)
+            if g is None:
+                g = groups[gid] = {
+                    "gid": gid,
+                    "family": fam,
+                    "source": gsource,
+                    "account": gaccount,
+                    "label": f"{gsource} \u00b7 {gaccount if gaccount != '-' else 'unknown account'}",
+                    "kind_label": _family_label(fam),
+                    "items": 0,
+                    "open": 0,
+                    "entry": None,
+                }
+            if row.get("queue") == "hidden":
+                continue
+            g["items"] += 1
+            if row.get("status") == "needs_decision":
+                g["open"] += 1
+        for gid, g in groups.items():
+            value = destinations.entry(decisions, gid) if decisions else None
+            g["entry"] = destinations.summarize(value) if value else None
+            g["value"] = value
+        return list(groups.values())
+
+    def _dest_status(self, g: Dict[str, Any]) -> str:
+        if g["entry"] is None:
+            return "unassigned"
+        needs_lakehouse = g["family"] == "shortcut" and not g["entry"]["lakehouse"]
+        return "incomplete" if needs_lakehouse else "assigned"
+
+    def _recommendation(self, g: Dict[str, Any]) -> Dict[str, Any]:
+        hints = [h for h in (g.get("account"), g.get("source")) if h]
+        directory = self._dest_directory()
+        rec = destinations.recommend(
+            hints, directory["domains"], directory["workspaces"]
+        )
+        if g["family"] == "shortcut" and rec.get("workspace"):
+            rec["lakehouse"] = next(
+                iter(
+                    destinations.best_matches(
+                        hints, self._dest_lakehouses(rec["workspace"]["id"]), 1
+                    )
+                ),
+                None,
+            )
+        rec["confidence"] = destinations.overall(rec)
+        if g["family"] == "mirror" and rec.get("workspace"):
+            rec["confidence"] = rec["workspace"]["confidence"]
+        return rec
+
+    def _publish_destinations(self) -> None:
+        """Publish totals and one page of the destination map."""
+
+        if self.session is None or not self.rows:
+            return
+        params = self._dest_params = self._dest_params or {
+            "offset": 0,
+            "query": "",
+            "status": "",
+        }
+        groups = self._dest_groups()
+        for g in groups:
+            g["status"] = self._dest_status(g)
+        totals = {
+            "groups": len(groups),
+            "items": sum(g["items"] for g in groups),
+            "assigned": sum(1 for g in groups if g["status"] == "assigned"),
+            "unassigned": sum(1 for g in groups if g["status"] == "unassigned"),
+            "incomplete": sum(1 for g in groups if g["status"] == "incomplete"),
+            "items_assigned": sum(
+                g["items"] for g in groups if g["status"] == "assigned"
+            ),
+            "new_workspaces": len(
+                {
+                    (g["entry"] or {}).get("workspace")
+                    for g in groups
+                    if g["entry"] and g["entry"]["workspace_new"]
+                }
+            ),
+            "new_lakehouses": sum(
+                1 for g in groups if g["entry"] and g["entry"]["lakehouse_new"]
+            ),
+        }
+        query = str(params.get("query") or "").strip().casefold()
+        status = params.get("status") or ""
+        shown = [
+            g
+            for g in groups
+            if (not status or g["status"] == status)
+            and (not query or query in g["label"].casefold())
+        ]
+        shown.sort(key=lambda g: (-g["items"], g["label"]))
+        size = GROUP_PAGE
+        offset = max(0, min(int(params.get("offset") or 0), max(0, len(shown) - 1)))
+        offset -= offset % size
+        params["offset"] = offset
+        page = shown[offset:][:size]
+        rows = []
+        for g in page:
+            row = {
+                k: g[k]
+                for k in (
+                    "gid",
+                    "family",
+                    "label",
+                    "kind_label",
+                    "items",
+                    "open",
+                    "entry",
+                    "status",
+                )
+            }
+            if g["status"] != "assigned" and params.get("active"):
+                try:
+                    rec = self._recommendation(g)
+                except Exception:
+                    rec = {}
+                row["recommendation"] = self._rec_view(rec)
+            rows.append(row)
+        directory = self._dest_directory() if params.get("active") else {"note": None}
+        self.widget.dest_view = {
+            "totals": totals,
+            "rows": rows,
+            "rows_total": len(shown),
+            "offset": offset,
+            "page": size,
+            "params": {
+                k: v for k, v in params.items() if k not in ("offset", "active")
+            },
+            "note": directory["note"],
+            "replan_seconds": self._dest_replan_seconds,
+            "preview": getattr(self, "_dest_preview", None),
+        }
+
+    @staticmethod
+    def _rec_view(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not rec or not (rec.get("workspace") or rec.get("domain")):
+            return None
+        pick = lambda x: (  # noqa: E731
+            {k: x.get(k) for k in ("id", "name", "confidence", "reason")} if x else None
+        )
+        return {
+            "domain": pick(rec.get("domain")),
+            "workspace": pick(rec.get("workspace")),
+            "lakehouse": pick(rec.get("lakehouse")),
+            "confidence": rec.get("confidence"),
+            "bulk": destinations.may_bulk_accept(rec.get("confidence")),
+        }
+
+    # -- the picker ----------------------------------------------------------------------
+    def dest_view(self, data: Dict[str, Any]) -> None:
+        params = self._dest_params = self._dest_params or {
+            "offset": 0,
+            "query": "",
+            "status": "",
+        }
+        for key in ("offset", "query", "status"):
+            if key in data:
+                params[key] = data[key]
+        params["active"] = True
+        self._publish_destinations()
+
+    def dest_pick(self, data: Dict[str, Any]) -> None:
+        """One page of the picker: domains with counts, workspaces, or a workspace's items.
+
+        Search-first: the person types before any long list is drawn. Without domains
+        (not an admin or a domain member) it degrades to one flat workspace list.
+        """
+
+        directory = self._dest_directory(refresh=bool(data.get("refresh")))
+        query = str(data.get("query") or "").strip().casefold()
+        domain_id = data.get("domain_id")
+        workspaces = directory["workspaces"]
+        counts: Dict[Optional[str], int] = {}
+        for w in workspaces:
+            counts[w.get("domainId")] = counts.get(w.get("domainId"), 0) + 1
+        pool = [
+            w
+            for w in workspaces
+            if (domain_id is None or (w.get("domainId") or "") == domain_id)
+            and (not query or query in str(w.get("name")).casefold())
+        ]
+        pool.sort(key=lambda w: str(w.get("name")).casefold())
+        offset = max(0, int(data.get("offset") or 0))
+        hints = [h for h in (data.get("hint"),) if h]
+        recommended = {
+            m["id"]: m
+            for m in destinations.best_matches(
+                hints, [w for w in pool if destinations.writable(w)], 5
+            )
+        }
+        page = pool[offset:][:PICK_PAGE]
+        out: Dict[str, Any] = {
+            "token": data.get("token"),
+            "domains": [
+                dict(d, count=counts.get(d["id"], 0)) for d in directory["domains"]
+            ][:200],
+            "unassigned": counts.get(None, 0),
+            "grouped": directory["grouped"],
+            "note": directory["note"],
+            "capacities": directory["capacities"][:100],
+            "workspaces": [
+                {
+                    "id": w["id"],
+                    "name": w["name"],
+                    "domainId": w.get("domainId"),
+                    "role": w.get("role"),
+                    "writable": destinations.writable(w),
+                    "recommended": (recommended.get(w["id"]) or {}).get("confidence"),
+                    "reason": (recommended.get(w["id"]) or {}).get("reason"),
+                }
+                for w in page
+            ],
+            "workspaces_total": len(pool),
+            "offset": offset,
+            "page": PICK_PAGE,
+            "query": data.get("query") or "",
+            "domain_id": domain_id,
+            "items": None,
+        }
+        workspace_id = data.get("workspace_id")
+        if workspace_id:
+            out["items"] = self._dest_items(
+                str(workspace_id),
+                query,
+                data.get("types"),
+                int(data.get("item_offset") or 0),
+            )
+        self.widget.dest_pick = out
+
+    def _dest_items(
+        self, workspace_id: str, query: str, types: Optional[List[str]], offset: int
+    ) -> Dict[str, Any]:
+        wanted = [t for t in (types or []) if t in ITEM_TYPES] or ["Lakehouse"]
+        fabric = self.session.fabric
+        try:
+            result = fabric.search_catalog(
+                query, types=wanted, workspace_id=workspace_id
+            )
+            found = result.get("items") or []
+            source = result.get("source")
+        except Exception:
+            found, source = [], "unavailable"
+        found.sort(key=lambda i: str(i.get("displayName")).casefold())
+        return {
+            "workspace_id": workspace_id,
+            "rows": [
+                {
+                    "id": i.get("id"),
+                    "name": i.get("displayName"),
+                    "type": i.get("type"),
+                    "description": (i.get("description") or "")[:200],
+                }
+                for i in found[offset:][:ITEM_PAGE]
+            ],
+            "total": len(found),
+            "offset": offset,
+            "page": ITEM_PAGE,
+            "source": source,
+        }
+
+    # -- changing the map ----------------------------------------------------------------
+    def dest_set(self, data: Dict[str, Any]) -> None:
+        """Record (or clear, with no value) the destination of one source group."""
+
+        session = self._require_session()
+        gid = str(data.get("gid") or "")
+        if not gid:
+            self._status("Choose a source group.", "error")
+            return
+        value = data.get("value")
+        if value is not None:
+            problem = destinations.validate(value)
+            if problem:
+                self._status(problem, "error")
+                return
+        started = time.perf_counter()
+        plan = session.decide(destinations.subject(gid), destinations.ASPECT, value)
+        self._publish_plan(plan)
+        self._dest_replan_seconds = round(time.perf_counter() - started, 1)
+        self._publish_destinations()
+        self._status(
+            (
+                "Destination recorded. Approvals of operations it changed no longer apply."
+                if value is not None
+                else "Destination cleared."
+            ),
+            "success",
+        )
+
+    def _accept_candidates(self, gids: Optional[List[str]]) -> List[Dict[str, Any]]:
+        """Groups whose High recommendation could be accepted, with what it covers."""
+
+        found = []
+        for g in self._dest_groups():
+            if gids is not None and g["gid"] not in gids:
+                continue
+            if g["entry"] is not None:
+                continue
+            rec = self._recommendation(g)
+            view = self._rec_view(rec)
+            if not view or not view["bulk"] or not view["workspace"]:
+                continue
+            if g["family"] == "shortcut" and not view["lakehouse"]:
+                continue
+            found.append(dict(g, rec=view))
+        return found
+
+    def dest_accept_preview(self, data: Dict[str, Any]) -> None:
+        gids = data.get("gids")
+        found = self._accept_candidates(gids if isinstance(gids, list) else None)
+        total = sum(g["items"] for g in found)
+        self._dest_preview = {
+            "gids": [g["gid"] for g in found],
+            "groups": len(found),
+            "items": total,
+            "confirm": destinations.needs_confirmation(total),
+            "rows": [
+                {
+                    "gid": g["gid"],
+                    "label": g["label"],
+                    "items": g["items"],
+                    "workspace": g["rec"]["workspace"]["name"],
+                    "lakehouse": (g["rec"]["lakehouse"] or {}).get("name"),
+                    "reason": g["rec"]["workspace"]["reason"],
+                }
+                for g in found[:50]
+            ],
+        }
+        self._publish_destinations()
+
+    def dest_accept(self, data: Dict[str, Any]) -> None:
+        """Apply the previewed High recommendations in one plan revision."""
+
+        session = self._require_session()
+        preview = getattr(self, "_dest_preview", None) or {}
+        gids = [str(x) for x in data.get("gids") or []]
+        if not gids or gids != preview.get("gids"):
+            self._status(
+                "The recommendations changed since you previewed them; preview again.",
+                "error",
+            )
+            return
+        if preview.get("confirm") and not data.get("confirm"):
+            self._status(
+                f"This covers {preview['items']:,} items. Confirm to apply it.",
+                "error",
+            )
+            return
+        found = {g["gid"]: g for g in self._accept_candidates(gids)}
+        decisions = []
+        for gid in gids:
+            g = found.get(gid)
+            if g is None:
+                continue
+            rec = g["rec"]
+            value = {
+                "workspace": {
+                    "id": rec["workspace"]["id"],
+                    "name": rec["workspace"]["name"],
+                },
+                "domain": (
+                    {"id": rec["domain"]["id"], "name": rec["domain"]["name"]}
+                    if rec.get("domain")
+                    else None
+                ),
+                "lakehouse": (
+                    {"id": rec["lakehouse"]["id"], "name": rec["lakehouse"]["name"]}
+                    if rec.get("lakehouse")
+                    else None
+                ),
+            }
+            decisions.append((destinations.subject(gid), destinations.ASPECT, value))
+        started = time.perf_counter()
+        plan = session.decide_many(decisions, reason="Accepted High recommendations")
+        self._publish_plan(plan)
+        self._dest_replan_seconds = round(time.perf_counter() - started, 1)
+        self._dest_preview = None
+        self._publish_destinations()
+        self._status(
+            f"Recorded {len(decisions)} destinations. Approvals of operations they changed "
+            "no longer apply.",
+            "success",
+        )

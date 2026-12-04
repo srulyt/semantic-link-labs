@@ -2,10 +2,7 @@ import ast
 from pathlib import Path
 from typing import List, Optional
 
-
-SOURCE_PATH = (
-    Path(__file__).parents[1] / "src" / "sempy_labs" / "_daxformatter.py"
-)
+SOURCE_PATH = Path(__file__).parents[1] / "src" / "sempy_labs" / "_daxformatter.py"
 
 
 class _Response:
@@ -22,7 +19,9 @@ class _Requests:
 
     def post(self, url, json, headers):
         self.payload = json
-        return _Response([{"formatted": value, "errors": None} for value in json["Dax"]])
+        return _Response(
+            [{"formatted": value, "errors": None} for value in json["Dax"]]
+        )
 
 
 def _load_format_dax(requests):
