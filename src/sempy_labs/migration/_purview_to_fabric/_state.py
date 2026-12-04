@@ -1556,9 +1556,7 @@ class LakehouseStateStore(StateStore):
             if busy is None:
                 busy = self._checkpointing = set()
                 self._maintained_at = {}
-                self._maintenance = concurrent.futures.ThreadPoolExecutor(
-                    1, thread_name_prefix="p2f-state-maintenance"
-                )
+                self._maintenance = self._maintenance_executor()
             if getattr(self, "_holds", 0) > 0:
                 self._deferred = getattr(self, "_deferred", {})
                 self._deferred[path] = spark
@@ -1613,13 +1611,23 @@ class LakehouseStateStore(StateStore):
                     spark._jvm.org.apache.spark.sql.delta.DeltaLog.forTable(
                         spark._jsparkSession, path
                     ).checkpoint()
-            except Exception:
-                pass  # only speed is at stake
+            except Exception as exc:
+                self._maintenance_failed(path, exc)  # only speed is at stake
             finally:
                 with self._cache_lock:
                     busy.discard(path)
 
         self._maintenance.submit(maintain)
+
+    def _maintenance_executor(self) -> Any:
+        """Where table maintenance runs: one background worker (tests run it inline)."""
+
+        return concurrent.futures.ThreadPoolExecutor(
+            1, thread_name_prefix="p2f-state-maintenance"
+        )
+
+    def _maintenance_failed(self, path: str, exc: BaseException) -> None:
+        """A maintenance run failed; ignored, since only read speed is at stake."""
 
     def _prepare_spark_table(self, spark: Any, path: str) -> bool:
         """Once per table and store: True when the table does not exist yet (it is

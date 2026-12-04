@@ -378,6 +378,16 @@ def test_a_new_sessions_first_decision_reads_only_the_plan_index(tmp_path):
     _reads_back(lambda: _LocalLakehouse(str(tmp_path)), later, revised)
 
 
+class _Inline:
+    """Runs table maintenance at once, on the thread that triggered it."""
+
+    def submit(self, fn):
+        fn()
+
+    def shutdown(self, wait=True):
+        pass
+
+
 def test_deltalake_tables_are_checkpointed_in_the_background(tmp_path, monkeypatch):
     pytest.importorskip("deltalake")
     from deltalake import DeltaTable
@@ -386,11 +396,15 @@ def test_deltalake_tables_are_checkpointed_in_the_background(tmp_path, monkeypat
 
     monkeypatch.setattr(_state, "CHECKPOINT_IN_BACKGROUND_AFTER", 3)
     store = _LocalLakehouse(str(tmp_path))
+    # Deterministic: maintenance runs inline when it comes due, and failures surface.
+    store._maintenance_executor = _Inline
+    failures = []
+    store._maintenance_failed = lambda path, exc: failures.append((path, repr(exc)))
     session = _session(store)
     plan = session.plan()
     for actor in ("a@x.com", "b@x.com", "c@x.com"):
         session.assign([_first(plan, status="ready")], actor=actor)
-    store._maintenance.shutdown(wait=True)
+    assert failures == []
     log = os.path.join(store._path("decisions"), "_delta_log")
     assert any(n.endswith(".checkpoint.parquet") for n in os.listdir(log))
     assert len(DeltaTable(store._path("decisions")).to_pyarrow_table()) >= 3
