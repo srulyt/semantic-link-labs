@@ -40,6 +40,25 @@ def observe_effect(
             if len(found) > 1:
                 return None
             return {"id": found[0]["id"]} if found else {}
+        if kind == "create_workspace":
+            found = [
+                w
+                for w in fabric.list_workspaces()
+                if str(w.get("name")).casefold() == str(dest["name"]).casefold()
+            ]
+            if len(found) > 1:
+                return None
+            return {"id": found[0]["id"]} if found else {}
+        if kind == "create_lakehouse":
+            found = [
+                i
+                for i in fabric.list_workspace_items(dest["workspace_id"])
+                if str(i.get("type")).lower() == "lakehouse"
+                and str(i.get("displayName")).casefold() == str(dest["name"]).casefold()
+            ]
+            if len(found) > 1:
+                return None
+            return {"id": found[0]["id"]} if found else {}
         if kind in ("create_tag", "reuse_tag"):
             target = dest.get("tag_id")
             if target:
@@ -193,6 +212,10 @@ def applied_target(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if kind in ("create_tag", "reuse_tag") and result.get("id"):
         destination["tag_id"] = result["id"]
     if kind in ("create_mirror", "reuse_mirror") and result.get("id"):
+        destination["item_id"] = result["id"]
+    if kind == "create_workspace" and result.get("id"):
+        destination["workspace_id"] = result["id"]
+    if kind == "create_lakehouse" and result.get("id"):
         destination["item_id"] = result["id"]
     return {
         "kind": kind,

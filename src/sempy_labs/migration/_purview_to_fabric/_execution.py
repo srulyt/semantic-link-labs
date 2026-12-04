@@ -224,6 +224,18 @@ class Executor:
                 dest["name"], (op["after"] or {}).get("description"), dest.get("parent")
             )
             return {"id": created.get("id")}
+        if kind == "create_workspace":
+            found = self.observe(op)
+            if found:
+                return dict(found, existing=True)
+            created = self.fabric.create_workspace(dest["name"], dest["capacity_id"])
+            return {"id": created.get("id")}
+        if kind == "create_lakehouse":
+            found = self.observe(op)
+            if found:
+                return dict(found, existing=True)
+            created = self.fabric.create_lakehouse(dest["workspace_id"], dest["name"])
+            return {"id": created.get("id")}
         if kind in ("reuse_domain", "reuse_tag"):
             found = self.observe(op)
             if not found:

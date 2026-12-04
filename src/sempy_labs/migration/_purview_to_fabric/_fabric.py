@@ -388,6 +388,69 @@ class FabricAdapter:
     def update_domain_description(self, domain_id: str, description: str) -> None:
         raise NotImplementedError
 
+    # -- Destination picker reads and creates (additive) -------------------------------
+    def list_workspaces_detailed(self) -> List[Dict[str, Any]]:
+        """``{id, name, domainId, role, capacityId}`` of workspaces the identity can use.
+
+        ``role`` is None when unknown; ``domainId`` is None when unassigned or not visible.
+        """
+
+        return [
+            {"id": w["id"], "name": w["name"], "domainId": None, "role": None}
+            for w in self.list_workspaces()
+        ]
+
+    def list_visible_domains(self) -> List[Dict[str, Any]]:
+        """Domains the identity can see (non-admin); falls back to the admin list."""
+
+        return self.list_domains()
+
+    def list_capacities(self) -> List[Dict[str, Any]]:
+        """``{id, displayName, sku, region}`` of capacities the identity may assign."""
+
+        return []
+
+    def search_catalog(
+        self,
+        query: str,
+        types: Optional[List[str]] = None,
+        workspace_id: Optional[str] = None,
+        token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """``{"items": [...], "token": next or None, "source": "catalog"|"listing"}``."""
+
+        items: List[Dict[str, Any]] = []
+        wanted = {t.casefold() for t in types or []}
+        workspaces = (
+            [{"id": workspace_id, "name": ""}]
+            if workspace_id
+            else self.list_workspaces()
+        )
+        needle = str(query or "").casefold()
+        for ws in workspaces:
+            for i in self.list_workspace_items(ws["id"]):
+                if wanted and str(i.get("type")).casefold() not in wanted:
+                    continue
+                if needle and needle not in str(i.get("displayName")).casefold():
+                    continue
+                items.append(
+                    {
+                        "id": i.get("id"),
+                        "type": i.get("type"),
+                        "displayName": i.get("displayName"),
+                        "description": i.get("description"),
+                        "workspaceId": ws["id"],
+                        "workspaceName": ws.get("name"),
+                    }
+                )
+        return {"items": items, "token": None, "source": "listing"}
+
+    def create_workspace(self, name: str, capacity_id: str) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def create_lakehouse(self, workspace_id: str, name: str) -> Dict[str, Any]:
+        raise NotImplementedError
+
     def assign_workspace_domain(self, domain_id: str, workspace_id: str) -> None:
         raise NotImplementedError
 
@@ -764,6 +827,148 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             )
         )
         return [v for r in responses for v in r.get("value", [])]
+
+    def list_workspaces_detailed(self):
+        from sempy_labs._helper_functions import _base_api
+
+        responses = self._call(
+            lambda: _base_api(
+                request="/v1/workspaces?roles=Admin,Member,Contributor",
+                uses_pagination=True,
+                client="fabric_sp",
+            )
+        )
+        return [
+            {
+                "id": str(v["id"]),
+                "name": str(v.get("displayName") or ""),
+                "domainId": v.get("domainId"),
+                "capacityId": v.get("capacityId"),
+                # The roles filter returns only writable workspaces.
+                "role": "Contributor",
+            }
+            for r in responses
+            for v in r.get("value", [])
+            if v.get("id")
+        ]
+
+    def list_visible_domains(self):
+        from sempy_labs._helper_functions import _base_api
+
+        try:
+            responses = self._call(
+                lambda: _base_api(
+                    request="/v1/domains", uses_pagination=True, client="fabric_sp"
+                )
+            )
+            return [
+                {
+                    "id": v["id"],
+                    "displayName": v.get("displayName"),
+                    "description": v.get("description"),
+                    "parentDomainId": v.get("parentDomainId"),
+                }
+                for r in responses
+                for v in r.get("value", [])
+            ]
+        except FabricOperationError:
+            return self.list_domains()
+
+    def list_capacities(self):
+        from sempy_labs._helper_functions import _base_api
+
+        responses = self._call(
+            lambda: _base_api(
+                request="/v1/capacities", uses_pagination=True, client="fabric_sp"
+            )
+        )
+        return [
+            {
+                "id": v["id"],
+                "displayName": v.get("displayName"),
+                "sku": v.get("sku"),
+                "region": v.get("region"),
+            }
+            for r in responses
+            for v in r.get("value", [])
+            if v.get("id") and str(v.get("state") or "Active") == "Active"
+        ]
+
+    def search_catalog(self, query, types=None, workspace_id=None, token=None):
+        # Catalog - Search (preview): 50 calls/minute; it filters on Type and
+        # WorkspaceId only. When it is unavailable, list items instead.
+        from sempy_labs._helper_functions import _base_api
+
+        flt = []
+        if types:
+            flt.append("(" + " or ".join(f"Type eq '{t}'" for t in types) + ")")
+        if workspace_id:
+            flt.append(f"WorkspaceId eq '{workspace_id}'")
+        payload: Dict[str, Any] = {"search": query or "", "pageSize": 50}
+        if flt:
+            payload["filter"] = " and ".join(flt)
+        if token:
+            payload["continuationToken"] = token
+        try:
+            body = self._call(
+                lambda: _base_api(
+                    request="/v1/catalog/search",
+                    method="post",
+                    payload=payload,
+                    client="fabric_sp",
+                ).json()
+            )
+        except FabricOperationError:
+            return super().search_catalog(query, types, workspace_id, token)
+        items = [
+            {
+                "id": v.get("id"),
+                "type": v.get("type"),
+                "displayName": v.get("displayName"),
+                "description": v.get("description"),
+                "workspaceId": (v.get("hierarchy") or {})
+                .get("workspace", {})
+                .get("id"),
+                "workspaceName": (v.get("hierarchy") or {})
+                .get("workspace", {})
+                .get("displayName"),
+            }
+            for v in body.get("value", [])
+        ]
+        return {
+            "items": items,
+            "token": body.get("continuationToken"),
+            "source": "catalog",
+        }
+
+    def create_workspace(self, name, capacity_id):
+        from sempy_labs._helper_functions import _base_api
+
+        return self._call(
+            lambda: _base_api(
+                request="/v1/workspaces",
+                method="post",
+                payload={"displayName": name, "capacityId": capacity_id},
+                status_codes=201,
+                client="fabric_sp",
+            ).json(),
+            write=True,
+        )
+
+    def create_lakehouse(self, workspace_id, name):
+        from sempy_labs._helper_functions import _base_api
+
+        return self._call(
+            lambda: _base_api(
+                request=f"/v1/workspaces/{workspace_id}/lakehouses",
+                method="post",
+                payload={"displayName": name},
+                lro_return_json=True,
+                status_codes=[201, 202],
+                client="fabric_sp",
+            ),
+            write=True,
+        )
 
     def create_domain(self, name, description, parent_id):
         from sempy_labs._helper_functions import _base_api

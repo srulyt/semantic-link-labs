@@ -19,6 +19,7 @@ from sempy_labs.migration._purview_to_fabric._coverage import (
     normalize_type,
     source_for_type,
 )
+from sempy_labs.migration._purview_to_fabric import _destinations as destinations
 from sempy_labs.migration._purview_to_fabric._effects import dispatch_record
 from sempy_labs.migration._purview_to_fabric._fabric import (
     FabricOperationError,
@@ -28,6 +29,8 @@ from sempy_labs.migration._purview_to_fabric._planning import (
     BLOCKED,
     DONE,
     NEEDS_DECISION,
+    PHASE_ASSOCIATIONS,
+    PHASE_DEFINITIONS,
     READY,
     _block,
     _op,
@@ -529,19 +532,137 @@ class LandingPlanner:
         )
         return connection_id
 
-    def _workspace(self, op: Dict[str, Any]) -> Optional[str]:
-        workspace_id = (
-            self.p.decisions.get(op["op_id"], "workspace") or self.workspace_id
+    def _group_entry(self, op: Dict[str, Any]):
+        """The operation's source group and the destination map's entry for it."""
+
+        asset = next(
+            (
+                self.p.assets[k]
+                for k in op.get("source_keys") or []
+                if k in self.p.assets
+            ),
+            None,
         )
+        gid = destinations.op_group(op, asset)
+        op["destination_group"] = gid
+        return gid, (destinations.entry(self.p.decisions, gid) if gid else None)
+
+    def _planned(self, kind: str, gid: str, destination: Dict[str, Any], title, **f):
+        """One planned create per group and kind, shared by the group's operations."""
+
+        key = f"{kind}|{contract.payload_hash(gid)[:12]}"
+        found = next((o for o in self.p.ops if o["op_id"] == key), None)
+        if found is not None:
+            return found
+        op = _op(
+            key,
+            kind,
+            PHASE_DEFINITIONS,
+            title,
+            source_label=gid,
+            destination=destination,
+            destination_label=title,
+            destination_group=gid,
+            after={"name": destination.get("name")},
+        )
+        self.p._apply_edits(op)
+        self.p.ops.append(op)
+        return op
+
+    def _planned_workspace(self, gid: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+        new = destinations.planned_workspace(entry) or {}
+        op = self._planned(
+            "create_workspace",
+            gid,
+            {"name": new.get("name"), "capacity_id": new.get("capacity_id")},
+            f"Create workspace '{new.get('name')}'",
+            requires="Permission to create workspaces and to assign the chosen capacity",
+        )
+        if op["status"] == READY and (op["destination"].get("name") or "").strip():
+            op["warnings"] = [
+                "Creates a workspace on capacity "
+                f"'{new.get('capacity_name') or new.get('capacity_id')}'. "
+                "Deleting it later is a manual step; this tool does not delete workspaces."
+            ]
+            op["irreversible"] = ["A created workspace is not removed by Undo."]
+        domain_id = new.get("domain_id")
+        if domain_id and not any(
+            o["op_id"] == f"workspace_domain|new|{op['op_id']}" for o in self.p.ops
+        ):
+            assign = _op(
+                f"workspace_domain|new|{op['op_id']}",
+                "assign_workspace_domain",
+                PHASE_ASSOCIATIONS,
+                f"Assign the new workspace '{new.get('name')}' to a domain",
+                source_label=gid,
+                destination={
+                    "workspace_id": {"op": op["op_id"]},
+                    "domain": domain_id,
+                },
+                destination_label=f"New workspace '{new.get('name')}' \u2192 domain "
+                f"'{new.get('domain_name') or domain_id}'",
+                requires="Fabric administrator or administrator of the target domain",
+                depends_on=[op["op_id"]],
+                destination_group=gid,
+            )
+            self.p._apply_edits(assign)
+            self.p.ops.append(assign)
+        return op
+
+    def _planned_lakehouse(self, gid, entry, workspace_ref) -> Dict[str, Any]:
+        new = destinations.planned_lakehouse(entry) or {}
+        op = self._planned(
+            "create_lakehouse",
+            gid,
+            {"workspace_id": workspace_ref, "name": new.get("name")},
+            f"Create lakehouse '{new.get('name')}'",
+            requires="Contributor on the target workspace",
+        )
+        if isinstance(workspace_ref, dict):
+            op["depends_on"] = [workspace_ref["op"]]
+        return op
+
+    def _workspace(self, op: Dict[str, Any]) -> Any:
+        """The target workspace: the operation's own choice, else the destination map,
+        else the legacy default. A planned workspace is a reference to its create."""
+
+        gid, entry = self._group_entry(op)
+        workspace_id = self.p.decisions.get(op["op_id"], "workspace")
+        source = "operation" if workspace_id else None
+        ws = (entry or {}).get("workspace") or {}
+        if not workspace_id and ws.get("id"):
+            workspace_id, source = ws["id"], "map"
+        elif not workspace_id and ws.get("new"):
+            create = self._planned_workspace(gid, entry)
+            workspace_id, source = {"op": create["op_id"]}, "map"
+            op["depends_on"] = sorted(set(op["depends_on"]) | {create["op_id"]})
+        if not workspace_id:
+            workspace_id, source = self.workspace_id, "default"
+        op["destination_source"] = source
         op["inputs"].append(
             {
                 "aspect": "workspace",
                 "label": "Target workspace ID",
-                "value": workspace_id or "",
+                "value": workspace_id if isinstance(workspace_id, str) else "",
                 "kind": "text",
             }
         )
         return workspace_id
+
+    def _lakehouse(self, op: Dict[str, Any], workspace_id: Any) -> Any:
+        """The target lakehouse: the operation's own choice, else the destination map."""
+
+        lakehouse_id = self.p.decisions.get(op["op_id"], "lakehouse")
+        if not lakehouse_id:
+            gid, entry = self._group_entry(op)
+            lh = (entry or {}).get("lakehouse") or {}
+            if lh.get("id"):
+                lakehouse_id = lh["id"]
+            elif lh.get("new") and workspace_id:
+                create = self._planned_lakehouse(gid, entry, workspace_id)
+                lakehouse_id = {"op": create["op_id"]}
+                op["depends_on"] = sorted(set(op["depends_on"]) | {create["op_id"]})
+        return lakehouse_id
 
     def _new_op(self, op_id: str, kind: str, title: str, **fields) -> Dict[str, Any]:
         fields.setdefault("checklist", [])
@@ -864,6 +985,8 @@ class LandingPlanner:
             )
         if not workspace_id:
             _block(op, NEEDS_DECISION, "Choose the target workspace.")
+        elif isinstance(workspace_id, dict):
+            pass
         elif _INVALID_NAME.search(name) or not name.strip():
             _block(
                 op,
@@ -1054,7 +1177,7 @@ class LandingPlanner:
     def _existing_mirrors(self, unit, workspace_id) -> List[Dict[str, Any]]:
         """Mirrored databases that already represent this physical source (AC-07.2)."""
 
-        if not workspace_id:
+        if not workspace_id or isinstance(workspace_id, dict):
             return []
         family = MIRROR_FAMILIES[unit["source"]]
         mirrors, _ = self.p._read(
@@ -1158,12 +1281,12 @@ class LandingPlanner:
                 "A Tables shortcut needs a verified Delta table path; use Files instead.",
             )
         workspace_id = self._workspace(op)
-        lakehouse_id = self.p.decisions.get(op_id, "lakehouse")
+        lakehouse_id = self._lakehouse(op, workspace_id)
         op["inputs"].append(
             {
                 "aspect": "lakehouse",
                 "label": "Target lakehouse ID",
-                "value": lakehouse_id or "",
+                "value": lakehouse_id if isinstance(lakehouse_id, str) else "",
                 "kind": "text",
             }
         )
@@ -1215,6 +1338,10 @@ class LandingPlanner:
             )
         if not workspace_id or not lakehouse_id:
             _block(op, NEEDS_DECISION, "Choose the target workspace and lakehouse.")
+            return
+        if isinstance(workspace_id, dict) or isinstance(lakehouse_id, dict):
+            # The destination is planned, so there is nothing to read yet.
+            op["destination_label"] = f"{path}/{name} in a lakehouse this plan creates"
             return
         lakehouse, lakehouse_error = self.p._read(
             f"item|{lakehouse_id}",

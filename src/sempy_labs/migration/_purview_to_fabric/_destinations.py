@@ -1,0 +1,289 @@
+"""The destination map: where each source group lands in Fabric.
+
+Operations that share a family (shortcut, mirror, ...) and a source account are
+one *source group*. A person decides the group's Fabric destination once - a
+domain, a workspace and (for shortcuts) a lakehouse, each existing or planned -
+and every operation of the group inherits it. A decision on one operation, or a
+rule, still wins; the map wins over the legacy default workspace.
+
+The map is recorded as ordinary decisions (aspect ``destination_map``, subject
+``destmap:<group>``), so it is versioned, attributed, undoable and diffable like
+every other decision. This module is pure: it reads and writes no state, calls no
+API, and is shared by planning, the widget and the agent surface.
+"""
+
+import re
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+ASPECT = "destination_map"
+SUBJECT_PREFIX = "destmap:"
+HIGH, MEDIUM, LOW = "high", "medium", "low"
+# Roles that may create items in a workspace; a Viewer is never recommended.
+WRITER_ROLES = ("Admin", "Member", "Contributor")
+SHORTCUT_KINDS = ("create_shortcut", "reuse_shortcut")
+MIRROR_KINDS = ("create_mirror", "reuse_mirror", "update_mirror_tables", "start_mirror")
+# More operations than this need an explicit confirmation to accept in bulk.
+BULK_CONFIRM_OVER = 500
+
+_ENVIRONMENTS = {
+    "prod": "prod",
+    "prd": "prod",
+    "production": "prod",
+    "dev": "dev",
+    "development": "dev",
+    "test": "test",
+    "tst": "test",
+    "uat": "test",
+    "qa": "test",
+    "stg": "stage",
+    "stage": "stage",
+    "staging": "stage",
+}
+_NOISE = {
+    "the",
+    "of",
+    "and",
+    "data",
+    "fabric",
+    "workspace",
+    "ws",
+    "lakehouse",
+    "lh",
+    "domain",
+    "dom",
+    "p2f",
+    "lab",
+    "wh",
+    "dw",
+}
+
+
+def family(kind: Optional[str]) -> Optional[str]:
+    if kind in SHORTCUT_KINDS:
+        return "shortcut"
+    if kind in MIRROR_KINDS:
+        return "mirror"
+    return None
+
+
+def group_id(fam: str, source: Optional[str], account: Optional[str]) -> str:
+    """The stable identity of a source group: ``shortcut|ADLS Gen2|account``."""
+
+    return f"{fam}|{source or 'Other'}|{account or '-'}"
+
+
+def subject(gid: str) -> str:
+    return SUBJECT_PREFIX + gid
+
+
+def op_group(op: Dict[str, Any], asset: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The source group of a landing operation (``asset`` is its canonical asset)."""
+
+    from sempy_labs.migration._purview_to_fabric._queues import host_of
+
+    fam = family(op.get("kind"))
+    if fam is None:
+        return None
+    asset = asset or {}
+    return group_id(fam, asset.get("source"), host_of(asset.get("qualified_name")))
+
+
+def tokens(name: Optional[str]) -> Tuple[List[str], Optional[str]]:
+    """Comparable tokens of a name and its environment (``-prod`` / ``_dev``), if any."""
+
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(name or ""))
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", text.casefold()) if p]
+    environment = None
+    kept = []
+    for part in parts:
+        if part in _ENVIRONMENTS:
+            environment = _ENVIRONMENTS[part]
+        elif part not in _NOISE:
+            kept.append(part)
+    return kept, environment
+
+
+def _token_match(a: str, b: str) -> float:
+    if a == b:
+        return 1.0
+    short, long_ = sorted((a, b), key=len)
+    # An abbreviation: 'fin' for 'finance', 'hr' for 'humanresources'.
+    if len(short) >= 2 and long_.startswith(short):
+        return 0.8 if len(short) >= 3 else 0.6
+    return 0.0
+
+
+def similarity(a: Optional[str], b: Optional[str]) -> float:
+    """0..1 token similarity that ignores noise words, case, separators and environments."""
+
+    ta, _ = tokens(a)
+    tb, _ = tokens(b)
+    if not ta or not tb:
+        return 0.0
+    if ta == tb:
+        return 1.0
+    scores = [max(_token_match(x, y) for y in tb) for x in ta]
+    scores_back = [max(_token_match(x, y) for y in ta) for x in tb]
+    return round((sum(scores) / len(ta) + sum(scores_back) / len(tb)) / 2, 3)
+
+
+def _confidence(score: float, env_mismatch: bool) -> Optional[str]:
+    level = (
+        HIGH
+        if score >= 0.95
+        else MEDIUM if score >= 0.7 else LOW if score >= 0.45 else None
+    )
+    if level and env_mismatch:
+        # 'sales-dev' is not where 'Sales-prod' data belongs: never above Low.
+        return LOW if level != LOW else None
+    return level
+
+
+def best_matches(
+    hints: Iterable[str], candidates: Iterable[Dict[str, Any]], limit: int = 5
+) -> List[Dict[str, Any]]:
+    """Candidates (``{id, name}``) ranked by their best similarity to any hint."""
+
+    hints = [h for h in hints if h]
+    ranked = []
+    for candidate in candidates:
+        best, why = 0.0, None
+        for hint in hints:
+            score = similarity(hint, candidate.get("name"))
+            if score > best:
+                best, why = score, hint
+        if not why:
+            continue
+        env_a = tokens(why)[1]
+        env_b = tokens(candidate.get("name"))[1]
+        mismatch = bool(env_a and env_b and env_a != env_b)
+        confidence = _confidence(best, mismatch)
+        if confidence:
+            ranked.append(
+                {
+                    "id": candidate.get("id"),
+                    "name": candidate.get("name"),
+                    "score": best,
+                    "confidence": confidence,
+                    "reason": f"Its name matches '{why}'"
+                    + (" (but is another environment)" if mismatch else ""),
+                }
+            )
+    order = {HIGH: 0, MEDIUM: 1, LOW: 2}
+    ranked.sort(key=lambda r: (order[r["confidence"]], -r["score"], str(r["name"])))
+    return ranked[:limit]
+
+
+def writable(workspace: Dict[str, Any]) -> bool:
+    role = workspace.get("role")
+    return role is None or role in WRITER_ROLES
+
+
+def recommend(
+    hints: Iterable[str],
+    domains: List[Dict[str, Any]],
+    workspaces: List[Dict[str, Any]],
+    lakehouses: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """A recommended domain, workspace and lakehouse for a source group, each with a
+    confidence and a reason; ``None`` where nothing is credible (create new instead).
+
+    Workspaces: those in the recommended domain first; a Viewer workspace is never
+    recommended. A Low recommendation is shown but never pre-applied.
+    """
+
+    hints = list(hints)
+    domain = next(iter(best_matches(hints, domains, 1)), None)
+    pool = [w for w in workspaces if writable(w)]
+    in_domain = [w for w in pool if domain and w.get("domainId") == domain["id"]]
+    workspace = next(iter(best_matches(hints, in_domain or pool, 1)), None)
+    if workspace is None and in_domain and domain and domain["confidence"] == HIGH:
+        # One workspace in the matching domain is a reasonable, if weaker, answer.
+        only = in_domain[0] if len(in_domain) == 1 else None
+        if only:
+            workspace = {
+                "id": only["id"],
+                "name": only["name"],
+                "score": 0.5,
+                "confidence": MEDIUM,
+                "reason": f"The only workspace in the domain '{domain['name']}' you can write to",
+            }
+    lakehouse = (
+        next(iter(best_matches(hints, lakehouses, 1)), None) if lakehouses else None
+    )
+    return {"domain": domain, "workspace": workspace, "lakehouse": lakehouse}
+
+
+def overall(rec: Dict[str, Any]) -> Optional[str]:
+    """The weakest confidence among the parts that were recommended."""
+
+    order = {HIGH: 0, MEDIUM: 1, LOW: 2}
+    levels = [rec[k]["confidence"] for k in ("workspace", "lakehouse") if rec.get(k)]
+    if not levels:
+        return None
+    return max(levels, key=lambda c: order[c])
+
+
+def may_bulk_accept(rec_confidence: Optional[str]) -> bool:
+    """Only a High recommendation is ever applied without the person choosing it."""
+
+    return rec_confidence == HIGH
+
+
+def needs_confirmation(count: int) -> bool:
+    return count > BULK_CONFIRM_OVER
+
+
+# -- the map as decisions -------------------------------------------------------------------
+def entry(decisions: Any, gid: str) -> Optional[Dict[str, Any]]:
+    """The recorded destination of a source group, or None."""
+
+    value = decisions.get(subject(gid), ASPECT)
+    return value if isinstance(value, dict) and value else None
+
+
+def planned_workspace(value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """``{"name", "capacity_id", "domain_id"}`` when the entry creates a workspace."""
+
+    ws = (value or {}).get("workspace") or {}
+    return ws.get("new")
+
+
+def planned_lakehouse(value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    lh = (value or {}).get("lakehouse") or {}
+    return lh.get("new")
+
+
+def validate(value: Any) -> Optional[str]:
+    """Why a destination-map value is not acceptable, or None."""
+
+    if not isinstance(value, dict):
+        return "The destination must be an object."
+    ws = value.get("workspace")
+    if not isinstance(ws, dict) or not (ws.get("id") or ws.get("new")):
+        return "Choose a workspace (existing or new)."
+    new = ws.get("new")
+    if new is not None:
+        if not str(new.get("name") or "").strip():
+            return "A new workspace needs a name."
+        if not new.get("capacity_id"):
+            return "A new workspace needs a capacity."
+    lh = value.get("lakehouse")
+    if lh is not None and not (lh.get("id") or (lh.get("new") or {}).get("name")):
+        return "Choose a lakehouse (existing or new) or leave it out."
+    return None
+
+
+def summarize(value: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Display parts of an entry: names and whether each part is planned."""
+
+    value = value or {}
+    ws = value.get("workspace") or {}
+    lh = value.get("lakehouse") or {}
+    return {
+        "domain": (value.get("domain") or {}).get("name"),
+        "workspace": ws.get("name") or (ws.get("new") or {}).get("name"),
+        "workspace_new": bool(ws.get("new")),
+        "lakehouse": lh.get("name") or (lh.get("new") or {}).get("name"),
+        "lakehouse_new": bool(lh.get("new")),
+    }

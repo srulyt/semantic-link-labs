@@ -387,6 +387,33 @@ class FakeFabric(FabricAdapter):
         return self.default_labels.get(domain_id)
 
     # -- phase 2 writes ---------------------------------------------------------------
+    def list_capacities(self):
+        return [{"id": "cap-1", "displayName": "F64 shared", "sku": "F64"}]
+
+    def create_workspace(self, name, capacity_id):
+        self.writes.append(("create_workspace", name, capacity_id))
+        self._maybe_fail("create_workspace")
+        ws = {
+            "id": f"66666666-0000-0000-0000-{len(self.workspaces):012d}",
+            "name": name,
+        }
+        self.workspaces.append(ws)
+        self.workspace_domain[ws["id"]] = None
+        return {"id": ws["id"], "displayName": name}
+
+    def create_lakehouse(self, workspace_id, name):
+        self.writes.append(("create_lakehouse", workspace_id, name))
+        self._maybe_fail("create_lakehouse")
+        item = {
+            "id": f"77777777-0000-0000-0000-{sum(len(v) for v in self.items.values()):012d}",
+            "type": "Lakehouse",
+            "displayName": name,
+            "description": "",
+            "tags": [],
+        }
+        self.items.setdefault(workspace_id, []).append(item)
+        return {"id": item["id"]}
+
     def create_domain(self, name, description, parent_id):
         self.writes.append(("create_domain", name, parent_id))
         self._maybe_fail("create_domain")
