@@ -421,6 +421,10 @@ class DestinationsMixin:
         return found
 
     def dest_accept_preview(self, data: Dict[str, Any]) -> None:
+        if data.get("cancel"):
+            self._dest_preview = None
+            self._publish_destinations()
+            return
         gids = data.get("gids")
         found = self._accept_candidates(gids if isinstance(gids, list) else None)
         total = sum(g["items"] for g in found)

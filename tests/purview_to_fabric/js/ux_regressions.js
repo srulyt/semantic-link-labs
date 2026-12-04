@@ -161,6 +161,26 @@ const live = require("./live.js");
   skew += 20000; await click($('[data-tab="home"]') || $('[data-tab="connect"]'));
   out(/1 new suggestion from Test Agent/.test(noticeText()), "a proposal read in by an own action in between is still noticed: " + noticeText());
   Date.now = realNow;
+  // Decide redesign: the hero, the destination map, the picker and the planned create.
+  await click($('[data-tab="decide"]'));
+  if ($('[data-queue="needs"]')) await click($('[data-queue="needs"]'));
+  out(!!$('[data-testid="decisions-left"]') && /\d/.test($('[data-testid="decisions-left"]').textContent), "Decide shows the decisions-left hero");
+  const whereBtn = $('[data-testid="queue-where"]');
+  if (whereBtn) {
+    await click(whereBtn);
+    out(!!$('[data-testid="dest-row"]') && !!$("[data-dest-status]"), "'Where it goes' lists one row per source");
+    const choose = $("[data-dest-choose]");
+    await click(choose);
+    out(!!$('[data-testid="dest-picker"]'), "Choose opens the picker");
+    await click($("[data-create-open]"));
+    out(!!$('[data-create="name"]') && !!$('[data-create="capacity"]'), "create-new asks for a name and a capacity");
+    await click($("[data-pick-close]"));
+    out(!$('[data-testid="dest-picker"]'), "Close dismisses the picker");
+    await click($("[data-accept-preview]"));
+    out(!!$("[data-accept-apply]") || /No High-confidence/.test($(".slls-p2f-decide-main").textContent), "accepting recommendations shows a preview first");
+    await click($('[data-queue="needs"]'));
+    out(!$('[data-testid="dest-row"]'), "a queue leaves the map");
+  } else out(true, "no destination groups in this estate (skipped)");
   // Opening in Fabric without a Purview sign-in: a neutral choice, never a red "Blocked".
   t.apply({ connection: { purview_account: "contoso", tenant_id: "t", blocked: true, purview_sign_in_needed: true, purview_auth_failure: "notebook_identity_unsupported", message: "A Purview access token could not be obtained", source_access: { available: false, detail: "x" } } });
   await t.settle();

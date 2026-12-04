@@ -34,7 +34,9 @@ def test_ux_regressions_in_the_real_widget():
         capture_output=True,
         text=True,
         cwd=ROOT,
-        env=dict(os.environ, P2F_PYTHON=sys.executable, PYTHONPATH=ROOT),
+        env=dict(
+            os.environ, P2F_PYTHON=sys.executable, PYTHONPATH=os.path.join(ROOT, "src")
+        ),
         timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr[-2000:]

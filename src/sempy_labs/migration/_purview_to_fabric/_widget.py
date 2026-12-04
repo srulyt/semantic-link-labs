@@ -155,6 +155,18 @@ _WIDGET_CSS = """
 .slls-p2f-search svg { position:absolute; left:10px; top:10px; width:15px; height:15px; color:var(--ui-text-tertiary); }
 .slls-p2f-search input { padding-left:32px; }
 .slls-p2f-progress { margin:12px 0; }
+.slls-p2f-hero { display:flex; align-items:center; gap:16px; padding:12px 16px; margin-bottom:12px; border:1px solid var(--ui-border); border-radius:10px; background:var(--ui-bg-primary); }
+.slls-p2f-hero-n { font-size:34px; font-weight:600; font-variant-numeric:tabular-nums; line-height:1; min-width:64px; text-align:right; }
+.slls-p2f-hero-text { flex:1; min-width:0; }
+.slls-p2f-hero-text .slls-p2f-track { margin-top:8px; }
+.slls-p2f-pickgrid { display:grid; grid-template-columns:1fr 1.4fr; gap:12px; margin-top:10px; }
+.slls-p2f-pickgrid.grouped { grid-template-columns:200px 1.2fr 1.4fr; }
+.slls-p2f-pickcol { min-width:0; max-height:340px; overflow:auto; border:1px solid var(--ui-border); border-radius:8px; padding:6px; }
+.slls-p2f-pickrow { display:flex; justify-content:space-between; gap:8px; align-items:center; width:100%; text-align:left; padding:6px 8px; border:0; border-radius:6px; background:transparent; color:inherit; font:inherit; cursor:pointer; }
+.slls-p2f-pickrow:hover, .slls-p2f-pickrow.active { background:var(--ui-bg-secondary); }
+.slls-p2f-pickrow.active { box-shadow:inset 3px 0 0 var(--ui-accent); }
+.slls-p2f-pickrow[aria-disabled="true"] { opacity:.6; cursor:not-allowed; }
+.slls-p2f-picker { position:fixed; inset:48px 7%; z-index:50; overflow:auto; margin:0; background:var(--ui-bg-secondary); box-shadow:0 0 0 100vmax rgba(0,0,0,.38), 0 12px 40px rgba(0,0,0,.35); }
 .slls-p2f-track { height:8px; border-radius:999px; background:var(--ui-bg-secondary); border:1px solid var(--ui-border); overflow:hidden; }
 .slls-p2f-fill { height:100%; background:var(--ui-accent); transition:width .3s cubic-bezier(.4,0,.2,1); }
 .slls-p2f-progress-label { margin-top:6px; font-size:12px; color:var(--ui-text-secondary); }
@@ -735,7 +747,9 @@ function render({ model, el }) {
     function askConfirm(text, payload) { s.confirm = { text, payload }; drawDecide(); }
     function decideRail(qs, q) {
         const views = (decideView().views || []).map((v) => `<div class="slls-p2f-row"><button class="slls-p2f-queue" style="flex:1" data-view-open="${esc(v.id)}" title="Saved by ${esc(v.by)}">${esc(v.name)}</button><button class="slls-p2f-caret" data-view-delete="${esc(v.id)}" aria-label="Delete the view ${esc(v.name)}" title="Delete">×</button></div>`).join("");
-        return `<div class="slls-p2f-rail" role="tablist" aria-label="Work queues">${QUEUES.map(([k, t]) => `<button class="slls-p2f-queue ${q === k ? "active" : ""}" data-queue="${k}">${esc(t)}<span class="n">${esc(num(qs[k]))}</span></button>`).join("")}
+        const whereT = (destView().totals || {});
+        const whereBtn = whereT.groups ? `<button class="slls-p2f-queue ${s.where ? "active" : ""}" data-where-open data-testid="queue-where">Where it goes<span class="n">${esc(num(whereT.unassigned + whereT.incomplete))}</span></button>` : "";
+        return `<div class="slls-p2f-rail" role="group" aria-label="Work queues">${QUEUES.map(([k, t]) => `<button class="slls-p2f-queue ${q === k && !s.where ? "active" : ""}" data-queue="${k}">${esc(t)}<span class="n">${esc(num(qs[k]))}</span></button>`).join("")}${whereBtn}
             <div class="slls-p2f-railhead">Saved views</div>${views || '<div class="slls-p2f-muted" style="padding:0 10px">None yet.</div>'}
             <div class="slls-p2f-row" style="padding:4px 0"><input class="slls-p2f-input" data-view-name placeholder="Name this view" aria-label="View name" value="${esc(s.viewName || "")}"><button class="slls-p2f-btn" data-view-save ${busyAttr()}>Save</button></div></div>`;
     }
@@ -881,6 +895,103 @@ function render({ model, el }) {
             ${sec("Source objects", objs)}${sec("Waits for", deps)}${sec("History", hist || '<div class="slls-p2f-muted">No decisions yet.</div>')}
             <div class="slls-p2f-dsec"><h4>Comments</h4>${commentsBlock(Object.assign({}, op, { comments: d.comments, comments_total: (d.comments || []).length }))}</div></aside>`;
     }
+    // ---------------------------------------------------------------- Where it goes (destination map)
+    const destView = () => model.get("dest_view") || {};
+    const destPick = () => model.get("dest_pick") || {};
+    const CONF_CLASS = { high: "good", medium: "warn", low: "" };
+    const confPill = (c) => c ? pill(`${c[0].toUpperCase()}${c.slice(1)} confidence`, CONF_CLASS[c] || "") : "";
+    const entryText = (e) => e ? `${e.domain ? `${esc(e.domain)} \u203a ` : ""}<strong>${esc(e.workspace)}</strong>${e.workspace_new ? " (new, planned)" : ""}${e.lakehouse ? ` \u203a ${esc(e.lakehouse)}${e.lakehouse_new ? " (new, planned)" : ""}` : ""}` : "";
+    function recToValue(rec) {
+        const part = (x) => x ? { id: x.id, name: x.name } : null;
+        return { workspace: part(rec.workspace), lakehouse: part(rec.lakehouse), domain: part(rec.domain) };
+    }
+    function heroHtml(dv) {
+        const left = dv.left || 0;
+        const groups = (view("groups").rows || []).slice().sort((a, b) => b.count - a.count);
+        const total = groups.reduce((n, g) => n + g.count, 0);
+        const top = groups.slice(0, 5).reduce((n, g) => n + g.count, 0);
+        const share = total ? Math.round(100 * top / total) : 0;
+        const done = Math.max(0, (dv.total || 0) - left);
+        const pct = dv.total ? Math.round(100 * done / dv.total) : (left ? 0 : 100);
+        const where = destView().totals || {};
+        const hint = groups.length > 5 && share >= 50 ? `The largest 5 groups cover ${share}% of the work.` : "";
+        return `<div class="slls-p2f-hero" data-testid="decide-hero"><div class="slls-p2f-hero-n" data-testid="decisions-left">${esc(num(left))}</div>
+            <div class="slls-p2f-hero-text"><strong>${left === 1 ? "decision left" : "decisions left"}</strong><div class="slls-p2f-muted">${esc(num(done))} of ${esc(num(dv.total || 0))} resolved${hint ? ` \u00b7 ${esc(hint)}` : ""}</div>
+            <div class="slls-p2f-track" role="progressbar" aria-label="Decisions resolved" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="slls-p2f-fill" style="width:${pct}%"></div></div></div>
+            ${where.groups ? `<button class="slls-p2f-btn" data-where-open title="Choose where each source lands in Fabric">Where it goes: ${esc(num(where.assigned))} of ${esc(num(where.groups))} set</button>` : ""}</div>`;
+    }
+    function previewHtml(v) {
+        const p = v.preview;
+        if (!p) return "";
+        if (!p.groups) return banner("", I.info, `No High-confidence recommendation is waiting. <button class="slls-p2f-btn" data-accept-cancel>Close</button>`);
+        const rows = (p.rows || []).map((r) => `<tr><td>${esc(r.label)}</td><td class="num">${esc(num(r.items))}</td><td><strong>${esc(r.workspace)}</strong>${r.lakehouse ? ` \u203a ${esc(r.lakehouse)}` : ""}<div class="slls-p2f-muted">${esc(r.reason)}</div></td></tr>`);
+        const warn = p.confirm ? `<p><strong>This changes ${esc(num(p.items))} items.</strong> More than 500 items need an explicit confirmation. <label class="slls-p2f-check"><input type="checkbox" data-accept-confirm ${s.acceptConfirm ? "checked" : ""}><span>I have reviewed the list and want to apply it</span></label></p>` : "";
+        return card(I.check, `Accept ${num(p.groups)} High-confidence recommendations?`, `<p class="slls-p2f-hint">Only High recommendations are included. Each can be changed or cleared afterwards, and the change can be undone.</p>${table(["Source", "Items", "Lands in"], rows, "")}${p.groups > rows.length ? `<p class="slls-p2f-muted">The first ${esc(rows.length)} of ${esc(num(p.groups))} are listed.</p>` : ""}${warn}`,
+            `<button class="slls-p2f-btn primary" data-accept-apply ${p.confirm && !s.acceptConfirm ? "disabled" : busyAttr()}>Apply ${esc(num(p.groups))}</button> <button class="slls-p2f-btn" data-accept-cancel>Cancel</button>`);
+    }
+    function whereHtml() {
+        const v = destView();
+        const t = v.totals || {};
+        if (!t.groups) return card(I.database, "Where it goes", `<p class="slls-p2f-hint">Nothing here needs a destination yet. Shortcuts and mirrored databases appear once the plan has them.</p>`);
+        const params = v.params || {};
+        const stat = ([k, n]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(num(n))}</div></div>`;
+        const cards = [["Sources", t.groups], ["Set", t.assigned], ["Need a destination", t.unassigned], ["Need a lakehouse", t.incomplete], ["New workspaces planned", t.new_workspaces], ["New lakehouses planned", t.new_lakehouses]].map(stat).join("");
+        const rows = (v.rows || []).map((g) => {
+            const rec = g.recommendation;
+            let cell;
+            if (g.entry) cell = `${entryText(g.entry)}${g.status === "incomplete" ? ` ${pill("needs a lakehouse", "warn")}` : ""}`;
+            else if (rec && (rec.workspace || rec.domain)) cell = `<span class="slls-p2f-muted">Suggested:</span> ${rec.domain ? `${esc(rec.domain.name)} \u203a ` : ""}<strong>${esc((rec.workspace || {}).name || "")}</strong>${rec.lakehouse ? ` \u203a ${esc(rec.lakehouse.name)}` : ""} ${confPill(rec.confidence)}<div class="slls-p2f-muted">${esc(((rec.workspace || rec.domain) || {}).reason || "")}</div>`;
+            else cell = `<span class="slls-p2f-muted">${v.params && v.params.active === undefined && !(g.recommendation) ? "No suggestion yet" : "No suggestion"}</span>`;
+            const canUse = !g.entry && rec && rec.workspace && rec.confidence && rec.confidence !== "low" && (g.family !== "shortcut" || rec.lakehouse);
+            const acts = `${canUse ? `<button class="slls-p2f-btn" data-dest-use="${esc(g.gid)}" ${busyAttr()}>Use suggestion</button> ` : ""}<button class="slls-p2f-btn ${g.entry ? "" : "primary"}" data-dest-choose="${esc(g.gid)}" data-label="${esc(g.label)}" data-family="${esc(g.family)}">${g.entry ? "Change" : "Choose\u2026"}</button>${g.entry ? ` <button class="slls-p2f-link" data-dest-clear="${esc(g.gid)}" ${busyAttr()}>Clear</button>` : ""}`;
+            return `<tr class="${s.pickGid === g.gid ? "sel" : ""}" data-testid="dest-row"><td><strong>${esc(g.label)}</strong><div class="slls-p2f-muted">${esc(g.kind_label)} \u00b7 ${esc(num(g.items))} item(s)${g.open ? ` \u00b7 ${esc(num(g.open))} open` : ""}</div></td><td>${cell}</td><td>${acts}</td></tr>`;
+        });
+        const first = (v.offset || 0) + 1, last = Math.min(v.rows_total, (v.offset || 0) + (v.page || 25));
+        const pager2 = `<div class="slls-p2f-toolbar"><div class="slls-p2f-search">${I.search}<input class="slls-p2f-input" data-dest-search placeholder="Search sources (press Enter)" aria-label="Search sources" value="${esc(params.query || "")}"></div>
+            <select class="slls-p2f-input slls-p2f-facet" data-dest-status aria-label="Show">${[["", "All sources"], ["unassigned", "Need a destination"], ["incomplete", "Need a lakehouse"], ["assigned", "Set"]].map(([a, b]) => option(a, b, params.status || "")).join("")}</select>
+            <button class="slls-p2f-btn primary" data-accept-preview ${t.unassigned ? busyAttr() : "disabled"} title="Review the High-confidence recommendations before applying them">Review High recommendations</button>
+            <span class="slls-p2f-muted">${esc(num(first))}\u2013${esc(num(last))} of ${esc(num(v.rows_total))}</span>
+            <button class="slls-p2f-btn" data-dest-page="${(v.offset || 0) - (v.page || 25)}" ${(v.offset || 0) ? "" : "disabled"}>Previous</button><button class="slls-p2f-btn" data-dest-page="${(v.offset || 0) + (v.page || 25)}" ${last < v.rows_total ? "" : "disabled"}>Next</button></div>`;
+        const replan = v.replan_seconds ? `<p class="slls-p2f-muted">The last change re-planned in ${esc(v.replan_seconds)} s.</p>` : "";
+        return card(I.database, "Where everything goes", `<p class="slls-p2f-hint">Choose once per source where its shortcuts or mirrors land in Fabric (domain \u203a workspace \u203a lakehouse). Every item inherits it unless a rule or its own decision says otherwise. Creating a workspace or lakehouse is only planned here; it runs when you approve it.</p>${v.note ? banner("", I.info, esc(v.note)) : ""}<div class="slls-p2f-cards">${cards}</div>${previewHtml(v)}${pager2}${table(["Source", "Destination", "Action"], rows, "No source matches.")}${replan}`) + pickerHtml();
+    }
+    function pickerHtml() {
+        if (!s.pickGid) return "";
+        const p = destPick();
+        const pk = s.pickState = s.pickState || { query: "", domain: null };
+        const label0 = s.pickLabel || "";
+        const shortcut = s.pickFamily === "shortcut";
+        const doms = p.domains || [];
+        const domainCol = p.grouped
+            ? `<div class="slls-p2f-pickcol" aria-label="Domains"><div class="slls-p2f-railhead">Domains</div><button class="slls-p2f-queue ${pk.domain === null ? "active" : ""}" data-pick-domain="__all">All workspaces<span class="n">${esc(num(p.workspaces_total_all || (doms.reduce((n, d) => n + d.count, 0) + (p.unassigned || 0))))}</span></button>${doms.map((d) => `<button class="slls-p2f-queue ${pk.domain === d.id ? "active" : ""}" data-pick-domain="${esc(d.id)}">${esc(d.name)}<span class="n">${esc(num(d.count))}</span></button>`).join("")}<button class="slls-p2f-queue ${pk.domain === "" ? "active" : ""}" data-pick-domain="__none">No domain<span class="n">${esc(num(p.unassigned || 0))}</span></button></div>` : "";
+        const ws = (p.workspaces || []).map((w) => `<button class="slls-p2f-pickrow ${pk.workspace === w.id ? "active" : ""}" data-pick-ws="${esc(w.id)}" data-name="${esc(w.name)}" data-domain="${esc(w.domainId || "")}" ${w.writable ? "" : "aria-disabled=\"true\""}><span>${esc(w.name)}</span><span>${w.recommended ? confPill(w.recommended) : ""} ${w.role ? pill(w.role, w.writable ? "" : "warn") : ""}${w.writable ? "" : ` <span class="slls-p2f-muted">read only</span>`}</span></button>`).join("");
+        const wsPager = `<div class="slls-p2f-row"><span class="slls-p2f-muted">${esc(num(p.workspaces_total || 0))} workspace(s)</span><button class="slls-p2f-btn" data-pick-page="${(p.offset || 0) - (p.page || 40)}" ${(p.offset || 0) ? "" : "disabled"}>Previous</button><button class="slls-p2f-btn" data-pick-page="${(p.offset || 0) + (p.page || 40)}" ${(p.offset || 0) + (p.page || 40) < (p.workspaces_total || 0) ? "" : "disabled"}>Next</button></div>`;
+        const items = p.items;
+        const itemRowsHtml = items ? (items.rows || []).map((i) => `<tr><td><button class="slls-p2f-link" data-pick-item="${esc(i.id)}" data-name="${esc(i.name)}">${esc(i.name)}</button><div class="slls-p2f-muted">${esc(i.description)}</div></td><td>${esc(i.type)}</td></tr>`) : [];
+        const itemsCol = pk.workspace ? `<div class="slls-p2f-pickcol"><div class="slls-p2f-railhead">${shortcut ? "Lakehouses in " : "Workspace "}${esc(pk.workspaceName || "")}</div>${shortcut ? `${table(["Name", "Type"], itemRowsHtml, items ? "No lakehouse found. Create one below." : "Loading\u2026")}${items && items.source === "listing" ? `<div class="slls-p2f-muted">Catalog search is unavailable; showing a plain listing.</div>` : ""}` : ""}
+            <div class="slls-p2f-row">${shortcut ? `<input class="slls-p2f-input" data-pick-newlh placeholder="Or create a new lakehouse named\u2026" aria-label="New lakehouse name" value="${esc(pk.newLakehouse || "")}">` : ""}<button class="slls-p2f-btn primary" data-pick-confirm ${busyAttr()}>${shortcut ? "Use this workspace and lakehouse" : "Use this workspace"}</button></div></div>` : `<div class="slls-p2f-pickcol slls-p2f-muted">Choose a workspace${shortcut ? " to see its lakehouses" : ""}.</div>`;
+        const caps = p.capacities || [];
+        const cf = s.createForm;
+        const create = cf ? `<div class="slls-p2f-groupform"><strong>Create a new workspace (planned; it runs only when approved)</strong>
+            <div class="slls-p2f-row"><input class="slls-p2f-input" data-create="name" placeholder="Workspace name" aria-label="New workspace name" value="${esc(cf.name || "")}">
+            <select class="slls-p2f-input" data-create="capacity" aria-label="Capacity">${option("", caps.length ? "Capacity\u2026" : "No assignable capacity", cf.capacity || "")}${caps.map((c) => option(c.id, `${c.displayName || c.id}${c.sku ? ` (${c.sku})` : ""}`, cf.capacity || "")).join("")}</select>
+            ${doms.length ? `<select class="slls-p2f-input" data-create="domain" aria-label="Domain">${option("", "No domain", cf.domain || "")}${doms.map((d) => option(d.id, d.name, cf.domain || "")).join("")}</select>` : ""}
+            ${shortcut ? `<input class="slls-p2f-input" data-create="lakehouse" placeholder="New lakehouse name" aria-label="New lakehouse name" value="${esc(cf.lakehouse || "")}">` : ""}</div>
+            <div class="slls-p2f-row"><button class="slls-p2f-btn primary" data-create-save ${busyAttr()}>Plan this workspace</button><button class="slls-p2f-btn" data-create-cancel>Cancel</button></div>
+            <div class="slls-p2f-muted">Needs permission to create workspaces and assign them to the capacity${doms.length ? ", and a domain admin or contributor role to assign the domain" : ""}. Review &amp; approve checks this.</div></div>` : "";
+        return `<div class="slls-p2f-card slls-p2f-picker" data-testid="dest-picker" role="dialog" aria-label="Choose a destination"><div class="slls-p2f-card-head"><h3 class="slls-p2f-card-title">Choose where ${esc(label0)} goes</h3><button class="slls-p2f-btn" data-pick-close>Close</button></div>
+            ${p.note ? banner("", I.info, esc(p.note)) : ""}
+            <div class="slls-p2f-toolbar"><div class="slls-p2f-search">${I.search}<input class="slls-p2f-input" data-pick-search placeholder="Search workspaces (press Enter)" aria-label="Search workspaces" value="${esc(pk.query || "")}"></div><button class="slls-p2f-btn" data-create-open>+ Create new workspace (planned)</button></div>
+            ${create}<div class="slls-p2f-pickgrid ${p.grouped ? "grouped" : ""}">${domainCol}<div class="slls-p2f-pickcol"><div class="slls-p2f-railhead">Workspaces</div>${ws || '<div class="slls-p2f-muted">No workspace matches.</div>'}${wsPager}</div>${itemsCol}</div></div>`;
+    }
+    function pickRequest(extra = {}) {
+        const pk = s.pickState = s.pickState || { query: "", domain: null };
+        Object.assign(pk, extra.state || {});
+        const payload = { query: pk.query || "", hint: s.pickLabel || "", offset: extra.offset || 0 };
+        if (pk.domain !== null && pk.domain !== undefined) payload.domain_id = pk.domain;
+        if (pk.workspace) { payload.workspace_id = pk.workspace; payload.types = ["Lakehouse"]; }
+        dispatch("dest_pick", payload);
+    }
     function drawDecide() {
         const box = pane("decide");
         if (needPlan(box)) return;
@@ -889,17 +1000,18 @@ function render({ model, el }) {
         const q = dp.rule && !dp.queue ? "" : dp.queue || "needs";
         let main;
         // A suggested rule being accepted is previewed above the suggestions (AC-73.7).
-        if (q === "suggestions") main = (dv.rule_preview ? rulesHtml({ rule_preview: dv.rule_preview }) : "") + suggestionsHtml();
+        if (s.where) { main = whereHtml(); }
+        else if (q === "suggestions") main = (dv.rule_preview ? rulesHtml({ rule_preview: dv.rule_preview }) : "") + suggestionsHtml();
         else if (q === "matching") main = matchingHtml();
         else {
             const confirm = s.confirm ? banner("", I.alert, `${esc(s.confirm.text)} <button class="slls-p2f-btn primary" data-confirm ${busyAttr()}>Confirm</button> <button class="slls-p2f-btn" data-confirm-cancel>Cancel</button>`) : "";
             main = confirm + rulesHtml(dv) + bulkBar() + facetBar(dv) + groupsHtml();
         }
-        const grouped = q !== "suggestions" && q !== "matching";
-        const detail = detailHtml() || (grouped ? `<aside class="slls-p2f-detail slls-p2f-detail-empty" aria-label="Operation details">${K.empty("inbox", "Select an operation", "Expand a group and pick an operation to see what changes, why, and what you can do. Use j / k to move between operations.")}</aside>` : "");
+        const grouped = !s.where && q !== "suggestions" && q !== "matching";
+        const detail = s.where ? "" : (detailHtml() || (grouped ? `<aside class="slls-p2f-detail slls-p2f-detail-empty" aria-label="Operation details">${K.empty("inbox", "Select an operation", "Expand a group and pick an operation to see what changes, why, and what you can do. Use j / k to move between operations.")}</aside>` : ""));
         const waves = ((dv.facets || {}).wave || []).filter(([v]) => v && v !== "__none");
         const conns = `<datalist id="slls-p2f-until">${waves.map(([v]) => `<option value="${esc(v)}">`).join("")}</datalist><datalist id="slls-p2f-connections">${(model.get("connections") || []).map((c) => `<option value="${esc(c.id)}" label="${esc(`${c.name || ""} (${c.type || ""})`)}">`).join("")}</datalist>`;
-        box.innerHTML = conns + `<div class="slls-p2f-decide ${detail ? "with-detail" : ""}">${decideRail(dv.queues || {}, q)}<div class="slls-p2f-decide-main">${main}</div>${detail}</div>`;
+        box.innerHTML = conns + heroHtml(dv) + `<div class="slls-p2f-decide ${detail ? "with-detail" : ""}">${decideRail(dv.queues || {}, q)}<div class="slls-p2f-decide-main">${main}</div>${detail}</div>`;
     }
     function drawExecute() {
         const box = pane("execute");
@@ -1182,6 +1294,7 @@ function render({ model, el }) {
     // between progress messages from the notebook.
     s.activeAt = Date.now();
     ["click", "keydown"].forEach((name) => root.addEventListener(name, () => { s.activeAt = Date.now(); }, true));
+    root.addEventListener("keydown", (e) => { if (e.key === "Escape" && s.pickGid) { s.pickGid = null; s.createForm = null; drawDecide(); } });
     const onFocus = () => { if (root.isConnected) pollReviews(); };
     window.addEventListener("focus", onFocus);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onFocus);
@@ -1448,8 +1561,86 @@ function render({ model, el }) {
             dispatch("view", Object.assign({ view: "groups", [k]: "", [`${k}_label`]: "" }, k === "sub" && !p.sub ? { source: "" } : {}, k === "rule" ? { queue: "needs" } : {}));
             return;
         }
+        if (event.target.closest("[data-where-open]")) { s.where = true; s.pickGid = null; dispatch("dest_view", { offset: 0, query: "", status: "" }); drawDecide(); return; }
+        const dUse = event.target.closest("[data-dest-use]");
+        if (dUse) {
+            const row = (destView().rows || []).find((r) => r.gid === dUse.dataset.destUse);
+            if (row && row.recommendation) dispatch("dest_set", { gid: row.gid, value: recToValue(row.recommendation) });
+            return;
+        }
+        const dClear = event.target.closest("[data-dest-clear]");
+        if (dClear) { dispatch("dest_set", { gid: dClear.dataset.destClear, value: null }); return; }
+        const dChoose = event.target.closest("[data-dest-choose]");
+        if (dChoose) {
+            s.pickGid = dChoose.dataset.destChoose; s.pickLabel = dChoose.dataset.label; s.pickFamily = dChoose.dataset.family;
+            s.pickState = { query: "", domain: null }; s.createForm = null;
+            pickRequest();
+            drawDecide();
+            return;
+        }
+        const dPage = event.target.closest("[data-dest-page]");
+        if (dPage) { dispatch("dest_view", { offset: Math.max(0, Number(dPage.dataset.destPage)) }); return; }
+        if (event.target.closest("[data-accept-preview]")) { s.acceptConfirm = false; dispatch("dest_accept_preview", {}); return; }
+        if (event.target.closest("[data-accept-cancel]")) { s.acceptConfirm = false; dispatch("dest_accept_preview", { cancel: true }); return; }
+        if (event.target.closest("[data-accept-apply]")) {
+            const p = destView().preview || {};
+            dispatch("dest_accept", { gids: p.gids || [], confirm: !!s.acceptConfirm });
+            return;
+        }
+        if (event.target.closest("[data-pick-close]")) { s.pickGid = null; s.createForm = null; drawDecide(); return; }
+        const pDom = event.target.closest("[data-pick-domain]");
+        if (pDom) {
+            const v = pDom.dataset.pickDomain;
+            pickRequest({ state: { domain: v === "__all" ? null : v === "__none" ? "" : v, workspace: null, workspaceName: "", item: null } });
+            return;
+        }
+        const pWs = event.target.closest("[data-pick-ws]");
+        if (pWs) {
+            if (pWs.getAttribute("aria-disabled") === "true") return;
+            const pk = s.pickState = s.pickState || {};
+            pk.workspace = pWs.dataset.pickWs; pk.workspaceName = pWs.dataset.name; pk.workspaceDomain = pWs.dataset.domain; pk.item = null;
+            if (s.pickFamily === "shortcut") pickRequest(); else drawDecide();
+            return;
+        }
+        const pPage = event.target.closest("[data-pick-page]");
+        if (pPage) { pickRequest({ offset: Math.max(0, Number(pPage.dataset.pickPage)) }); return; }
+        const pItem = event.target.closest("[data-pick-item]");
+        if (pItem) { s.pickState.item = { id: pItem.dataset.pickItem, name: pItem.dataset.name }; s.pickState.newLakehouse = ""; drawDecide(); return; }
+        if (event.target.closest("[data-pick-confirm]")) {
+            const pk = s.pickState || {};
+            const p = destPick();
+            const ws = (p.workspaces || []).find((w) => w.id === pk.workspace);
+            const value = { workspace: { id: pk.workspace, name: pk.workspaceName }, lakehouse: null, domain: ws && ws.domainId ? { id: ws.domainId, name: ((p.domains || []).find((d) => d.id === ws.domainId) || {}).name || "" } : null };
+            if (s.pickFamily === "shortcut") {
+                if (pk.item) value.lakehouse = pk.item;
+                else if ((pk.newLakehouse || "").trim()) value.lakehouse = { new: { name: pk.newLakehouse.trim() } };
+                else { K.toast("Choose a lakehouse, or name a new one."); return; }
+            }
+            const gid = s.pickGid; s.pickGid = null;
+            dispatch("dest_set", { gid, value });
+            return;
+        }
+        if (event.target.closest("[data-create-open]")) { s.createForm = s.createForm || { name: "", capacity: "", domain: "", lakehouse: "" }; drawDecide(); return; }
+        if (event.target.closest("[data-create-cancel]")) { s.createForm = null; drawDecide(); return; }
+        if (event.target.closest("[data-create-save]")) {
+            const cf = s.createForm || {}, p = destPick();
+            if (!(cf.name || "").trim()) { K.toast("Name the new workspace."); return; }
+            if (!cf.capacity) { K.toast("Choose a capacity for the new workspace."); return; }
+            const cap = (p.capacities || []).find((c) => c.id === cf.capacity) || {};
+            const dom = (p.domains || []).find((d) => d.id === cf.domain);
+            const nw = { name: cf.name.trim(), capacity_id: cf.capacity, capacity_name: cap.displayName || "" };
+            if (dom) { nw.domain_id = dom.id; nw.domain_name = dom.name; }
+            const value = { workspace: { new: nw }, lakehouse: null, domain: dom ? { id: dom.id, name: dom.name } : null };
+            if (s.pickFamily === "shortcut") {
+                if (!(cf.lakehouse || "").trim()) { K.toast("Name the new lakehouse."); return; }
+                value.lakehouse = { new: { name: cf.lakehouse.trim() } };
+            }
+            const gid = s.pickGid; s.pickGid = null; s.createForm = null;
+            dispatch("dest_set", { gid, value });
+            return;
+        }
         const queueBtn = event.target.closest("[data-queue]");
-        if (queueBtn) { s.pick = {}; s.allSel = null; s.confirm = null; s.groupForm = null; s.expanded = null; dispatch("view", { view: "groups", queue: queueBtn.dataset.queue }); return; }
+        if (queueBtn) { s.where = false; s.pickGid = null; s.pick = {}; s.allSel = null; s.confirm = null; s.groupForm = null; s.expanded = null; dispatch("view", { view: "groups", queue: queueBtn.dataset.queue }); return; }
         const chip = event.target.closest("[data-chip]");
         if (chip) { const p = decideView().params || {}; s.allSel = null; dispatch("view", { view: "groups", [chip.dataset.chip]: !p[chip.dataset.chip] }); return; }
         const gToggle = event.target.closest("[data-group-toggle]");
@@ -1657,8 +1848,15 @@ function render({ model, el }) {
         if (event.target.matches("[data-bulk-wave]")) { s.bulkWave = event.target.value; }
         if (event.target.matches("[data-bulk-until]")) { s.bulkUntil = event.target.value; }
         if (event.target.matches("[data-view-name]")) { s.viewName = event.target.value; }
+        if (event.target.matches("[data-create]")) { s.createForm = s.createForm || {}; s.createForm[event.target.dataset.create] = event.target.value; }
+        if (event.target.matches("[data-pick-newlh]")) { s.pickState = s.pickState || {}; s.pickState.newLakehouse = event.target.value; s.pickState.item = null; }
     });
     root.addEventListener("change", (event) => {
+        if (event.target.matches("[data-dest-search]")) { dispatch("dest_view", { offset: 0, query: event.target.value.trim() }); return; }
+        if (event.target.matches("[data-dest-status]")) { dispatch("dest_view", { offset: 0, status: event.target.value }); return; }
+        if (event.target.matches("[data-pick-search]")) { pickRequest({ state: { query: event.target.value.trim() } }); return; }
+        if (event.target.matches("[data-accept-confirm]")) { s.acceptConfirm = event.target.checked; drawDecide(); return; }
+        if (event.target.matches("select[data-create]")) { s.createForm = s.createForm || {}; s.createForm[event.target.dataset.create] = event.target.value; return; }
         if (event.target.matches("[data-view-search]")) { dispatch("view", { view: event.target.dataset.viewSearch, query: event.target.value.trim() }); return; }
         if (event.target.matches("[data-decide-search]")) { s.pick = {}; s.allSel = null; dispatch("view", { view: "groups", query: event.target.value.trim() }); return; }
         if (event.target.matches("[data-facet]")) { s.pick = {}; s.allSel = null; dispatch("view", { view: "groups", [event.target.dataset.facet]: event.target.value }); return; }
@@ -1740,12 +1938,12 @@ function render({ model, el }) {
     });
     // Any answer from the notebook means it picked the request up.
     const VIEW_TRAITS = __VIEWS__.map((name) => `view_${name}`);
-    ["status", "busy", "progress", "detail", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.pending = null; }));
+    ["status", "busy", "progress", "detail", "dest_view", "dest_pick", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.pending = null; }));
     // A busy view with no message from the notebook for a long time may have missed
     // the update that ends the step; the controls can then be unlocked here. A step
     // that is still running keeps its order: the notebook runs one action at a time.
     s.heardAt = Date.now();
-    ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
+    ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "dest_view", "dest_pick", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
     s.exportParts = {};
     model.on("change:export", () => {
         const x = model.get("export") || {};
@@ -1769,7 +1967,7 @@ function render({ model, el }) {
         draw();
     });
     model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
-    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "connections", "home", "explore", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => scheduleDraw(name)));
+    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "dest_view", "dest_pick", "connections", "home", "explore", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => scheduleDraw(name)));
     draw();
     if (model.get("auto_connect") && !connected()) {
         model.set("auto_connect", false);
@@ -2730,7 +2928,17 @@ class MigrationController(DestinationsMixin):
                 if r.get("assignee_key")
             },
         }
+        left = len(
+            {
+                r.get("source_qn") or r.get("source_label") or r["op_id"]
+                for r in self.rows
+                if r["queue"] == "needs" and r.get("status") == "needs_decision"
+            }
+        )
+        # The meter's denominator is the most decisions that were ever open.
+        self._decide_total = max(getattr(self, "_decide_total", 0), left)
         self.widget.decide = {
+            "total": self._decide_total,
             "queues": queues.queue_counts(
                 self.rows,
                 len(self._lists.get("suggestions") or []),
@@ -2742,13 +2950,7 @@ class MigrationController(DestinationsMixin):
             ),
             "facets": queues.facet_counts(self.rows, params, labels),
             "params": page["params"],
-            "left": len(
-                {
-                    r.get("source_qn") or r.get("source_label") or r["op_id"]
-                    for r in self.rows
-                    if r["queue"] == "needs" and r.get("status") == "needs_decision"
-                }
-            ),
+            "left": left,
             "rows_total": len(rows),
             "rows_digest": queues.digest(rows),
             "hidden": sum(
