@@ -681,8 +681,9 @@ class DestinationsMixin(GlanceMixin):
             )
             found = result.get("items") or []
             source = result.get("source")
+            fallback = bool(result.get("fallback"))
         except Exception:
-            found, source = [], "unavailable"
+            found, source, fallback = [], "unavailable", False
         found.sort(key=lambda i: str(i.get("displayName")).casefold())
         return {
             "workspace_id": workspace_id,
@@ -699,6 +700,7 @@ class DestinationsMixin(GlanceMixin):
             "offset": offset,
             "page": ITEM_PAGE,
             "source": source,
+            "fallback": fallback,
         }
 
     # -- changing the map ----------------------------------------------------------------

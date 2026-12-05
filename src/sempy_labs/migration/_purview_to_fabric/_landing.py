@@ -1048,8 +1048,9 @@ class LandingPlanner:
         self._plan_curation(op, unit)
 
     def _plan_curation(self, mirror_op: Dict[str, Any], unit: Dict[str, Any]) -> None:
-        """The source database's own description and sensitivity label, on the mirrored
-        database that represents it: the item-equivalent destination (FR-26, FR-27).
+        """The source database's own description, sensitivity label and native tags, on
+        the mirrored database that represents it: the item-equivalent destination
+        (FR-26, FR-27, FR-49).
 
         Table and column metadata stays preserved and is never rolled up (AC-26.4).
         Planned only before the mirror exists, against the identity it is created with
@@ -1151,6 +1152,86 @@ class LandingPlanner:
                         "An authorized reviewer must verify the label exists in this "
                         "tenant and your label policy, and record the review.",
                     )
+        self._plan_mirror_tags(mirror_op, unit, views, workspace_id, item, name, common)
+
+    def _plan_mirror_tags(
+        self, mirror_op, unit, views, workspace_id, item, name, common
+    ) -> None:
+        """The source database's native Data Map tags on the new mirrored database
+        (item-equivalent, FR-49), with the same definition, limit and domain checks as
+        tags on any matched item, so they need no second approval after creation."""
+
+        from sempy_labs.migration._purview_to_fabric._planning import TAGS_PER_ITEM
+
+        keys = [v["object_key"] for v in views]
+        tags = sorted(
+            {k.split(":", 2)[2] for k in self.p._related(keys, "tagged")},
+            key=str.casefold,
+        )
+        if not tags:
+            return
+        definitions = [
+            self.p._tag_definition(tag, before=mirror_op["op_id"]) for tag in tags
+        ]
+        deps = [d["op_id"] for d in definitions]
+        op = _op(
+            f"mirror_tags|{unit['key']}",
+            "apply_item_tags",
+            PHASE_ASSOCIATIONS,
+            f"Tags on the mirrored database '{name}'",
+            source_label=", ".join(tags),
+            destination={
+                "workspace_id": workspace_id,
+                "item_id": item,
+                "item_type": "MirroredDatabase",
+                "tags": [{"op": d} for d in deps],
+            },
+            before={"tag_ids": [], "known": True},
+            after={"tags": tags},
+            requires="Contributor (write) permission on the item",
+            **dict(common, depends_on=sorted(set(common["depends_on"]) | set(deps))),
+        )
+        self.p._apply_edits(op)
+        self.p.ops.append(op)
+        if len(tags) > TAGS_PER_ITEM:
+            _block(
+                op,
+                BLOCKED,
+                f"The database has {len(tags)} tags; a Fabric item takes at most "
+                f"{TAGS_PER_ITEM}. Exclude some; none are dropped silently.",
+            )
+        domain_tags = [
+            tag
+            for tag, d in zip(tags, definitions)
+            if (d["destination"].get("scope") or {}).get("type") == "Domain"
+        ]
+        if not domain_tags:
+            return
+        available = None
+        if isinstance(workspace_id, str):
+            domain, error = self.p._read(
+                f"ws_domain|{workspace_id}",
+                lambda: self.p.fabric.get_workspace_domain(workspace_id),
+            )
+            available = None if error is not None else self.p._domain_lineage(domain)
+        for tag, d in zip(tags, definitions):
+            if tag not in domain_tags:
+                continue
+            scope = d["destination"].get("scope") or {}
+            if available is None:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"The domain of the mirror's workspace cannot be read yet, so domain "
+                    f"tag '{tag}' cannot be checked (AC-49.6).",
+                )
+            elif scope.get("domainId") not in available:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"Domain tag '{tag}' is not available in this workspace's domain "
+                    "(or its parent domain).",
+                )
 
     @staticmethod
     def _mirror_disclosures(family, scope: str, selected: int) -> List[str]:

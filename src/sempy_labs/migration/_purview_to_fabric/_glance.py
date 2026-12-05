@@ -610,6 +610,24 @@ class CurationIndex:
         self._carrying[kind] = len(holders)
         return len(holders)
 
+    def concept_usage(self, kind: str) -> Dict[str, set]:
+        """``{concept key: {asset keys}}``: the in-scope assets (a column counts for its
+        asset) that carry each concept of this kind."""
+
+        memo = self.__dict__.setdefault("_usage", {})
+        if kind in memo:
+            return memo[kind]
+        if self._parent is None:
+            self._parent = {c: a for a, cols in self.columns.items() for c in cols}
+        relations = set(CONCEPT_BY_KIND[kind]["relations"])
+        usage: Dict[str, set] = {}
+        for src, rels in self.out.items():
+            for relation, to_key, _ in rels:
+                if relation in relations:
+                    usage.setdefault(to_key, set()).add(self._parent.get(src, src))
+        memo[kind] = usage
+        return usage
+
     def glossary_name(self, obj: Dict[str, Any]) -> str:
         """The glossary a term belongs to: its Data Map glossary, or for a Unified
         Catalog term, its governance domain."""
@@ -763,13 +781,6 @@ def object_map(
         mirror = "mirror" in str(op.get("kind"))
         for k in keys if mirror else keys[:1]:
             by_asset.setdefault(k, []).append(op)
-        if op.get("kind") == "create_mirror" and op.get("included") is not False:
-            for k in keys:
-                obj = index.by_key.get(k) or {}
-                if asset_kind(obj.get("source_type")) == "database" and index.curation(
-                    k
-                ).get("tag"):
-                    carried.setdefault(k, set()).add("tag")
     entries: Dict[str, Optional[List[Dict[str, Any]]]] = {}
     rows = []
     for key, obj in index.by_key.items():

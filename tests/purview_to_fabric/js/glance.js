@@ -19,6 +19,9 @@ const live = require("./live.js");
   out(card().querySelectorAll(".ui-crumb .c").length === 3 && /lh_sales/.test(card().querySelector(".ui-crumb").textContent), "and where: Domain › Workspace › Lakehouse");
   out(!!card().querySelector('[data-testid="wl-items"]') && !!card().querySelector('[data-testid="wl-travel"]'), "with its items and the curation that travels with them");
   out(!!card().querySelector("details.gl-why:not([open])"), "the explanation is collapsed");
+  // A database's connection is recommended by its server, in the database's terms.
+  await click($$("[data-wl-pick]").find((b) => /^SalesDB/.test(b.textContent)));
+  out(/the SQL server of this database/.test(card().textContent) && !/storage account/.test(card().textContent), "a database's connection names its SQL server: " + (/Its endpoint is[^.]*\./.exec(card().textContent) || [""])[0]);
   // Keep the glossary for later: one click, no plan change, undoable.
   await click($('[data-wl-pick="defer.glossary_terms"]'));
   out(/Business glossary/.test(text('[data-testid="wl-glossary"]')) && /Customer/.test(text('[data-testid="wl-concepts"]')), "the glossary card shows each glossary with its terms");

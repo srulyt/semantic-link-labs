@@ -236,9 +236,15 @@ def _landing_subject(subject: str, aspect: str) -> bool:
 
 SHORTCUT_KINDS = ("create_shortcut", "reuse_shortcut")
 MIRROR_KINDS = ("create_mirror", "reuse_mirror", "update_mirror_tables", "start_mirror")
-# The mirrored database's own description and label, planned with the mirror.
-CURATION_KINDS = ("set_item_description", "set_item_label")
-MIRROR_PREFIXES = ("mirror|", "mirror_start|", "mirror_description|", "mirror_label|")
+# The mirrored database's own description, label and tags, planned with the mirror.
+CURATION_KINDS = ("set_item_description", "set_item_label", "apply_item_tags")
+MIRROR_PREFIXES = (
+    "mirror|",
+    "mirror_start|",
+    "mirror_description|",
+    "mirror_label|",
+    "mirror_tags|",
+)
 # Creates a destination-map entry plans for its group (_landing.LandingPlanner._planned).
 PLANNED_KINDS = ("create_workspace", "create_lakehouse", "assign_workspace_domain")
 
@@ -263,8 +269,8 @@ def _landing_unit(planner: Any, op_id: str) -> Tuple[str, Any, List[str]]:
 
 
 def _present(unit_ids: List[str], index: Dict[str, int]) -> Tuple[str, ...]:
-    """A mirror always has its create and start; the description and label of its
-    database only when the source has them."""
+    """A mirror always has its create and start; the description, label and tags of
+    its database only when the source has them."""
 
     return tuple(i for n, i in enumerate(unit_ids) if n < 2 or i in index)
 

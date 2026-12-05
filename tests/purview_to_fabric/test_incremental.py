@@ -279,6 +279,26 @@ def test_a_mirror_decision_is_patched_like_a_full_plan():
         _same_as_full(session, session.decide(MIRROR, aspect, value))
 
 
+def test_a_tagged_mirror_is_patched_like_a_full_plan(monkeypatch):
+    from sempy_labs.migration._purview_to_fabric import _destinations as dest
+
+    original = fakes.landing_entities
+
+    def tagged():
+        entities = original()
+        entities["g-sales-db"]["labels"] = ["oltp"]
+        return entities
+
+    monkeypatch.setattr(fakes, "landing_entities", tagged)
+    session = _landing_session()
+    assert _first(session, op_id=MIRROR.replace("mirror|", "mirror_tags|"))
+    for aspect, value in (("connection", fakes.CONN_SQL), ("value", "sales_copy")):
+        _same_as_full(session, session.decide(MIRROR, aspect, value))
+    gid = _first(session, op_id=MIRROR)["destination_group"]
+    entry = {"workspace": {"id": fakes.WS_SALES, "name": "Sales EMEA"}}
+    _same_as_full(session, session.decide(dest.subject(gid), dest.ASPECT, entry))
+
+
 def test_a_destination_map_change_on_mirrors_is_patched_like_a_full_plan():
     from sempy_labs.migration._purview_to_fabric import _destinations as dest
 

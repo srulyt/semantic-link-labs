@@ -931,7 +931,11 @@ class SemanticLinkFabricAdapter(FabricAdapter):
                 ).json()
             )
         except FabricOperationError:
-            return super().search_catalog(query, types, workspace_id, token)
+            # The search itself failed: say so (the listing is a fallback here).
+            return dict(
+                super().search_catalog(query, types, workspace_id, token),
+                fallback=True,
+            )
         items = [
             {
                 "id": v.get("id"),

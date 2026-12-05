@@ -11,6 +11,7 @@ DB_DESCRIPTION = (
     "mirror_description|azuresqldatabase|contoso-sales.database.windows.net|salesdb"
 )
 DB_LABEL = "mirror_label|azuresqldatabase|contoso-sales.database.windows.net|salesdb"
+DB_TAGS = "mirror_tags|azuresqldatabase|contoso-sales.database.windows.net|salesdb"
 
 
 def _rows(widget):
@@ -145,6 +146,11 @@ def test_a_new_mirror_carries_the_database_description_and_label():
         op = controller._ctx.ops[op_id]
         assert op["depends_on"] == [mirror["op_id"]]
         assert op["destination"]["item_id"] == {"op": mirror["op_id"]}
+    # Its native tags too, with their definitions: no second approval once it exists.
+    tags = controller._ctx.ops[DB_TAGS]
+    assert tags["after"] == {"tags": ["certified"]}
+    assert tags["depends_on"] == sorted([mirror["op_id"], "tag|certified"])
+    assert tags["destination"]["item_id"] == {"op": mirror["op_id"]}
     assert ops[DB_DESCRIPTION]["after"] == "The sales system of record."
     row = next(r for r in _rows(widget) if r.get("title") == "SalesDB")
     item = row["items"][0]
@@ -170,6 +176,45 @@ def test_the_mirror_description_is_written_once_the_mirror_exists():
     assert session.state.get("tasks", desc)["status"] == "applied"
     workspace = op["destination"]["workspace_id"]
     assert fabric.get_item(workspace, item)["description"] == "Sales OLTP database"
+
+
+def _tagged_database(monkeypatch):
+    from tests.purview_to_fabric import fakes
+
+    original = fakes.landing_entities
+
+    def tagged():
+        entities = original()
+        entities["g-sales-db"]["labels"] = ["oltp"]
+        return entities
+
+    monkeypatch.setattr(fakes, "landing_entities", tagged)
+
+
+def test_a_new_mirror_gets_its_database_tags_in_the_same_run(monkeypatch):
+    _tagged_database(monkeypatch)
+    session, fabric, _ = _session()
+    _prepare_sql(session)
+    tags = SQL.replace("mirror|", "mirror_tags|")
+    plan = session.plan()
+    op = next(o for o in plan["operations"] if o["op_id"] == tags)
+    assert op["after"] == {"tags": ["oltp"]} and op["status"] == "ready"
+    session.approve([SQL, START, "tag|oltp", tags])
+    session.execute()
+    session.execute()
+    assert session.state.get("tasks", tags)["status"] == "applied"
+    item = session.state.get("tasks", SQL)["result"]["id"]
+    workspace = op["destination"]["workspace_id"]
+    names = [t["displayName"] for t in fabric.get_item(workspace, item)["tags"]]
+    assert names == ["oltp"]
+    # Once the mirror exists it is the database's landed item: nothing is planned twice.
+    again = session.plan()["operations"]
+    assert not any(
+        o["kind"] == "apply_item_tags"
+        and "data_map:asset:g-sales-db" in o["source_keys"]
+        and o["status"] not in ("applied", "noop")
+        for o in again
+    )
 
 
 def test_the_picker_starts_at_the_recommendation():
@@ -280,3 +325,83 @@ def test_the_objects_export_lists_each_object_with_where_it_lands():
     controller.handle({"action": "export"})
     ops = list(csv.DictReader(io.StringIO(widget.export["data"])))
     assert list(ops[0])[:3] == ["source_label", "source", "source_qn"]
+
+
+def test_the_picker_flags_a_listing_only_when_catalog_search_failed(monkeypatch):
+    import sempy_labs._helper_functions as helpers
+    from sempy_labs.migration._purview_to_fabric._fabric import (
+        SemanticLinkFabricAdapter,
+    )
+
+    def failing(**_):
+        raise RuntimeError("429 Too Many Requests")
+
+    adapter = SemanticLinkFabricAdapter()
+    monkeypatch.setattr(helpers, "_base_api", failing)
+    monkeypatch.setattr(adapter, "list_workspace_items", lambda ws: [])
+    assert adapter.search_catalog("", workspace_id="ws")["fallback"] is True
+
+    controller, widget, _ = happy_path.controller()
+    gid = next(
+        r["gid"] for r in _rows(widget) if r["type"] == "dest" and r["label"] == "Sales"
+    )
+    controller.handle({"action": "dest_pick", "gid": gid, "start": True})
+    workspace = widget.dest_pick["selected"]["workspace"]["id"]
+    pick = {"action": "dest_pick", "gid": gid, "workspace_id": workspace}
+    # A plain listing (no catalog in this adapter) is not a failure.
+    controller.handle(pick)
+    assert widget.dest_pick["items"]["fallback"] is False
+    fabric = controller.session.fabric
+    listing = fabric.search_catalog
+    monkeypatch.setattr(
+        fabric, "search_catalog", lambda *a, **k: dict(listing(*a, **k), fallback=True)
+    )
+    controller.handle(pick)
+    assert widget.dest_pick["items"]["fallback"] is True
+
+
+def test_glossaries_this_migration_uses_come_first():
+    from types import SimpleNamespace
+
+    from sempy_labs.migration._purview_to_fabric._glance_ui import GlanceMixin
+
+    def term(guid, name, glossary):
+        return {
+            "object_key": f"data_map:term:{guid}",
+            "object_type": "term",
+            "name": name,
+            "payload": {"anchor": {"glossaryGuid": glossary}},
+        }
+
+    objects = [
+        {
+            "object_key": "data_map:glossary:big",
+            "object_type": "glossary",
+            "name": "Enterprise",
+        },
+        {
+            "object_key": "data_map:glossary:ours",
+            "object_type": "glossary",
+            "name": "Retail",
+        },
+        {
+            "object_key": "data_map:asset:orders",
+            "object_type": "asset",
+            "name": "orders",
+        },
+        *(term(f"e{i}", f"E{i}", "big") for i in range(5)),
+        term("r1", "Basket", "ours"),
+        term("r2", "Customer", "ours"),
+    ]
+    used = {
+        "relation": "has_term",
+        "from_key": "data_map:asset:orders",
+        "to_key": "data_map:term:r2",
+    }
+    index = glance.CurationIndex(objects, [used])
+    me = SimpleNamespace(_concept_deferrals=lambda: {})
+    row = GlanceMixin._defer_rows(me, index)[0]
+    sections = row["sections"]
+    assert [s["name"] for s in sections] == ["Retail", "Enterprise"]
+    # The term in use leads its glossary.
+    assert [c["name"] for c in sections[0]["concepts"]] == ["Customer", "Basket"]

@@ -489,6 +489,7 @@ class Planner:
 
     # -- build ------------------------------------------------------------------
     def build(self) -> Dict[str, Any]:
+        self.__dict__.pop("_tags", None)
         domain_ops = self._plan_domains()
         item_matches = [m for m in self.matches if m["status"] == MATCHED]
         workspace_ops = self._plan_workspace_domains(item_matches, domain_ops)
@@ -1058,130 +1059,9 @@ class Planner:
                 names.setdefault(tag.casefold(), tag)
         if not wanted:
             return
-        catalog, error = self._read("tags", self.fabric.list_tags)
-        existing: Dict[str, List[Dict[str, Any]]] = {}
-        for tag in catalog or []:
-            existing.setdefault(
-                str(tag.get("displayName") or "").casefold(), []
-            ).append(tag)
-        creates = 0
-        tag_ops: Dict[str, Dict[str, Any]] = {}
+        tag_ops = self._tag_state()["ops"]
         for folded, name in sorted(names.items()):
-            op_id = f"tag|{folded}"
-            op = _op(
-                op_id,
-                "create_tag",
-                PHASE_DEFINITIONS,
-                f"Tag '{name}'",
-                source_keys=[f"data_map:asset_tag:{name}"],
-                source_label=name,
-                destination={"name": name, "scope": {"type": "Tenant"}},
-                destination_label=f"Tenant tag '{name}'",
-                after={"name": name, "scope": "Tenant"},
-                requires="Fabric administrator (tenant tags) or domain administrator (domain tags)",
-            )
-            self._apply_edits(op)
-            tag_ops[folded] = op
-            self.ops.append(op)
-            if error is not None:
-                _block(
-                    op,
-                    BLOCKED,
-                    f"Fabric tags could not be read ({getattr(error, 'kind', 'unverifiable')}).",
-                )
-                continue
-            applied = self._applied_id(op_id)
-            if applied:
-                op["status"] = DONE
-                recorded = dispatch_record(self._latest_applied_task(op_id)) or {}
-                if recorded.get("kind") == "reuse_tag":
-                    op.update(kind="reuse_tag", requires=None)
-                # A reused tag keeps its own scope; read it back by identity.
-                known = next((t for t in catalog or [] if t.get("id") == applied), None)
-                op["destination"] = {
-                    "tag_id": applied,
-                    "name": name,
-                    "scope": (known or {}).get("scope") or {"type": "Tenant"},
-                }
-                continue
-            if len(name) > TAG_NAME_LIMIT or not _TAG_NAME.match(name):
-                _block(
-                    op,
-                    BLOCKED,
-                    f"'{name}' is not a valid Fabric tag name (up to {TAG_NAME_LIMIT} characters, "
-                    "letters or digits required, no leading space); it is never truncated.",
-                )
-                continue
-            matches_ = existing.get(folded, [])
-            choice = self.decisions.get(op_id, "reuse")
-            # Purview tag names cannot contain spaces ("Supply_Chain"), so a Fabric tag
-            # that differs only in separators ("Supply Chain") is offered for explicit
-            # reuse instead of silently creating a near-duplicate (AC-49.1).
-            similar = (
-                []
-                if matches_
-                else [
-                    t
-                    for key, tags in existing.items()
-                    if _tag_key(key) == _tag_key(folded)
-                    for t in tags
-                ]
-            )
-            if similar:
-                op["choices"] = [
-                    {
-                        "value": t["id"],
-                        "label": f"Reuse {self._scope_label(t)} tag '{t.get('displayName')}' ({t['id']})",
-                    }
-                    for t in similar
-                ] + [{"value": "create", "label": f"Create a new tag '{name}'"}]
-                op["choice"], op["choice_aspect"] = choice, "reuse"
-                if choice is None:
-                    names_ = ", ".join(f"'{t.get('displayName')}'" for t in similar)
-                    _block(
-                        op,
-                        NEEDS_DECISION,
-                        f"Fabric already has {names_}, which differs from '{name}' only in "
-                        "spaces, hyphens or underscores; choose to reuse it or create a new tag.",
-                    )
-                    continue
-                matches_ = [t for t in similar if t["id"] == choice]
-            if len(matches_) == 1 and choice is None:
-                choice = matches_[0]["id"]
-            chosen = next((t for t in matches_ if t["id"] == choice), None)
-            if matches_ and not similar:
-                op["choices"] = [
-                    {
-                        "value": t["id"],
-                        "label": f"Reuse {self._scope_label(t)} tag '{t.get('displayName')}' ({t['id']})",
-                    }
-                    for t in matches_
-                ]
-                op["choice"] = choice
-                op["choice_aspect"] = "reuse"
-            if chosen is not None:
-                op.update(
-                    kind="reuse_tag",
-                    requires=None,
-                    destination={"tag_id": chosen["id"], "scope": chosen.get("scope")},
-                    destination_label=f"{self._scope_label(chosen).capitalize()} tag '{chosen.get('displayName')}' ({chosen['id']})",
-                    before={"tag_id": chosen["id"]},
-                    after={"tag_id": chosen["id"]},
-                )
-            elif matches_:
-                _block(
-                    op,
-                    NEEDS_DECISION,
-                    f"{len(matches_)} Fabric tags named '{name}' exist in different scopes; choose one.",
-                )
-            else:
-                creates += 1
-                if len(catalog or []) + creates > TENANT_TAG_LIMIT:
-                    _block(
-                        op,
-                        BLOCKED,
-                        f"Creating it would exceed the tenant limit of {TENANT_TAG_LIMIT} tags.",
-                    )
+            self._tag_definition(name)
         for (workspace_id, item_id), entry in sorted(wanted.items()):
             item = entry["item"]
             op_id = f"item_tags|{workspace_id}/{item_id}"
@@ -1281,6 +1161,164 @@ class Planner:
                         BLOCKED,
                         f"Domain tag '{tag}' is not available in {where} (or its parent domain).",
                     )
+
+    def _tag_state(self) -> Dict[str, Any]:
+        """The Fabric tag catalog, read once per plan, and the tag definitions planned
+        so far (shared by item tags and a new mirrored database's tags)."""
+
+        st = self.__dict__.get("_tags")
+        if st is None:
+            catalog, error = self._read("tags", self.fabric.list_tags)
+            existing: Dict[str, List[Dict[str, Any]]] = {}
+            for tag in catalog or []:
+                existing.setdefault(
+                    str(tag.get("displayName") or "").casefold(), []
+                ).append(tag)
+            st = self._tags = {
+                "catalog": catalog,
+                "error": error,
+                "existing": existing,
+                "creates": 0,
+                "ops": {},
+            }
+        return st
+
+    def _tag_definition(
+        self, name: str, before: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """The create or reuse operation of one Fabric tag, planned once (AC-49.1, AC-49.4).
+
+        ``before``: plan it right before this operation rather than last, so it stays
+        outside a unit that is re-planned as one block (a new mirror's operations)."""
+
+        st = self._tag_state()
+        folded = name.casefold()
+        if folded in st["ops"]:
+            return st["ops"][folded]
+        catalog, error, existing = st["catalog"], st["error"], st["existing"]
+
+        op_id = f"tag|{folded}"
+        op = _op(
+            op_id,
+            "create_tag",
+            PHASE_DEFINITIONS,
+            f"Tag '{name}'",
+            source_keys=[f"data_map:asset_tag:{name}"],
+            source_label=name,
+            destination={"name": name, "scope": {"type": "Tenant"}},
+            destination_label=f"Tenant tag '{name}'",
+            after={"name": name, "scope": "Tenant"},
+            requires="Fabric administrator (tenant tags) or domain administrator (domain tags)",
+        )
+        self._apply_edits(op)
+        st["ops"][folded] = op
+        at = next(
+            (i for i, o in enumerate(self.ops) if before and o["op_id"] == before), None
+        )
+        if at is None:
+            self.ops.append(op)
+        else:
+            self.ops.insert(at, op)
+        if error is not None:
+            _block(
+                op,
+                BLOCKED,
+                f"Fabric tags could not be read ({getattr(error, 'kind', 'unverifiable')}).",
+            )
+            return op
+        applied = self._applied_id(op_id)
+        if applied:
+            op["status"] = DONE
+            recorded = dispatch_record(self._latest_applied_task(op_id)) or {}
+            if recorded.get("kind") == "reuse_tag":
+                op.update(kind="reuse_tag", requires=None)
+            # A reused tag keeps its own scope; read it back by identity.
+            known = next((t for t in catalog or [] if t.get("id") == applied), None)
+            op["destination"] = {
+                "tag_id": applied,
+                "name": name,
+                "scope": (known or {}).get("scope") or {"type": "Tenant"},
+            }
+            return op
+        if len(name) > TAG_NAME_LIMIT or not _TAG_NAME.match(name):
+            _block(
+                op,
+                BLOCKED,
+                f"'{name}' is not a valid Fabric tag name (up to {TAG_NAME_LIMIT} characters, "
+                "letters or digits required, no leading space); it is never truncated.",
+            )
+            return op
+        matches_ = existing.get(folded, [])
+        choice = self.decisions.get(op_id, "reuse")
+        # Purview tag names cannot contain spaces ("Supply_Chain"), so a Fabric tag
+        # that differs only in separators ("Supply Chain") is offered for explicit
+        # reuse instead of silently creating a near-duplicate (AC-49.1).
+        similar = (
+            []
+            if matches_
+            else [
+                t
+                for key, tags in existing.items()
+                if _tag_key(key) == _tag_key(folded)
+                for t in tags
+            ]
+        )
+        if similar:
+            op["choices"] = [
+                {
+                    "value": t["id"],
+                    "label": f"Reuse {self._scope_label(t)} tag '{t.get('displayName')}' ({t['id']})",
+                }
+                for t in similar
+            ] + [{"value": "create", "label": f"Create a new tag '{name}'"}]
+            op["choice"], op["choice_aspect"] = choice, "reuse"
+            if choice is None:
+                names_ = ", ".join(f"'{t.get('displayName')}'" for t in similar)
+                _block(
+                    op,
+                    NEEDS_DECISION,
+                    f"Fabric already has {names_}, which differs from '{name}' only in "
+                    "spaces, hyphens or underscores; choose to reuse it or create a new tag.",
+                )
+                return op
+            matches_ = [t for t in similar if t["id"] == choice]
+        if len(matches_) == 1 and choice is None:
+            choice = matches_[0]["id"]
+        chosen = next((t for t in matches_ if t["id"] == choice), None)
+        if matches_ and not similar:
+            op["choices"] = [
+                {
+                    "value": t["id"],
+                    "label": f"Reuse {self._scope_label(t)} tag '{t.get('displayName')}' ({t['id']})",
+                }
+                for t in matches_
+            ]
+            op["choice"] = choice
+            op["choice_aspect"] = "reuse"
+        if chosen is not None:
+            op.update(
+                kind="reuse_tag",
+                requires=None,
+                destination={"tag_id": chosen["id"], "scope": chosen.get("scope")},
+                destination_label=f"{self._scope_label(chosen).capitalize()} tag '{chosen.get('displayName')}' ({chosen['id']})",
+                before={"tag_id": chosen["id"]},
+                after={"tag_id": chosen["id"]},
+            )
+        elif matches_:
+            _block(
+                op,
+                NEEDS_DECISION,
+                f"{len(matches_)} Fabric tags named '{name}' exist in different scopes; choose one.",
+            )
+        else:
+            st["creates"] += 1
+            if len(catalog or []) + st["creates"] > TENANT_TAG_LIMIT:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"Creating it would exceed the tenant limit of {TENANT_TAG_LIMIT} tags.",
+                )
+        return op
 
     def _op_by_id(self, op_id: str) -> Optional[Dict[str, Any]]:
         return next((o for o in self.ops if o["op_id"] == op_id), None)

@@ -72,17 +72,7 @@ class GlanceMixin:
         if self._carried_cache is not None and self._carried_cache[0] == key:
             return self._carried_cache[1]
         carried: Dict[str, set] = {}
-        try:
-            index = self._glance_index()
-        except Exception:
-            index = None
         for op in ctx.ops.values():
-            if op.get("kind") == "create_mirror" and op.get("included") is not False:
-                # The database's tags go to the mirrored database once it exists (it is
-                # then the database's landed item, and its tags are planned for it).
-                key = self._primary_key(index, op)
-                if key and index is not None and index.curation(key).get("tag"):
-                    carried.setdefault(key, set()).add("tag")
             code = glance._CARRIERS.get(op.get("kind"))
             if not code or op.get("included") is False:
                 continue
@@ -279,10 +269,31 @@ class GlanceMixin:
             sections = None
             if spec["kind"] == "glossary_terms":
                 # Glossaries are tenant-wide: each glossary is shown with its own terms.
+                # A Data Map glossary has no collection or domain, so the glossaries
+                # this migration's assets actually use come first (then the others),
+                # and within one, the terms in use come first.
+                usage = index.concept_usage("glossary_terms")
                 by_glossary: Dict[str, List[Dict[str, Any]]] = {}
                 for obj in concepts:
                     by_glossary.setdefault(index.glossary_name(obj), []).append(obj)
-                ordered = sorted(by_glossary.items(), key=lambda x: (-len(x[1]), x[0]))
+
+                def used(members):
+                    return len(
+                        set().union(
+                            *(usage.get(o["object_key"], set()) for o in members)
+                        )
+                    )
+
+                for members in by_glossary.values():
+                    members.sort(
+                        key=lambda o: (
+                            -len(usage.get(o["object_key"], ())),
+                            str(o.get("name") or ""),
+                        )
+                    )
+                ordered = sorted(
+                    by_glossary.items(), key=lambda x: (-used(x[1]), -len(x[1]), x[0])
+                )
                 sections = [
                     {
                         "name": name,

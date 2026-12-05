@@ -193,6 +193,7 @@ _GLANCE_CSS = """
 .slls-p2f .gl-opt .tx { flex:1; min-width:0; display:flex; flex-direction:column; }
 .slls-p2f .gl-opt .nm { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .slls-p2f .gl-opt .sb { font-size:11.5px; color:var(--ui-text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.slls-p2f .gl-subnote { font-size:11px; color:var(--ui-text-secondary); padding:4px 10px; }
 .slls-p2f .gl-opt.on .sb, .slls-p2f .gl-rrow[aria-current="true"] .n, .slls-p2f .gl-rrow[aria-current="true"] .ui-mini { color:var(--ui-text); }
 .slls-p2f .gl-opt .chev { color:var(--ui-text-tertiary); display:grid; } .slls-p2f .gl-opt .chev svg { width:14px; height:14px; }
 .slls-p2f .gl-badge { font-size:11px; padding:1px 6px; border-radius:999px; background:var(--ui-accent); color:var(--ui-on-accent); font-weight:600; white-space:nowrap; }
@@ -1276,7 +1277,7 @@ function render({ model, el }) {
         const lhRows = items ? (items.rows || []).map((i) => opt(`data-pick-item="${esc(i.id)}" data-name="${esc(i.name)}"`, gi("lakehouse"), i.name, i.description || i.type || "Lakehouse", rec && rec.lakehouse && rec.lakehouse.id === i.id ? recBadge : "", pk.item && pk.item.id === i.id)).join("") : "";
         const newLh = pk.newLakehouse ? `<div class="gl-newform on" data-testid="picker-new-lakehouse"><div class="h">${G.plus}<span>New lakehouse in ${esc(pk.workspaceName || "this workspace")} (planned)</span></div><input class="slls-p2f-input" data-pick-newlh aria-label="New lakehouse name" value="${esc(pk.newLakehouse)}"><div class="slls-p2f-muted">Created only after you approve the plan.</div></div>`
             : pk.workspace ? `<button class="gl-newopt" data-pick-newlh-use>${G.plus}<span>New lakehouse in ${esc(pk.workspaceName || "this workspace")} (planned)</span></button>` : "";
-        const itemCol = shortcut ? `<div class="gl-col" data-testid="picker-col-item"><div class="gl-colh">${gi("lakehouse")}<span>Lakehouse${pk.workspace ? ` in ${esc(pk.workspaceName || "")}` : ""}</span><span class="n">${items ? esc(num(items.total)) : ""}</span></div><div class="gl-colb">${!pk.workspace ? '<div class="slls-p2f-muted gl-pad">Choose a workspace to see its lakehouses.</div>' : !items ? K.skeleton(3) : (lhRows ? `<div role="listbox" aria-label="Lakehouses">${lhRows}</div>` : '<div class="slls-p2f-muted gl-pad">No lakehouse yet: plan a new one.</div>') + (items.source === "listing" ? '<div class="slls-p2f-muted gl-pad">Catalog search is unavailable; showing a plain listing.</div>' : "")}${newLh}</div></div>` : "";
+        const itemCol = shortcut ? `<div class="gl-col" data-testid="picker-col-item"><div class="gl-colh">${gi("lakehouse")}<span>Lakehouse${pk.workspace ? ` in ${esc(pk.workspaceName || "")}` : ""}</span><span class="n">${items ? esc(num(items.total)) : ""}</span></div><div class="gl-colb">${!pk.workspace ? '<div class="slls-p2f-muted gl-pad">Choose a workspace to see its lakehouses.</div>' : !items ? K.skeleton(3) : (lhRows ? `<div role="listbox" aria-label="Lakehouses">${lhRows}</div>` : items.source === "unavailable" ? '<div class="slls-p2f-muted gl-pad" data-testid="picker-items-error">This workspace\u2019s lakehouses couldn\u2019t be read. Try again, or plan a new one.</div>' : '<div class="slls-p2f-muted gl-pad">No lakehouse yet: plan a new one.</div>') + (items.fallback ? '<div class="gl-subnote" data-testid="picker-fallback" title="The OneLake catalog search call failed">Search unavailable; listed this workspace\u2019s items instead.</div>' : "")}${newLh}</div></div>` : "";
         // What "Land here" records, as a breadcrumb.
         const ws = (p.workspaces || []).find((w) => w.id === pk.workspace);
         const selDomain = cf ? (inDomain || domName(cf.domain)) : ws && ws.domainId ? domName(ws.domainId) : (pk.domain ? domName(pk.domain) : "");
@@ -1368,6 +1369,14 @@ function render({ model, el }) {
         return `<nav class="slls-p2f-wl-rail gl-rail" aria-label="Decisions" data-testid="wl-rail">${bigHtml}${html}${tier !== null ? "</div>" : ""}${more}</nav>`;
     }
     const CONN_TYPES = [[/data lake storage gen2/i, ["azuredatalakestorage"]], [/blob storage/i, ["azureblobs"]], [/azure sql|sql server/i, ["sql"]], [/postgres/i, ["postgresql"]], [/mysql/i, ["mysql"]], [/cosmos/i, ["cosmosdb"]], [/oracle/i, ["oracle"]], [/snowflake/i, ["snowflake"]], [/bigquery/i, ["googlebigquery"]], [/amazon s3/i, ["amazons3"]], [/dataverse/i, ["commondataservice", "dataverse"]], [/databricks/i, ["azuredatabricksworkspace"]]];
+    // What the endpoint host is, per source type, so the reason names the right thing.
+    const ENDPOINT_NOUN = [[/data lake storage|blob storage/i, "storage account", 0], [/azure sql|sql server|synapse/i, "SQL server", 1], [/postgres/i, "PostgreSQL server", 1], [/mysql/i, "MySQL server", 1],
+        [/cosmos/i, "Cosmos DB account", 1], [/oracle/i, "Oracle server", 1], [/snowflake/i, "Snowflake account", 1], [/bigquery/i, "BigQuery project", 1], [/amazon s3/i, "S3 bucket", 0], [/dataverse/i, "Dataverse environment", 1], [/databricks/i, "Databricks workspace", 0]];
+    const endpointPhrase = (typeLabel, count) => {
+        const [, noun, db] = ENDPOINT_NOUN.find(([re]) => re.test(typeLabel)) || [null, "server", 0];
+        const one = (count || 0) <= 1;
+        return `the ${noun} of ${one ? "this" : "these"} ${db ? (one ? "database" : "databases") : (one ? "item" : "items")}`;
+    };
     const wlConnMatch = (r) => {
         const conns = model.get("connections") || [];
         const i = String(r.label || "").lastIndexOf(" \u00b7 ");
@@ -1393,8 +1402,8 @@ function render({ model, el }) {
         rows.sort((a, b) => rank[a.level] - rank[b.level] || String(a.c.name || "").localeCompare(String(b.c.name || "")));
         const best = rows[0];
         let rec = null;
-        if (best && best.level === "high") rec = { value: best.c.id, text: best.c.name || best.c.id, confidence: "high", reason: `Its endpoint is ${acct}, the storage account of this group.` };
-        else if (best && best.level === "medium") rec = { value: best.c.id, text: best.c.name || best.c.id, confidence: "medium", reason: `Its name contains the account name "${acct}".` };
+        if (best && best.level === "high") rec = { value: best.c.id, text: best.c.name || best.c.id, confidence: "high", reason: `Its endpoint is ${acct}, ${endpointPhrase(typeLabel, r.count)}.` };
+        else if (best && best.level === "medium") rec = { value: best.c.id, text: best.c.name || best.c.id, confidence: "medium", reason: `Its name contains "${acct}", ${endpointPhrase(typeLabel, r.count)}.` };
         else if (best && best.level === "low" && rows.length === 1) rec = { value: best.c.id, text: best.c.name || best.c.id, confidence: "low", reason: `The only ${short} connection you can use; nothing ties it to ${acct}.` };
         return { rows, rec, short, total: conns.length };
     };
