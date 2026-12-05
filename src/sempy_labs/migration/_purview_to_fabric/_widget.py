@@ -304,6 +304,7 @@ _WIDGET_CSS = """
 .slls-p2f-banner svg { width:16px; height:16px; flex:0 0 auto; margin-top:2px; }
 .slls-p2f-banner.error { background:var(--ui-danger-bg); border-color:var(--ui-danger-border); color:var(--ui-danger-text); }
 .slls-p2f-banner.success { background:var(--ui-accent-soft); border-color:transparent; }
+.slls-p2f-banner.warn { background:var(--ui-warning-bg); border-color:transparent; color:var(--ui-warning-text); }
 .slls-p2f-cards { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; margin-bottom:16px; }
 .slls-p2f-stat { border:1px solid var(--ui-border); border-radius:8px; padding:12px 14px; background:var(--ui-bg); }
 .slls-p2f-stat-label { font-size:12px; color:var(--ui-text-secondary); display:flex; align-items:center; gap:6px; }
@@ -566,7 +567,7 @@ function render({ model, el }) {
     ];
     const DISPOSITION_CLASS = { "Execute": "d-execute", "Guided": "d-guided", "Preserve/defer": "d-preserve", "Gap": "d-gap", "Stretch": "d-stretch" };
     const RESULT_CLASS = { authorized: "good", denied: "bad", unknown: "warn" };
-    const EXTRACTION_CLASS = { extracted: "good", extracted_empty: "good", not_present: "", partial: "warn", denied: "bad", failed: "bad", not_extracted: "warn", skipped: "warn", in_progress: "warn" };
+    const EXTRACTION_CLASS = { extracted: "good", extracted_empty: "good", not_present: "", partial: "warn", denied: "warn", failed: "bad", not_extracted: "warn", skipped: "warn", in_progress: "warn" };
     // Every value that came from Purview, Fabric or the state is untrusted: it is only ever
     // inserted through esc(), never as markup, and never followed as a link (FR-36).
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -822,12 +823,15 @@ function render({ model, el }) {
         const header = card(I.scan, "Inventory", `<p class="slls-p2f-hint">Reads the accessible Data Map and Unified Catalog metadata into a new snapshot. Nothing is written to Purview or Fabric. Progress is saved while it runs, so an interrupted inventory is never mistaken for a complete one.${timeoutHint}</p>` + agentNote + progress +
             (snap.snapshot_id ? facts([["Snapshot", snap.snapshot_id, true], ["Status", statusText], ["Started", snap.started_at], ["Completed", snap.completed_at], ["Secrets redacted", snap.redactions]]) + `<div style="margin-top:12px">${counts}</div>` + changes : ""),
             `${snap.status ? pill(statusText, statusClass) : ""}<button class="slls-p2f-btn primary" data-inventory ${busy ? "disabled" : ""}>${I.play}<span>${snap.snapshot_id ? "Run again" : "Run inventory"}</span></button>`);
-        const visBanner = vis.statement ? banner(vis.complete ? "success" : "error", vis.complete ? I.check : I.alert, esc(vis.statement)) : "";
+        // Scopes only denied by permissions are a limit, not a failure: amber, still "incomplete" (AC-03.2).
+        const visKind = vis.complete ? "success" : vis.severity === "access" ? "warn" : "error";
+        const visBanner = vis.statement ? `<div data-testid="visibility-banner" data-severity="${esc(vis.severity || (vis.complete ? "complete" : "error"))}">${banner(visKind, vis.complete ? I.check : visKind === "warn" ? I.info : I.alert, esc(vis.statement))}</div>` : "";
         // Purview cannot be read in this session: the snapshot shown is the saved one.
         const access = conn.source_access || {};
         const savedOnly = access.available === false && snap.snapshot_id ? `<div data-testid="saved-snapshot">${banner("info", I.info, `<b>Saved snapshot from ${esc(snap.completed_at || snap.started_at)}, not refreshed in this session.</b> ${esc(access.detail || "")}`)}</div>` : "";
         const ext = (model.get("extractions") || []).map((e) => `<tr><td>${esc(label(e.entity))}</td><td>${esc(label(e.experience))}</td><td>${pill(label(e.status), EXTRACTION_CLASS[e.status])}</td><td class="num">${esc(e.row_count)}</td><td>${esc(e.detail)}</td></tr>`);
-        const scopes = card(I.info, "Scopes read", table(["Scope", "Experience", "Outcome", "Rows", "Detail"], ext, "No scopes yet."));
+        const deniedHint = (vis.access_hint || []).length && (model.get("extractions") || []).some((e) => e.status === "denied") ? `<p class="slls-p2f-hint" data-testid="scopes-access-hint">${I.info} Denied scopes are outside this identity's permissions. ${esc(vis.access_hint.join(" "))}</p>` : "";
+        const scopes = card(I.info, "Scopes read", deniedHint + table(["Scope", "Experience", "Outcome", "Rows", "Detail"], ext, "No scopes yet."));
         const caps = `<div class="gl-capstrip" data-testid="capability-strip">${(cov.by_capability || []).map((c) => { const top = Object.entries(c.dispositions || {}).sort((a, b) => b[1] - a[1])[0] || ["", 0]; return `<span class="gl-cap" title="${esc(`${c.capability}: ${Object.entries(c.dispositions || {}).map(([d, n]) => `${d} ${n}`).join(", ")}. ${c.destination || ""}`)}"><b>${esc(num(c.count))}</b> ${esc(c.capability)} ${pill(top[0], DISPOSITION_CLASS[top[0]])}</span>`; }).join("")}</div>`;
         const srcs = (cov.by_source || []).map((x) => `<tr><td>${esc(x.source)}</td><td>${pill(x.disposition, DISPOSITION_CLASS[x.disposition])}${x.stretch ? ` ${pill("Stretch", "d-stretch")}` : ""}</td><td class="num">${esc(x.assets)}</td><td class="num">${esc(x.file_assets)}</td><td>${esc(x.destination)}</td><td>${esc(x.behavior)}</td></tr>`);
         const partner = cov.partner_consideration ? banner("error", I.alert, esc(cov.partner_consideration)) : "";
@@ -1931,7 +1935,7 @@ function render({ model, el }) {
         const elapsed = busy ? ` <span class="slls-p2f-muted">(<span data-elapsed>${clock(Date.now() - s.busySince)}</span>)</span>` : "";
         const silent = busy && Date.now() - (s.heardAt || Date.now()) > KERNEL_SILENT_MS;
         const unlock = silent ? `<div class="slls-p2f-note warn">No update from the notebook for ${clock(Date.now() - s.heardAt)}. If the notebook shows no cell or step running, the message that ends this step may have been lost. <button class="slls-p2f-btn" data-unlock>Unlock the controls</button></div>` : "";
-        $("[data-status]").innerHTML = (message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : "", st.kind === "error" ? I.alert : I.info, esc(message) + elapsed + unlock) : "") + (busy ? "" : reviewNotice());
+        $("[data-status]").innerHTML = (message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : st.kind === "warning" ? "warn" : "", st.kind === "error" ? I.alert : I.info, esc(message) + elapsed + unlock) : "") + (busy ? "" : reviewNotice());
     }
     function reviewNotice() {
         const n = (model.get("suggestions") || {}).notice;
@@ -5151,8 +5155,19 @@ class MigrationController(DestinationsMixin):
         finally:
             self.widget.progress = {}
             self._publish()
+        visibility = (self.widget.coverage or {}).get("visibility") or {}
         if snapshot["status"] == contract.SNAPSHOT_COMPLETE:
             self._status("Inventory complete.", "success")
+        elif visibility.get("severity") == "access":
+            # Nothing failed: some scopes are outside this identity's permissions.
+            denied = len(visibility.get("incomplete_scopes") or [])
+            self._status(
+                "Inventory read everything this identity can access. Visibility is "
+                f"incomplete: {denied} scope{'' if denied == 1 else 's'} "
+                f"{'is' if denied == 1 else 'are'} not readable with its permissions; "
+                "see Coverage and Scopes read.",
+                "warning",
+            )
         else:
             self._status(
                 "Inventory finished with incomplete scopes; see the scopes and recovery "

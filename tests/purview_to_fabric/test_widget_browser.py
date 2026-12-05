@@ -54,3 +54,11 @@ def test_at_a_glance_decide_in_the_real_widget():
         "glance.js",
         P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
     )
+
+
+def test_scopes_denied_by_permissions_are_amber_in_the_real_widget():
+    _run(
+        "access_notice.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py")
+        + ":domain_scoped_controller",
+    )

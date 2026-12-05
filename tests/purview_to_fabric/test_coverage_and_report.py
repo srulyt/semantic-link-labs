@@ -217,3 +217,48 @@ def test_report_renders_untrusted_values_inert():
     assert "<img" not in markdown
     assert "](https://" not in markdown
     assert "&lt;img src=x onerror=alert(1)&gt; &#124;" in markdown
+
+
+# Access-only gaps are amber; real failures stay red (AC-03.2, AC-06.3) ----------------
+def _inventory_status(**options):
+    from tests.purview_to_fabric.test_widget import _controller, _stand_in
+
+    widget = _stand_in()
+    controller = _controller(widget, **options)
+    controller.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    controller.handle({"action": "inventory"})
+    return widget
+
+
+def test_scopes_denied_by_permissions_only_are_an_amber_notice():
+    session = _inventoried(deny_unified=True)
+    coverage = session.coverage()
+    vis = coverage["visibility"]
+    assert not vis["complete"] and vis["severity"] == "access"
+    assert {s["status"] for s in vis["incomplete_scopes"]} == {"denied"}
+    # Still incomplete, never "fully covered": totals are lower bounds (AC-03.2, AC-06.3).
+    assert vis["statement"].startswith("Read everything this identity can access.")
+    assert "Visibility is incomplete" in vis["statement"]
+    assert "Unified Catalog scope" in vis["statement"]
+    assert "Global Catalog Readers" in vis["statement"]
+    assert all(v is None for v in coverage["percentages"].values())
+    widget = _inventory_status(deny_unified=True)
+    assert widget.status["kind"] == "warning"
+    assert "everything this identity can access" in widget.status["message"]
+    assert widget.snapshot["status"] == "incomplete"
+
+
+def test_a_real_failure_next_to_a_denial_stays_red():
+    session = _inventoried(deny_unified=True, fail_bulk=True)
+    vis = session.coverage()["visibility"]
+    statuses = {s["status"] for s in vis["incomplete_scopes"]}
+    assert "denied" in statuses and statuses - {"denied"}
+    assert vis["severity"] == "error"
+    assert not vis["statement"].startswith("Read everything")
+    widget = _inventory_status(deny_unified=True, fail_bulk=True)
+    assert widget.status["kind"] == "error"

@@ -624,13 +624,21 @@ _ROLE_HINT = {
     "collection roles, through governance-domain and catalog reader roles; a "
     "collection-scoped service principal typically has none.",
 }
+# The role that lets an identity read scopes it was denied (shown with access-only gaps).
+ACCESS_HINT = {
+    "data_map": "To read them, grant the identity Data Reader on the collections.",
+    "unified_catalog": "To read them, add the identity to Unified Catalog's Global "
+    "Catalog Readers; a Data Catalog Reader role on individual governance domains "
+    "does not cover the account-wide lists.",
+}
+
+
+def words(entity) -> str:
+    return str(entity or "").replace("_", " ")
 
 
 def _incomplete_sentences(incomplete, extractions) -> List[str]:
     """Which experience and scopes are missing, why, and what still proceeds."""
-
-    def words(entity):
-        return str(entity or "").replace("_", " ")
 
     by_experience: Dict[str, Dict[str, List[str]]] = {}
     for e in incomplete:
@@ -647,13 +655,20 @@ def _incomplete_sentences(incomplete, extractions) -> List[str]:
             )
         if "denied" in statuses and experience in _ROLE_HINT:
             sentences.append(_ROLE_HINT[experience])
+    return sentences + _unblocked(by_experience, extractions)
+
+
+def _unblocked(missing, extractions) -> List[str]:
+    """The experiences read completely: their migration proceeds."""
+
+    sentences = []
     complete = sorted(
         {
             _EXPERIENCES.get(e.get("experience"), words(e.get("experience")))
             for e in extractions
             if e.get("status") in COMPLETE_EXTRACTION_STATES
         }
-        - {_EXPERIENCES.get(x, words(x)) for x in by_experience}
+        - {_EXPERIENCES.get(x, words(x)) for x in missing}
     )
     if complete:
         sentences.append(
@@ -678,6 +693,15 @@ def visibility(
         elif status not in COMPLETE_EXTRACTION_STATES:
             incomplete.append(extraction)
     complete = not incomplete and snapshot_status == "complete"
+    # Gaps that are only access denials are a permissions limit, not a failure: the
+    # inventory read everything the identity may read. Visibility is still incomplete
+    # (AC-03.2) and totals stay lower bounds (AC-06.3); only the severity differs.
+    access_only = (
+        bool(incomplete)
+        and snapshot_status != "in_progress"
+        and all(e.get("status") == "denied" for e in incomplete)
+    )
+    severity = "complete" if complete else "access" if access_only else "error"
     if snapshot_status == "in_progress":
         statement = (
             "The inventory was interrupted; only the scopes listed as read are known."
@@ -687,6 +711,34 @@ def visibility(
             "Every scope this identity could request was read completely. Coverage covers "
             "what this identity can see; it is not a tenant-wide completeness claim."
         )
+    elif access_only:
+        by_experience: Dict[str, List[str]] = {}
+        for e in incomplete:
+            by_experience.setdefault(e.get("experience") or "", []).append(
+                words(e.get("entity"))
+            )
+        parts = [
+            f"{len(names)} {_EXPERIENCES.get(x, words(x) or 'source')} "
+            f"scope{'' if len(names) == 1 else 's'} ({', '.join(names)})"
+            for x, names in by_experience.items()
+        ]
+        hints = [
+            hint
+            for x in by_experience
+            for hint in (_ROLE_HINT.get(x), ACCESS_HINT.get(x))
+            if hint
+        ]
+        statement = " ".join(
+            [
+                "Read everything this identity can access. Visibility is incomplete: "
+                f"{' and '.join(parts)} "
+                f"{'was' if len(incomplete) == 1 else 'were'} not readable with its "
+                "permissions (access denied).",
+                *hints,
+                *_unblocked(by_experience, extractions),
+                "Totals are lower bounds and percentages are undefined.",
+            ]
+        )
     else:
         statement = (
             "Visibility is incomplete: "
@@ -695,6 +747,14 @@ def visibility(
         )
     return {
         "complete": complete,
+        "severity": severity,
+        "access_hint": [
+            ACCESS_HINT[x]
+            for x in sorted(
+                {e.get("experience") for e in incomplete if e.get("status") == "denied"}
+            )
+            if x in ACCESS_HINT
+        ],
         "incomplete_scopes": [
             {
                 "entity": e.get("entity"),

@@ -188,8 +188,12 @@ def test_a_denied_unified_catalog_is_explained_and_data_map_work_proceeds():
     session.connect()
     session.inventory()
     statement = session.coverage()["visibility"]["statement"]
-    assert "Unified Catalog scopes not read completely (governance domains" in statement
-    assert "access was denied" in statement
+    # Only denials: a permissions limit, still reported as incomplete (AC-03.2).
+    assert (
+        "Visibility is incomplete: 8 Unified Catalog scopes (governance domains"
+        in statement
+    )
+    assert "access denied" in statement
     assert "collection-scoped service principal" in statement
     assert "Data Map was read completely; its migration is not blocked" in statement
     ready = [op for op in session.plan()["operations"] if op["status"] == "ready"]

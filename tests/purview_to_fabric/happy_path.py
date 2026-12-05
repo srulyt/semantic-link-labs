@@ -228,7 +228,34 @@ def _uc(values):
     return answer
 
 
-def routes() -> List[Tuple[str, str, Any]]:
+# Account-level Unified Catalog lists an identity with only governance-domain roles
+# cannot read ("Not authorized to access account"), as seen live.
+ACCOUNT_LEVEL_UC = (
+    "/catalog/terms",
+    "/criticalDataElements",
+    "/dataProducts",
+    "/dataAssets",
+    "/objectives",
+)
+
+
+def routes(domain_scoped: bool = False) -> List[Tuple[str, str, Any]]:
+    """The estate's Purview API; ``domain_scoped`` denies the account-level UC lists."""
+
+    if domain_scoped:
+        forbidden = FakeResponse(
+            403,
+            {
+                "error": {
+                    "code": "Forbidden",
+                    "message": "Not authorized to access account",
+                }
+            },
+        )
+        return [
+            (m, path, forbidden if path in ACCOUNT_LEVEL_UC else answer)
+            for m, path, answer in routes()
+        ]
     data = entities()
     hits = [{"id": g} for g in data]
 
@@ -460,14 +487,19 @@ class HappyFabric(fakes.FakeFabric):
         return [{"id": "cap-contoso", "displayName": "Contoso F64", "sku": "F64"}]
 
 
-def make_session(store=None, fabric: Optional[HappyFabric] = None, **kwargs):
+def make_session(
+    store=None,
+    fabric: Optional[HappyFabric] = None,
+    domain_scoped: bool = False,
+    **kwargs,
+):
     """A MigrationSession over the happy-path estate, plus its HTTP session."""
 
     from sempy_labs.migration._purview_to_fabric._engine import MigrationSession
     from sempy_labs.migration._purview_to_fabric._http import PurviewClient, RateLimiter
     from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
 
-    http = fakes.FakeSession(routes())
+    http = fakes.FakeSession(routes(domain_scoped))
     token = kwargs.pop("token", None) or fakes.FakeTokenProvider()
     client = PurviewClient(
         http,
@@ -488,7 +520,7 @@ def make_session(store=None, fabric: Optional[HappyFabric] = None, **kwargs):
     return session, http
 
 
-def controller(widget=None):
+def controller(widget=None, domain_scoped: bool = False):
     """A controller connected to the happy-path estate, inventoried and planned."""
 
     from sempy_labs.migration._purview_to_fabric import _widget
@@ -500,7 +532,9 @@ def controller(widget=None):
 
     def factory(form, *args, **kwargs):
         if "session" not in store_holder:
-            store_holder["session"] = make_session(fabric=fabric)[0]
+            store_holder["session"] = make_session(
+                fabric=fabric, domain_scoped=domain_scoped
+            )[0]
         return store_holder["session"]
 
     def lakehouses(workspace_id):
@@ -522,3 +556,9 @@ def controller(widget=None):
     ctl.handle({"action": "inventory"})
     ctl.handle({"action": "plan"})
     return ctl, widget, fabric
+
+
+def domain_scoped_controller():
+    """The same estate read by an identity with governance-domain roles only."""
+
+    return controller(domain_scoped=True)
