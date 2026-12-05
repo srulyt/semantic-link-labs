@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 from uuid import UUID
 
 from sempy._utils._log import log
+from sempy_labs.migration._purview_to_fabric import _glance as glance
 from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric import _proposals as proposals
 from sempy_labs.migration._purview_to_fabric import _queues as queues
@@ -46,6 +47,7 @@ VIEWS = (
     "events",
     "destinations",
     "worklist",
+    "object_map",
 )
 _HUMAN_ONLY = (
     "approve",
@@ -60,6 +62,12 @@ _HUMAN_ONLY = (
 # Flattened, derived tables an agent (or a person) can query with SQL or Spark.
 # They are rebuilt from the migration state and never read back by the tool.
 READ_MODELS: Dict[str, Dict[str, str]] = {
+    # One row per Purview asset: what it becomes in Fabric, where, and its curation.
+    "object_map": dict(
+        {"migration_id": "string", "snapshot_id": "string"},
+        **{c: "string" for c in glance.OBJECT_MAP_COLUMNS},
+        refreshed_at="string",
+    ),
     "objects": {
         "migration_id": "string",
         "snapshot_id": "string",
@@ -767,7 +775,8 @@ class PurviewToFabricSession:
             ``objects`` (every inventoried object), ``assets`` (technical assets
             with their coverage outcome), ``operations`` (the plan), ``matches``
             (asset-to-Fabric-item matching), ``proposals`` (suggested changes),
-            ``comments`` or ``events``.
+            ``comments``, ``events`` or ``object_map`` (each Purview asset with what it
+            becomes in Fabric, where it lands and what happens to its curation).
         filters : dict, default=None
             ``{column: value}`` equality filters; a list value matches any of its
             values, e.g. ``{"status": ["needs_decision", "blocked"]}``.
@@ -825,6 +834,9 @@ class PurviewToFabricSession:
         elif view == "worklist":
             rows = self._worklist_rows()
             fields = ("kind", "source", "account")
+        elif view == "object_map":
+            rows = self._object_map_rows()
+            fields = ("name", "collection", "location_path", "object_key")
         elif view == "proposals":
             rows = self._proposal_rows()
             fields = ("title", "rationale", "op_id", "source_key")
@@ -879,6 +891,36 @@ class PurviewToFabricSession:
             value = dest.entry(decisions, gid)
             g["destination"] = dest.summarize(value) if value else None
         return sorted(groups.values(), key=lambda g: -g["items"])
+
+    def _object_map_rows(self) -> List[Dict[str, Any]]:
+        """Each Purview asset with what it becomes in Fabric, where, and its curation."""
+
+        state = self._session._require_connected()
+        snapshot = state.latest_snapshot()
+        if snapshot is None:
+            return []
+        sid = snapshot["snapshot_id"]
+        index = glance.CurationIndex(
+            state.records("source_objects", snapshot_id=sid),
+            state.records("relationships", snapshot_id=sid),
+        )
+        try:
+            index.label_names = {
+                str(lab["id"]).lower(): lab.get("name") or lab["id"]
+                for lab in self._session.fabric.list_labels() or []
+            }
+        except Exception:
+            pass
+        sources = {r["object_key"]: r.get("source") for r in self._object_rows()}
+        try:
+            ctx = self._read_context()
+            operations, decisions = list(ctx.ops.values()), ctx.decisions
+        except Exception:
+            operations, decisions = [], None
+        rows = glance.object_map(index, operations, decisions, sources)
+        for row in rows:
+            row["snapshot_id"] = sid
+        return rows
 
     def _worklist_rows(self) -> List[Dict[str, Any]]:
         """The decisions left: open operations grouped by kind and source."""
@@ -1372,6 +1414,14 @@ class PurviewToFabricSession:
                     }
                 )
         models["operations"] = operations
+        models["object_map"] = (
+            [
+                dict(r, migration_id=mid, refreshed_at=now)
+                for r in self._object_map_rows()
+            ]
+            if plan
+            else []
+        )
         models["proposals"] = [
             dict(
                 r,

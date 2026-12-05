@@ -1,0 +1,524 @@
+"""A small, clean happy-path estate: Contoso's Purview account moving into Fabric.
+
+Used by the at-a-glance UI tests, the offline preview and screenshots. It shows each
+kind of decision once, with good names and clear mappings: confident landings first
+(a data lake that becomes shortcuts in an existing lakehouse, a SQL database that
+becomes a mirrored database, a governance domain that reuses a Fabric domain),
+governance concepts Fabric cannot receive yet (a business glossary, classifications,
+a data product), then Medium and Low decisions and guided work. All identifiers are
+synthetic; nothing here reaches a network.
+"""
+
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+from tests.purview_to_fabric import fakes
+from tests.purview_to_fabric.fakes import FakeResponse
+
+ACCOUNT = "contoso-purview"
+DOMAIN_SALES = "aaaaaaaa-1111-0000-0000-000000000001"
+DOMAIN_PLANT = "aaaaaaaa-1111-0000-0000-000000000002"
+PRODUCT_C360 = "dddddddd-1111-0000-0000-000000000001"
+
+
+def uid(name: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, "p2f-happy/" + name))
+
+
+def _entity(guid, type_name, name, qn, collection, description=None, **extra):
+    entity = {
+        "guid": guid,
+        "typeName": type_name,
+        "attributes": {"name": name, "qualifiedName": qn},
+        "collectionId": collection,
+    }
+    if description:
+        entity["attributes"]["description"] = description
+    label = extra.pop("sensitivity", None)
+    if label:
+        entity["attributes"]["sensitivityLabel"] = label
+    entity.update(extra)
+    return entity
+
+
+def _terms(*names):
+    return [{"termGuid": TERMS[n][0], "displayText": n} for n in names]
+
+
+def _classes(*names):
+    return [{"typeName": n} for n in names]
+
+
+OWNER = {"Owner": [{"id": "oid-ana", "info": "Ana Ruiz"}]}
+# Business glossary: name -> (guid, definition, abbreviation).
+TERMS = {
+    "Customer": ("t-customer", "A person or company that buys from Contoso.", "CUST"),
+    "Order": ("t-order", "A confirmed request to buy products.", None),
+    "Revenue": ("t-revenue", "Income from sales before costs.", None),
+    "Product": ("t-product", "An item Contoso sells.", None),
+    "Return": ("t-return", "A product a customer sends back.", None),
+    "Invoice": ("t-invoice", "A bill sent to a customer for an order.", None),
+    "Ledger": ("t-ledger", "The record of every financial transaction.", "GL"),
+    "Production line": ("t-line", "A set of machines that makes one product.", None),
+}
+CLASSIFICATIONS = [
+    ("MICROSOFT.PERSONAL.EMAIL", "Email address"),
+    ("MICROSOFT.PERSONAL.PHONE_NUMBER", "Phone number"),
+    ("MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER", "Credit card number"),
+    ("CONTOSO.POSTAL_CODE", "Postal code (Contoso)"),
+]
+
+
+def entities() -> Dict[str, Dict[str, Any]]:
+    sales = "https://contososales.dfs.core.windows.net/curated"
+    fin = "https://contosofin.dfs.core.windows.net/ledger"
+    sql = "mssql://contoso-sales.database.windows.net/SalesDB"
+    snow = "snowflake://contoso.snowflakecomputing.com/databases/FINANCE_DW/schemas/PUBLIC/tables"
+    found = [
+        _entity(
+            "h-orders",
+            "azure_datalake_gen2_path",
+            "orders",
+            f"{sales}/orders",
+            "sales",
+            "Confirmed customer orders, one row per order line.",
+            meanings=_terms("Order", "Customer"),
+            contacts=OWNER,
+        ),
+        _entity(
+            "h-customers",
+            "azure_datalake_gen2_path",
+            "customers",
+            f"{sales}/customers",
+            "sales",
+            "Customer master data, one row per customer.",
+            meanings=_terms("Customer"),
+            contacts=OWNER,
+            classifications=_classes(
+                "MICROSOFT.PERSONAL.EMAIL", "MICROSOFT.PERSONAL.PHONE_NUMBER"
+            ),
+        ),
+        _entity(
+            "h-products",
+            "azure_datalake_gen2_path",
+            "products",
+            f"{sales}/products",
+            "sales",
+            "The product catalog.",
+            labels=["certified"],
+            meanings=_terms("Product"),
+        ),
+        _entity(
+            "h-returns",
+            "azure_datalake_gen2_path",
+            "returns",
+            f"{sales}/returns",
+            "sales",
+            "Products customers sent back.",
+            meanings=_terms("Return"),
+        ),
+        _entity(
+            "h-salesdb",
+            "azure_sql_db",
+            "SalesDB",
+            sql,
+            "sales",
+            "The sales system of record.",
+            sensitivity=fakes.LABEL_CONFIDENTIAL,
+            labels=["certified"],
+            contacts=OWNER,
+        ),
+        _entity(
+            "h-sql-orders",
+            "azure_sql_table",
+            "Orders",
+            f"{sql}/dbo/Orders",
+            "sales",
+            "Order headers.",
+            meanings=_terms("Order"),
+        ),
+        _entity(
+            "h-sql-customers",
+            "azure_sql_table",
+            "Customers",
+            f"{sql}/dbo/Customers",
+            "sales",
+            "Customer accounts.",
+            meanings=_terms("Customer"),
+            classifications=_classes("MICROSOFT.PERSONAL.EMAIL"),
+        ),
+        _entity(
+            "h-sql-invoices",
+            "azure_sql_table",
+            "Invoices",
+            f"{sql}/dbo/Invoices",
+            "sales",
+            "Invoices sent to customers.",
+            meanings=_terms("Invoice"),
+            classifications=_classes("MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER"),
+        ),
+        _entity(
+            "h-gl",
+            "azure_datalake_gen2_path",
+            "gl_entries",
+            f"{fin}/gl_entries",
+            "finance",
+            "General ledger entries.",
+            meanings=_terms("Ledger"),
+        ),
+        _entity(
+            "h-budgets",
+            "azure_datalake_gen2_path",
+            "budgets",
+            f"{fin}/budgets",
+            "finance",
+            "Yearly budgets by cost center.",
+        ),
+        _entity(
+            "h-snow-gl",
+            "snowflake_table",
+            "GL_BALANCES",
+            f"{snow}/GL_BALANCES",
+            "finance",
+            "Month-end balances.",
+            meanings=_terms("Ledger", "Revenue"),
+        ),
+        _entity(
+            "h-snow-fx",
+            "snowflake_table",
+            "FX_RATES",
+            f"{snow}/FX_RATES",
+            "finance",
+            "Daily exchange rates.",
+        ),
+        _entity(
+            "h-line1",
+            "aws_s3_v2_directory",
+            "line1",
+            "s3://iot-telemetry/line1/",
+            "manufacturing",
+            "Sensor readings from production line 1.",
+            meanings=_terms("Production line"),
+        ),
+        _entity(
+            "h-line2",
+            "aws_s3_v2_directory",
+            "line2",
+            "s3://iot-telemetry/line2/",
+            "manufacturing",
+            "Sensor readings from production line 2.",
+            classifications=_classes("CONTOSO.POSTAL_CODE"),
+        ),
+        _entity(
+            "h-mara",
+            "sap_ecc_table",
+            "MARA",
+            "sap_ecc://contoso_PRD_800_00/MARA",
+            "manufacturing",
+            "SAP material master.",
+        ),
+    ]
+    return {e["guid"]: e for e in found}
+
+
+def _uc(values):
+    def answer(call):
+        return FakeResponse(200, {"value": values})
+
+    return answer
+
+
+def routes() -> List[Tuple[str, str, Any]]:
+    data = entities()
+    hits = [{"id": g} for g in data]
+
+    def search(call):
+        body = call["json"] or {}
+        if body.get("continuationToken"):
+            return FakeResponse(200, {"value": []})
+        return FakeResponse(200, {"value": hits})
+
+    def bulk(call):
+        guids = call["params"].get("guid") or []
+        return FakeResponse(
+            200,
+            {"entities": [data[g] for g in guids if g in data], "referredEntities": {}},
+        )
+
+    def relationships(call):
+        if call["params"].get("entityType") not in (
+            "DATAPRODUCT",
+            "TERM",
+            "CRITICALDATACOLUMN",
+            "DATACOLUMN",
+        ):
+            return FakeResponse(400, {"error": {"code": "DataCatalogInvalidEntity"}})
+        return FakeResponse(200, {"value": []})
+
+    terms = [
+        dict(
+            {
+                "guid": guid,
+                "name": name,
+                "status": "Approved",
+                "longDescription": definition,
+                "qualifiedName": f"{name}@Business glossary",
+                "anchor": {"glossaryGuid": "glos-biz"},
+            },
+            **({"abbreviation": abbr} if abbr else {}),
+            **(
+                {"stewards": [{"id": "oid-ana"}]}
+                if name in ("Customer", "Order")
+                else {}
+            ),
+        )
+        for name, (guid, definition, abbr) in TERMS.items()
+    ]
+    return [
+        (
+            "GET",
+            "/types/typedefs",
+            FakeResponse(
+                200,
+                {
+                    "classificationDefs": [
+                        {"name": n, "description": d} for n, d in CLASSIFICATIONS
+                    ],
+                    "businessMetadataDefs": [],
+                },
+            ),
+        ),
+        ("POST", "/search/query", search),
+        ("GET", "/entity/bulk", bulk),
+        ("GET", "/glossary/glos-biz/terms", FakeResponse(200, terms)),
+        ("GET", "/glossary/glos-biz/categories", FakeResponse(200, [])),
+        (
+            "GET",
+            "/atlas/v2/glossary",
+            FakeResponse(200, [{"guid": "glos-biz", "name": "Business glossary"}]),
+        ),
+        (
+            "GET",
+            "/account/collections",
+            FakeResponse(
+                200,
+                {
+                    "value": [
+                        {"name": ACCOUNT, "friendlyName": "Contoso"},
+                        *(
+                            {
+                                "name": key,
+                                "friendlyName": name,
+                                "parentCollection": {"referenceName": ACCOUNT},
+                            }
+                            for key, name in (
+                                ("sales", "Sales"),
+                                ("finance", "Finance"),
+                                ("manufacturing", "Manufacturing"),
+                            )
+                        ),
+                    ]
+                },
+            ),
+        ),
+        (
+            "GET",
+            "/businessdomains",
+            _uc(
+                [
+                    {
+                        "id": DOMAIN_SALES,
+                        "name": "Sales",
+                        "description": "Everything Contoso sells and to whom.",
+                        "status": "Published",
+                        "contacts": {
+                            "owner": [{"id": "oid-ana", "description": "Ana Ruiz"}]
+                        },
+                    },
+                    {
+                        "id": DOMAIN_PLANT,
+                        "name": "Plant Ops",
+                        "description": "Production lines and their telemetry.",
+                        "status": "Published",
+                    },
+                ]
+            ),
+        ),
+        ("GET", "/catalog/terms", _uc([])),
+        ("GET", "/criticalDataElements", _uc([])),
+        (
+            "GET",
+            "/dataProducts",
+            _uc(
+                [
+                    {
+                        "id": PRODUCT_C360,
+                        "name": "Customer 360",
+                        "domain": DOMAIN_SALES,
+                        "status": "Published",
+                        "type": "Analytical",
+                        "description": "One trusted view of every customer.",
+                        "endorsed": True,
+                        "contacts": {
+                            "owner": [{"id": "oid-ana", "description": "Ana Ruiz"}]
+                        },
+                    }
+                ]
+            ),
+        ),
+        ("GET", "/relationships", relationships),
+        ("GET", "/dataAssets", _uc([])),
+        ("GET", "/catalog/policies", lambda call: FakeResponse(200, {"values": []})),
+        ("GET", "/objectives", _uc([])),
+    ]
+
+
+class HappyFabric(fakes.FakeFabric):
+    """Contoso's Fabric tenant: four domains, a few workspaces, clear connections."""
+
+    SPACES = (
+        # (workspace, domain, role, lakehouses)
+        ("Sales", "Sales", "Contributor", ["lh_sales", "lh_sales_archive"]),
+        ("Sales Sandbox", "Sales", "Viewer", ["lh_scratch"]),
+        ("Finance Reporting", "Finance", "Contributor", ["lh_finance_reporting"]),
+        ("Plant Operations", "Manufacturing", "Contributor", []),
+        ("People Hub", "People", "Contributor", ["lh_people"]),
+    )
+
+    def __init__(self, **kwargs):
+        spaces = [{"id": fakes.WORKSPACE_ID, "name": "Governance Migration"}] + [
+            {"id": uid(n), "name": n} for n, _, _, _ in self.SPACES
+        ]
+        super().__init__(workspaces=spaces, **kwargs)
+        self.domains = [
+            {
+                "id": uid("domain/" + d),
+                "displayName": d,
+                "description": "",
+                "parentDomainId": None,
+            }
+            for d in ("Sales", "Finance", "Manufacturing", "People")
+        ]
+        self.workspace_domain = {fakes.WORKSPACE_ID: None}
+        self.roles = {fakes.WORKSPACE_ID: "Admin"}
+        self.items = {fakes.WORKSPACE_ID: list(self.items.get(fakes.WORKSPACE_ID, []))}
+        for name, domain, role, lakehouses in self.SPACES:
+            self.workspace_domain[uid(name)] = uid("domain/" + domain)
+            self.roles[uid(name)] = role
+            self.items[uid(name)] = [
+                {
+                    "id": uid(f"{name}/{lh}"),
+                    "type": "Lakehouse",
+                    "displayName": lh,
+                    "description": "",
+                    "tags": [],
+                }
+                for lh in lakehouses
+            ]
+        self.connections = {
+            uid("conn/sales-lake"): {
+                "id": uid("conn/sales-lake"),
+                "displayName": "contososales lake",
+                "connectivityType": "ShareableCloud",
+                "connectionDetails": {
+                    "type": "AzureDataLakeStorage",
+                    "path": "https://contososales.dfs.core.windows.net",
+                },
+            },
+            uid("conn/salesdb"): {
+                "id": uid("conn/salesdb"),
+                "displayName": "SalesDB",
+                "connectivityType": "ShareableCloud",
+                "connectionDetails": {
+                    "type": "SQL",
+                    "path": "contoso-sales.database.windows.net;SalesDB",
+                },
+            },
+            uid("conn/fin-lake"): {
+                "id": uid("conn/fin-lake"),
+                "displayName": "contosofin finance lake",
+                "connectivityType": "ShareableCloud",
+                "connectionDetails": {
+                    "type": "AzureDataLakeStorage",
+                    "path": "https://finance-archive.dfs.core.windows.net",
+                },
+            },
+        }
+
+    def list_workspaces_detailed(self):
+        return [
+            {
+                "id": w["id"],
+                "name": w["name"],
+                "domainId": self.workspace_domain.get(w["id"]),
+                "role": self.roles.get(w["id"]),
+            }
+            for w in self.workspaces
+        ]
+
+    def list_capacities(self):
+        return [{"id": "cap-contoso", "displayName": "Contoso F64", "sku": "F64"}]
+
+
+def make_session(store=None, fabric: Optional[HappyFabric] = None, **kwargs):
+    """A MigrationSession over the happy-path estate, plus its HTTP session."""
+
+    from sempy_labs.migration._purview_to_fabric._engine import MigrationSession
+    from sempy_labs.migration._purview_to_fabric._http import PurviewClient, RateLimiter
+    from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
+
+    http = fakes.FakeSession(routes())
+    token = kwargs.pop("token", None) or fakes.FakeTokenProvider()
+    client = PurviewClient(
+        http,
+        token,
+        rate_limiter=RateLimiter(limits={}),
+        max_retries=1,
+        sleep=lambda _: None,
+    )
+    session = MigrationSession(
+        ACCOUNT,
+        store if store is not None else MemoryStateStore(),
+        fabric or HappyFabric(),
+        token,
+        purview_client=client,
+        source_options={"read_workers": 2},
+        **kwargs,
+    )
+    return session, http
+
+
+def controller(widget=None):
+    """A controller connected to the happy-path estate, inventoried and planned."""
+
+    from sempy_labs.migration._purview_to_fabric import _widget
+    from tests.purview_to_fabric.test_widget import _stand_in
+
+    widget = widget or _stand_in()
+    fabric = HappyFabric()
+    store_holder: Dict[str, Any] = {}
+
+    def factory(form, *args, **kwargs):
+        if "session" not in store_holder:
+            store_holder["session"] = make_session(fabric=fabric)[0]
+        return store_holder["session"]
+
+    def lakehouses(workspace_id):
+        return [
+            {"id": i["id"], "name": i["displayName"]}
+            for i in fabric.items.get(workspace_id, [])
+            if i.get("type") == "Lakehouse"
+        ]
+
+    ctl = _widget.MigrationController(
+        widget, factory, fabric.list_workspaces, lakehouses
+    )
+    ctl.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    ctl.handle({"action": "inventory"})
+    ctl.handle({"action": "plan"})
+    return ctl, widget, fabric

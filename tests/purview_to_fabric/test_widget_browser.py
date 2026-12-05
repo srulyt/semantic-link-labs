@@ -25,18 +25,32 @@ def _jsdom_available(node: str) -> bool:
     )
 
 
-def test_ux_regressions_in_the_real_widget():
+def _run(script: str, **env) -> None:
     node = shutil.which("node")
     if node is None or not _jsdom_available(node):
         pytest.skip("node with jsdom is not available (set JSDOM_HOME)")
     result = subprocess.run(
-        [node, os.path.join(HERE, "js", "ux_regressions.js")],
+        [node, os.path.join(HERE, "js", script)],
         capture_output=True,
         text=True,
         cwd=ROOT,
         env=dict(
-            os.environ, P2F_PYTHON=sys.executable, PYTHONPATH=os.path.join(ROOT, "src")
+            os.environ,
+            P2F_PYTHON=sys.executable,
+            PYTHONPATH=os.pathsep.join([os.path.join(ROOT, "src"), ROOT]),
+            **env,
         ),
         timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr[-2000:]
+
+
+def test_ux_regressions_in_the_real_widget():
+    _run("ux_regressions.js")
+
+
+def test_at_a_glance_decide_in_the_real_widget():
+    _run(
+        "glance.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
+    )

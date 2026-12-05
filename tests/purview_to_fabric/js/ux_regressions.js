@@ -21,6 +21,9 @@ const live = require("./live.js");
   await click($('[data-tab="decide"]'));
   await click($('[data-dtab="all"]'));
   out(!$(".ui-tour"), "#1 switching tabs closes the tour");
+  // All items opens on the Purview objects; the operation queues are one click away.
+  out(!!$('[data-testid="object-row"]') || !!$("[data-obj-search]"), "All items lists Purview objects first");
+  await click($('[data-all-mode="ops"]'));
   // 2. "/" focuses the Decide search box and is not typed.
   await click($(".slls-p2f-rail .slls-p2f-railhead") || plain());
   const e2 = await key(doc.activeElement, "/");
@@ -172,8 +175,9 @@ const live = require("./live.js");
   const railTab = [...doc.querySelectorAll(".slls-p2f-wl-row")].filter((b) => b.tabIndex === 0).length;
   out(railTab <= 1, "the rail is one tab stop");
   const railRows = $$("[data-wl-pick]");
-  const bad = railRows.filter((b) => { const ti = b.title || ""; const i = ti.lastIndexOf(" · "); return i >= 0 && !b.firstElementChild.textContent.trim().startsWith(ti.slice(i + 3).trim()); });
-  out(bad.length === 0, "rail labels lead with the account, full text in the tooltip" + (bad[0] ? ": " + bad[0].textContent : ""));
+  // A decision about one object leads with that object's name (data-object); others with the account.
+  const bad = railRows.filter((b) => { const ti = b.title || ""; const i = ti.lastIndexOf(" · "); const lead = b.firstElementChild.textContent.trim(); return i >= 0 && !lead.startsWith(ti.slice(i + 3).trim()) && lead !== b.dataset.object; });
+  out(bad.length === 0, "rail labels lead with the account (or the one object), full text in the tooltip" + (bad[0] ? ": " + bad[0].textContent : ""));
   let connRow = null;
   for (const b of railRows.slice(0, 30)) {
     if (!(b.title || "").includes(" · ")) continue;

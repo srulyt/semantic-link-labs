@@ -493,6 +493,8 @@ def worklist(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "decisions": common_decisions(members, reason_text),
                 "example": first.get("title"),
                 "destination_group": first.get("destination_group"),
+                # The operations themselves, for the item rows (never sent as is).
+                "_members": members,
             }
         )
     order = {s: i for i, s in enumerate(STAGES)}

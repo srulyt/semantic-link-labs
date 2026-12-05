@@ -33,7 +33,9 @@ from sempy_labs.migration._purview_to_fabric._planning import (
     PHASE_DEFINITIONS,
     READY,
     _block,
+    _description_of,
     _op,
+    source_label_of,
 )
 
 PHASE_DATA = "data"
@@ -975,6 +977,8 @@ class LandingPlanner:
         if applied:
             self._plan_update(op, applied, mounted, selected, scope)
             self._plan_start(op, unit)
+            # Once created, the mirror is matched as the database's landed item; its
+            # description and label are then planned for that item (_planning.py).
             return
         workspace_id = self._workspace(op)
         existing = self._existing_mirrors(unit, workspace_id)
@@ -1041,6 +1045,112 @@ class LandingPlanner:
                     "edit the name.",
                 )
         self._plan_start(op, unit)
+        self._plan_curation(op, unit)
+
+    def _plan_curation(self, mirror_op: Dict[str, Any], unit: Dict[str, Any]) -> None:
+        """The source database's own description and sensitivity label, on the mirrored
+        database that represents it: the item-equivalent destination (FR-26, FR-27).
+
+        Table and column metadata stays preserved and is never rolled up (AC-26.4).
+        Planned only before the mirror exists, against the identity it is created with
+        (``{"op": ...}``); once created, the mirror is the database's landed match and
+        its description and label are planned for that item (_planning.py)."""
+
+        from sempy_labs.migration._purview_to_fabric._fabric import DESCRIPTION_LIMIT
+
+        asset = unit.get("database_asset")
+        if not asset:
+            return
+        key = asset["object_key"]
+        views = self.p._asset_views(key) or [asset]
+        workspace_id = (mirror_op.get("destination") or {}).get("workspace_id")
+        item = {"op": mirror_op["op_id"]}
+        name = (mirror_op.get("destination") or {}).get("name") or unit["database"]
+        common = {
+            "source_keys": [key],
+            "source_hashes": (
+                [self.p.by_key[key]["payload_hash"]] if key in self.p.by_key else []
+            ),
+            "depends_on": [mirror_op["op_id"]],
+            "destination_label": f"MirroredDatabase '{name}'",
+        }
+        description = next((d for d in map(_description_of, views) if d), None)
+        if description:
+            op_id = f"mirror_description|{unit['key']}"
+            override = self.p.decisions.get(op_id, "value")
+            after = override if override is not None else description
+            current = ""
+            op = _op(
+                op_id,
+                "set_item_description",
+                PHASE_ASSOCIATIONS,
+                f"Description of the mirrored database '{name}'",
+                source_label=str(asset.get("name") or name),
+                destination=dict(workspace_id=workspace_id, item_id=item),
+                before=current,
+                after=after,
+                requires="Contributor (write) permission on the item",
+                editable=True,
+                **common,
+            )
+            self.p._apply_edits(op)
+            self.p.ops.append(op)
+            if len(after) > DESCRIPTION_LIMIT:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"The description has {len(after)} characters; Fabric allows "
+                    f"{DESCRIPTION_LIMIT}. Edit it or exclude it; it is never truncated.",
+                )
+        label = next((g for g, _ in map(source_label_of, views) if g), None)
+        if label:
+            op_id = f"mirror_label|{unit['key']}"
+            op = _op(
+                op_id,
+                "set_item_label",
+                PHASE_ASSOCIATIONS,
+                f"Sensitivity label on the mirrored database '{name}'",
+                source_label=label.lower(),
+                destination=dict(
+                    workspace_id=workspace_id,
+                    item_id=item,
+                    item_type="MirroredDatabase",
+                ),
+                before={"label_id": None},
+                after={"label_id": label.lower()},
+                requires="Fabric administrator with usage rights for the label (user identity)",
+                **common,
+            )
+            self.p._apply_edits(op)
+            self.p.ops.append(op)
+            op["irreversible"].append(
+                "The label also applies to the mirror's SQL analytics endpoint; removing it "
+                "later does not necessarily remove it there."
+            )
+            labels, labels_error = self.p._read("labels", self.p.fabric.list_labels)
+            known = {str(lab["id"]).lower() for lab in labels or []}
+            if self.p.fabric.is_service_principal():
+                _block(
+                    op,
+                    BLOCKED,
+                    "Label assignment requires a user identity; it is not attempted as a "
+                    "service principal.",
+                )
+            if labels_error is None and label.lower() not in known:
+                _block(
+                    op, BLOCKED, "The label is not a sensitivity label of this tenant."
+                )
+            elif labels_error is not None:
+                op["warnings"].append(
+                    "Unverified: the label exists in this tenant and your label policy."
+                )
+                if op["attestation"] is None:
+                    _block(
+                        op,
+                        BLOCKED,
+                        "An authorized reviewer must verify the label exists in this "
+                        "tenant and your label policy, and record the review.",
+                    )
 
     @staticmethod
     def _mirror_disclosures(family, scope: str, selected: int) -> List[str]:

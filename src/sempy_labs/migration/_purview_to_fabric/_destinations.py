@@ -126,8 +126,13 @@ def op_group(op: Dict[str, Any], asset: Optional[Dict[str, Any]]) -> Optional[st
     return op_groups(op, asset)[0]
 
 
-def tokens(name: Optional[str]) -> Tuple[List[str], Optional[str]]:
-    """Comparable tokens of a name and its environment (``-prod`` / ``_dev``), if any."""
+def tokens(
+    name: Optional[str], ignore: Iterable[str] = ()
+) -> Tuple[List[str], Optional[str]]:
+    """Comparable tokens of a name and its environment (``-prod`` / ``_dev``), if any.
+
+    ``ignore`` are tokens that say nothing in this tenant (see :func:`shared_tokens`).
+    """
 
     text = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(name or ""))
     parts = [p for p in re.split(r"[^A-Za-z0-9]+", text.casefold()) if p]
@@ -136,9 +141,40 @@ def tokens(name: Optional[str]) -> Tuple[List[str], Optional[str]]:
     for part in parts:
         if part in _ENVIRONMENTS:
             environment = _ENVIRONMENTS[part]
-        elif part not in _NOISE:
+        elif part not in _NOISE and part not in ignore:
             kept.append(part)
     return kept, environment
+
+
+def shared_tokens(
+    sources: Iterable[Optional[str]],
+    destinations: Iterable[Optional[str]],
+    share: float = 0.5,
+    minimum: int = 3,
+) -> frozenset:
+    """Tokens most source groups *and* most Fabric destinations carry, like a company
+    prefix ('contoso'): they match everything, so they are ignored (IDF-like).
+
+    A token is shared when it is in at least ``share`` of the source names and of the
+    destination names, and each side has at least ``minimum`` names."""
+
+    def counts(names):
+        names = [n for n in names if n]
+        found: Dict[str, int] = {}
+        for name in names:
+            for token in set(tokens(name)[0]):
+                found[token] = found.get(token, 0) + 1
+        return found, len(names)
+
+    src, n_src = counts(sources)
+    dst, n_dst = counts(destinations)
+    if n_src < minimum or n_dst < minimum:
+        return frozenset()
+    return frozenset(
+        token
+        for token, n in src.items()
+        if n >= share * n_src and dst.get(token, 0) >= share * n_dst
+    )
 
 
 def _token_match(a: str, b: str) -> float:
@@ -151,11 +187,11 @@ def _token_match(a: str, b: str) -> float:
     return 0.0
 
 
-def similarity(a: Optional[str], b: Optional[str]) -> float:
+def similarity(a: Optional[str], b: Optional[str], ignore: Iterable[str] = ()) -> float:
     """0..1 token similarity that ignores noise words, case, separators and environments."""
 
-    ta, _ = tokens(a)
-    tb, _ = tokens(b)
+    ta, _ = tokens(a, ignore)
+    tb, _ = tokens(b, ignore)
     if not ta or not tb:
         return 0.0
     if ta == tb:
@@ -178,7 +214,10 @@ def _confidence(score: float, env_mismatch: bool) -> Optional[str]:
 
 
 def best_matches(
-    hints: Iterable[str], candidates: Iterable[Dict[str, Any]], limit: int = 5
+    hints: Iterable[str],
+    candidates: Iterable[Dict[str, Any]],
+    limit: int = 5,
+    ignore: Iterable[str] = (),
 ) -> List[Dict[str, Any]]:
     """Candidates (``{id, name}``) ranked by their best similarity to any hint."""
 
@@ -187,7 +226,7 @@ def best_matches(
     for candidate in candidates:
         best, why = 0.0, None
         for hint in hints:
-            score = similarity(hint, candidate.get("name"))
+            score = similarity(hint, candidate.get("name"), ignore)
             if score > best:
                 best, why = score, hint
         if not why:
@@ -240,6 +279,7 @@ def recommend(
     domains: List[Dict[str, Any]],
     workspaces: List[Dict[str, Any]],
     lakehouses: Optional[List[Dict[str, Any]]] = None,
+    ignore: Iterable[str] = (),
 ) -> Dict[str, Any]:
     """A recommended domain, workspace and lakehouse for a source group, each with a
     confidence and a reason; ``None`` where nothing is credible (create new instead).
@@ -249,10 +289,10 @@ def recommend(
     """
 
     hints = list(hints)
-    domain = next(iter(best_matches(hints, domains, 1)), None)
+    domain = next(iter(best_matches(hints, domains, 1, ignore)), None)
     pool = [w for w in workspaces if writable(w)]
     in_domain = [w for w in pool if domain and w.get("domainId") == domain["id"]]
-    workspace = next(iter(best_matches(hints, in_domain or pool, 1)), None)
+    workspace = next(iter(best_matches(hints, in_domain or pool, 1, ignore)), None)
     if workspace is None and in_domain and domain and domain["confidence"] == HIGH:
         # One workspace in the matching domain is a reasonable, if weaker, answer.
         only = in_domain[0] if len(in_domain) == 1 else None
@@ -265,7 +305,9 @@ def recommend(
                 "reason": f"The only workspace in the domain '{domain['name']}' you can write to",
             }
     lakehouse = (
-        next(iter(best_matches(hints, lakehouses, 1)), None) if lakehouses else None
+        next(iter(best_matches(hints, lakehouses, 1, ignore)), None)
+        if lakehouses
+        else None
     )
     return {"domain": domain, "workspace": workspace, "lakehouse": lakehouse}
 

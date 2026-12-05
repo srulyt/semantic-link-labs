@@ -1,0 +1,924 @@
+"""Object-centric views for the Decide screen: what each Purview object becomes in
+Fabric and where, its curation, and the governance concepts that come later.
+
+Mixed into the controller next to the destination map. Everything here reads the
+inventory, the plan and the decisions; the only write is a deferral of a governance
+concept, which has no plan effect (it changes no operation, signature or approval).
+"""
+
+from collections import Counter
+from typing import Any, Dict, Iterable, List, Optional
+
+from sempy_labs.migration._purview_to_fabric import _glance as glance
+
+OBJECT_PAGE = 25
+# Worklist rows sent with their items; any other row's card is sent when it is opened.
+WL_DETAIL = 30
+# Glossaries shown on the glossary card (each with its first terms).
+SECTION_CAP = 3
+# Curation codes the browser draws, with the order chips appear in.
+_CODES = [c for c, _, _ in glance.CURATION]
+
+
+class GlanceMixin:
+    """Uses ``self.session``, ``self._ctx``, ``self.rows`` and ``self.widget``."""
+
+    _glance_cache: Optional[tuple] = None
+    _carried_cache: Optional[tuple] = None
+    _conn_cache: Optional[List[Dict[str, Any]]] = None
+    _objects_params: Optional[Dict[str, Any]] = None
+    _wl_members: Optional[Dict[str, List[Dict[str, Any]]]] = None
+
+    def _glance_reset(self) -> None:
+        self._glance_cache = None
+        self._carried_cache = None
+        self._conn_cache = None
+        self._objects_params = None
+        self._wl_members = None
+        # The Fabric directory (and the tokens it shares with the sources) is per tenant.
+        self._dest_cache = None
+
+    # -- reads ---------------------------------------------------------------------------
+    def _glance_index(self) -> Optional[glance.CurationIndex]:
+        state = getattr(self.session, "state", None)
+        snapshot = state.latest_snapshot() if state is not None else None
+        if snapshot is None:
+            return None
+        sid = snapshot["snapshot_id"]
+        if self._glance_cache is not None and self._glance_cache[0] == sid:
+            return self._glance_cache[1]
+        index = glance.CurationIndex(
+            state.records("source_objects", snapshot_id=sid),
+            state.records("relationships", snapshot_id=sid),
+        )
+        # Sensitivity labels are shown by name, not by their ID.
+        try:
+            index.label_names = {
+                str(lab["id"]).lower(): lab.get("name") or lab["id"]
+                for lab in self.session.fabric.list_labels() or []
+            }
+        except Exception:
+            index.label_names = {}
+        self._glance_cache = (sid, index)
+        return index
+
+    def _carried(self) -> Dict[str, set]:
+        """Per source asset: the curation the plan writes to its matched Fabric item."""
+
+        ctx = self._ctx
+        if ctx is None:
+            return {}
+        key = (ctx.plan.get("plan_id"), ctx.plan.get("revision"), id(ctx.ops))
+        if self._carried_cache is not None and self._carried_cache[0] == key:
+            return self._carried_cache[1]
+        carried: Dict[str, set] = {}
+        try:
+            index = self._glance_index()
+        except Exception:
+            index = None
+        for op in ctx.ops.values():
+            if op.get("kind") == "create_mirror" and op.get("included") is not False:
+                # The database's tags go to the mirrored database once it exists (it is
+                # then the database's landed item, and its tags are planned for it).
+                key = self._primary_key(index, op)
+                if key and index is not None and index.curation(key).get("tag"):
+                    carried.setdefault(key, set()).add("tag")
+            code = glance._CARRIERS.get(op.get("kind"))
+            if not code or op.get("included") is False:
+                continue
+            if op.get("status") in ("excluded", "deferred", "noop"):
+                continue
+            for k in op.get("source_keys") or []:
+                carried.setdefault(k, set()).add(code)
+        self._carried_cache = (key, carried)
+        return carried
+
+    def _connections_known(self) -> List[Dict[str, Any]]:
+        """The connections the person can use (read once; none when unreadable)."""
+
+        listed = getattr(self.widget, "connections", None)
+        if listed:
+            return list(listed)
+        if self._conn_cache is None:
+            lister = getattr(
+                getattr(self.session, "fabric", None), "list_connections", None
+            )
+            try:
+                self._conn_cache = list(lister() or []) if callable(lister) else []
+            except Exception:
+                self._conn_cache = []
+        return self._conn_cache
+
+    def _concept_deferrals(self) -> Dict[str, Dict[str, Any]]:
+        """``{kind: {"by", "at", "reason"}}`` for each concept kind currently deferred."""
+
+        state = getattr(self.session, "state", None)
+        if state is None:
+            return {}
+        latest: Dict[str, Dict[str, Any]] = {}
+        for record in state.records("decisions"):
+            subject = str(record.get("source_key") or "")
+            if record.get("choice") != glance.DEFER_ASPECT or not subject.startswith(
+                glance.CONCEPT_PREFIX
+            ):
+                continue
+            at = (record.get("provenance") or {}).get("decided_at") or ""
+            kind = subject.split("|", 1)[1]
+            if kind not in latest or at >= latest[kind]["_at"]:
+                latest[kind] = dict(record, _at=at)
+        found = {}
+        for kind, record in latest.items():
+            value = (record.get("destination") or {}).get("value")
+            if isinstance(value, dict) and value.get("status") == "deferred":
+                provenance = record.get("provenance") or {}
+                found[kind] = {
+                    "by": provenance.get("actor"),
+                    "at": provenance.get("decided_at"),
+                    "reason": value.get("reason"),
+                }
+        return found
+
+    # -- pieces of a row -----------------------------------------------------------------
+    def _op_of(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        return (
+            self._ctx.ops.get(row["op_id"]) if self._ctx is not None else None
+        ) or {}
+
+    def _primary_key(
+        self, index: Optional[glance.CurationIndex], row: Dict[str, Any]
+    ) -> Optional[str]:
+        """The Purview object an operation stands for: for a mirror, its database."""
+
+        keys = self._op_of(row).get("source_keys") or []
+        if index is not None and "mirror" in str(row.get("kind")):
+            for k in keys:
+                obj = index.by_key.get(k) or {}
+                if glance.asset_kind(obj.get("source_type")) == "database":
+                    return k
+        return keys[0] if keys else None
+
+    def _item_view(
+        self, index: glance.CurationIndex, carried: Dict[str, set], row: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """One Purview object and the Fabric object it becomes, with its curation."""
+
+        op = self._op_of(row)
+        key = self._primary_key(index, row)
+        obj = index.by_key.get(key) if key else None
+        name = (obj or {}).get("name") or row.get("source_label") or row.get("title")
+        destination = op.get("destination") or {}
+        dest = destination.get("name") or (op.get("after") or {}).get("name")
+        if row.get("kind") == "guided_landing":
+            dest = "by hand"
+        return {
+            "o": row["op_id"],
+            "n": glance.short_text(str(name), 90) or "",
+            "i": (
+                "purview_domain"
+                if "domain" in str(row.get("kind"))
+                else glance.source_icon(
+                    row.get("source"), (obj or {}).get("source_type")
+                )
+            ),
+            "d": glance.short_text(str(dest or ""), 90) or "",
+            "j": glance.fabric_icon(row.get("kind")),
+            "c": [
+                [code, outcome]
+                for code, outcome, _, _ in (
+                    index.outcomes(key, carried.get(key, ())) if key else []
+                )
+            ],
+        }
+
+    def _object_name(
+        self, index: Optional[glance.CurationIndex], row: Dict[str, Any]
+    ) -> Optional[str]:
+        """The name of the one Purview object an operation is about."""
+
+        op = self._op_of(row)
+        if "mirror" in str(row.get("kind")) or "domain" in str(row.get("kind")):
+            name = (op.get("destination") or {}).get("name") or row.get("source_label")
+        else:
+            keys = op.get("source_keys") or []
+            obj = index.by_key.get(keys[0]) if index is not None and keys else None
+            name = (obj or {}).get("name") or row.get("source_label")
+        return glance.short_text(str(name), 80) if name else None
+
+    @staticmethod
+    def _members_sorted(members: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return sorted(
+            members, key=lambda r: str(r.get("source_label") or r.get("title") or "")
+        )
+
+    def _travel(
+        self,
+        index: glance.CurationIndex,
+        carried: Dict[str, set],
+        members: Iterable[Dict[str, Any]],
+    ) -> List[List[Any]]:
+        """``[[code, outcome, items, [top values]], ...]``: what travels with a decision."""
+
+        counts: Dict[tuple, int] = {}
+        values: Dict[tuple, Counter] = {}
+        seen = set()
+        for row in members:
+            keys = self._op_of(row).get("source_keys") or []
+            # A mirror carries its database and every table it replicates.
+            for key in keys if "mirror" in str(row.get("kind")) else keys[:1]:
+                if key in seen:
+                    continue
+                seen.add(key)
+                for code, outcome, _, _ in index.outcomes(key, carried.get(key, ())):
+                    counts[(code, outcome)] = counts.get((code, outcome), 0) + 1
+                    bucket = values.setdefault((code, outcome), Counter())
+                    for v in index.curation(key).get(code) or []:
+                        bucket[v] += 1
+        result = []
+        for code in _CODES:
+            for outcome in (glance.GO, glance.LATER, glance.KEPT):
+                n = counts.get((code, outcome))
+                if n:
+                    top = [v for v, _ in values[(code, outcome)].most_common(3)]
+                    result.append([code, outcome, n, top])
+        return result
+
+    def _row_items(
+        self,
+        index: Optional[glance.CurationIndex],
+        members: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if index is None or not members:
+            return {"items": [], "items_total": len(members or []), "travel": []}
+        carried = self._carried()
+        ordered = self._members_sorted(members)
+        return {
+            "items": [
+                self._item_view(index, carried, r) for r in ordered[: glance.ITEM_CAP]
+            ],
+            "items_total": len({queues_item_key(r) for r in members}),
+            "travel": self._travel(index, carried, members),
+        }
+
+    # -- the rows ------------------------------------------------------------------------
+    def _defer_rows(
+        self, index: Optional[glance.CurationIndex]
+    ) -> List[Dict[str, Any]]:
+        """One High-confidence "keep for later" decision per governance concept kind
+        that Fabric cannot receive yet and the inventory holds."""
+
+        if index is None:
+            return []
+        deferred = self._concept_deferrals()
+        rows = []
+        for spec in glance.COMING_LATER:
+            concepts = index.concept_objects(spec["kind"])
+            if not concepts:
+                continue
+            done = deferred.get(spec["kind"])
+            n = len(concepts)
+            sections = None
+            if spec["kind"] == "glossary_terms":
+                # Glossaries are tenant-wide: each glossary is shown with its own terms.
+                by_glossary: Dict[str, List[Dict[str, Any]]] = {}
+                for obj in concepts:
+                    by_glossary.setdefault(index.glossary_name(obj), []).append(obj)
+                ordered = sorted(by_glossary.items(), key=lambda x: (-len(x[1]), x[0]))
+                sections = [
+                    {
+                        "name": name,
+                        "count": len(members),
+                        "concepts": [
+                            glance.concept_config(o)
+                            for o in members[: glance.CONCEPT_CAP]
+                        ],
+                    }
+                    for name, members in ordered[:SECTION_CAP]
+                ]
+            rows.append(
+                {
+                    "id": f"defer.{spec['kind']}",
+                    "type": "defer",
+                    "tier": "high",
+                    "conf": "high",
+                    "stage": "Coming later",
+                    "kind": spec["kind"],
+                    "label": spec["label"],
+                    "title": f"{spec['label']}: keep for later",
+                    "count": n,
+                    "done": bool(done),
+                    "deferred": done,
+                    "missing": spec["missing"],
+                    "why": spec["why"],
+                    "assets": index.assets_carrying(spec["kind"]),
+                    "concepts": [
+                        glance.concept_config(o) for o in concepts[: glance.CONCEPT_CAP]
+                    ],
+                    "concepts_total": n,
+                    "sections": sections,
+                    "sections_total": (
+                        len({index.glossary_name(o) for o in concepts})
+                        if sections is not None
+                        else 0
+                    ),
+                    "from": {
+                        "i": spec["icon"],
+                        "type": "Governance concept",
+                        "name": spec["label"],
+                        "sub": f"{n:,} {spec['one'] if n == 1 else spec['label'].lower()}",
+                    },
+                    "to": {
+                        "i": "later",
+                        "type": "Kept for later",
+                        "name": "Not in Fabric yet",
+                        "sub": spec["missing"],
+                        "tone": "later",
+                    },
+                    "where": [],
+                }
+            )
+        return rows
+
+    def _describe_dest_row(
+        self,
+        row: Dict[str, Any],
+        g: Dict[str, Any],
+        index: Optional[glance.CurationIndex],
+    ) -> None:
+        members = g.get("_members") or []
+        family = g["family"]
+        sources = Counter(m.get("source") or "Other" for m in members)
+        top = [s for s, _ in sources.most_common(2)]
+        more = len(sources) - len(top)
+        n = g["open"] or g["items"]
+        kind = "create_shortcut" if family == "shortcut" else "create_mirror"
+        mirrors = sum(1 for m in members if "mirror" in str(m.get("kind")))
+        shortcuts = len(members) - mirrors
+        if len(g.get("fams") or ()) > 1:
+            to_type = "Shortcuts and mirrored databases"
+            to_name = (
+                f"{shortcuts:,} shortcut{'' if shortcuts == 1 else 's'}, "
+                f"{mirrors:,} mirrored database{'' if mirrors == 1 else 's'}"
+            )
+        else:
+            to_type = glance.fabric_type(kind, 2)
+            to_name = (
+                f"{n:,} {'shortcut' if family == 'shortcut' else 'mirrored database'}"
+                f"{'' if n == 1 else 's'}"
+            )
+        rec = row.get("rec")
+        row.update(
+            {
+                "tier": (rec or {}).get("confidence") or "low",
+                "title": g["label"],
+                "ask": "Where should it land?",
+                "from": {
+                    "i": "folder",
+                    "type": "Purview collection",
+                    "name": g["label"],
+                    "sub": f"{n:,} item{'' if n == 1 else 's'} \u00b7 {', '.join(top)}"
+                    + (f" +{more}" if more > 0 else ""),
+                },
+                "to": {
+                    "i": glance.fabric_icon(kind),
+                    "type": to_type,
+                    "name": to_name,
+                    "short": (
+                        f"{n:,} item{'' if n == 1 else 's'}"
+                        if mirrors and shortcuts
+                        else to_name
+                    ),
+                    "sub": "read in place" if family == "shortcut" else "replicated",
+                    "tone": "fab",
+                },
+                "where": glance.crumb_of_entry(g.get("entry"), g.get("value"))
+                or glance.crumb_of_rec(rec),
+                "where_is": "set" if g.get("entry") else "recommended" if rec else "",
+            }
+        )
+        row["conf"] = row["tier"]
+
+    def _describe_group_row(
+        self,
+        row: Dict[str, Any],
+        members: List[Dict[str, Any]],
+        index: Optional[glance.CurationIndex],
+    ) -> None:
+        first = members[0] if members else {}
+        kind = row.get("kind")
+        aspects = [d.get("aspect") for d in row.get("decisions") or []]
+        account = first.get("account") or ""
+        if account.endswith(":"):
+            account = ""
+        source = first.get("source") or ""
+        single = self._object_name(index, first) if len(members) == 1 else None
+        n = row.get("count") or 0
+        lands = row.get("lands") or {}
+        where = glance.crumb_of_entry(lands.get("entry"))
+        if row.get("guided"):
+            tier, ask = "guided", "Land it by hand"
+            to = {
+                "i": "guided",
+                "type": "Done by hand",
+                "name": "Guided landing",
+                "sub": "follow the steps, then acknowledge",
+                "tone": "guided",
+            }
+        elif "connection" in aspects:
+            tier = (
+                glance.connection_confidence(source, account, self._connections_known())
+                or "low"
+            )
+            ask = "Which connection reads it?"
+            to = {
+                "i": glance.fabric_icon(kind),
+                "type": glance.fabric_type(kind, n),
+                "name": f"{n:,} {glance.fabric_type(kind, n).lower().replace('onelake ', '')}",
+                "sub": "need a Fabric connection",
+                "tone": "fab",
+            }
+        else:
+            tier, ask = "low", "Needs your answer"
+            to = {
+                "i": glance.fabric_icon(kind),
+                "type": glance.fabric_type(kind, n),
+                "name": f"{n:,} {glance.fabric_type(kind, n).lower()}",
+                "sub": "",
+                "tone": "fab",
+            }
+        if kind in ("create_domain", "reuse_domain"):
+            frm = {
+                "i": "purview_domain",
+                "type": (
+                    "Purview governance domain"
+                    if single
+                    else "Purview governance domains"
+                ),
+                "name": single or f"{n:,} domains",
+                "sub": "",
+            }
+            reuse = next(
+                (d for d in row.get("decisions") or [] if d.get("aspect") == "reuse"),
+                None,
+            )
+            existing = [
+                o for o in (reuse or {}).get("options") or [] if o[0] != "defer"
+            ]
+            if single:
+                to = {
+                    "i": "fabric_domain",
+                    "type": "Fabric domain",
+                    "name": first.get("destination_label") or single,
+                    "sub": "exists: reuse it, rename or defer" if reuse else "",
+                    "tone": "fab",
+                }
+            if (
+                reuse
+                and len(existing) == 1
+                and str(existing[0][1]).startswith("Reuse existing")
+            ):
+                # Exactly one Fabric domain has this name: reusing it is the clear answer.
+                tier = "high"
+                row["rec_choice"] = {
+                    "aspect": "reuse",
+                    "value": existing[0][0],
+                    "text": f"Reuse the Fabric domain '{first.get('destination_label') or single}'",
+                    "confidence": "high",
+                    "reason": "A Fabric domain already has exactly this name. Reusing it adds nothing new; its description is kept as it is unless you choose otherwise.",
+                }
+                to["sub"] = "exists \u00b7 reused, not created"
+        else:
+            frm = {
+                "i": glance.source_icon(source),
+                "type": source or "Purview source",
+                "name": single or account or row.get("label") or "",
+                "sub": (
+                    f"{account} \u00b7 1 item"
+                    if single and account
+                    else f"{n:,} item{'' if n == 1 else 's'}"
+                ),
+            }
+        row.update(
+            {
+                "tier": tier,
+                "conf": tier,
+                "title": single or account or row.get("label"),
+                "ask": ask,
+                "from": frm,
+                "to": to,
+                "where": where,
+                # A domain has no place in a workspace: no location is shown for it.
+                "where_is": (
+                    "none" if "domain" in str(kind) else "set" if where else ""
+                ),
+            }
+        )
+
+    def _attach_items(
+        self, rows: List[Dict[str, Any]], members: Dict[str, list]
+    ) -> None:
+        """Items and travelling curation for the first rows; the rest come on request."""
+
+        self._wl_members = members
+        try:
+            index = self._glance_index()
+        except Exception:
+            index = None
+        for position, row in enumerate(rows):
+            if row.get("type") == "defer" or "domain" in str(row.get("kind") or ""):
+                continue
+            if position < WL_DETAIL:
+                row.update(self._row_items(index, members.get(row["id"]) or []))
+            else:
+                row["items_total"] = len(
+                    {queues_item_key(r) for r in members.get(row["id"]) or []}
+                )
+
+    def wl_card(self, data: Dict[str, Any]) -> None:
+        """The items and travelling curation of one Worklist decision (light)."""
+
+        row_id = str(data.get("id") or "")
+        members = (self._wl_members or {}).get(row_id)
+        if members is None:
+            self.widget.wl_card = {"id": row_id, "missing": True}
+            return
+        self.widget.wl_card = dict(
+            self._row_items(self._glance_index(), members), id=row_id
+        )
+
+    # -- All items and Explore: objects and concepts --------------------------------------
+    _PRIMARY_KINDS = (
+        "create_shortcut",
+        "reuse_shortcut",
+        "create_mirror",
+        "reuse_mirror",
+        "guided_landing",
+    )
+
+    def _ops_by_asset(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Operation rows by the Purview asset they come from (first source key)."""
+
+        ctx = self._ctx
+        key = (
+            (
+                ctx.plan.get("plan_id"),
+                ctx.plan.get("revision"),
+                id(ctx.ops),
+                len(self.rows),
+            )
+            if ctx is not None
+            else None
+        )
+        cached = getattr(self, "_ops_by_asset_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        found: Dict[str, List[Dict[str, Any]]] = {}
+        for row in self.rows or []:
+            keys = self._op_of(row).get("source_keys") or []
+            # A mirrored database stands for every table it replicates.
+            for k in keys if "mirror" in str(row.get("kind")) else keys[:1]:
+                found.setdefault(k, []).append(row)
+        self._ops_by_asset_cache = (key, found)
+        return found
+
+    def _tier_of_ops(self) -> Dict[str, str]:
+        tiers = {}
+        rows = ((getattr(self.widget, "decide", None) or {}).get("worklist") or {}).get(
+            "rows"
+        ) or []
+        tier_by_id = {r["id"]: r.get("tier") for r in rows}
+        for row_id, members in (self._wl_members or {}).items():
+            tier = tier_by_id.get(row_id)
+            if tier:
+                for m in members:
+                    tiers[m["op_id"]] = tier
+        return tiers
+
+    def _becomes(
+        self, rows: List[Dict[str, Any]], asset: Dict[str, Any], entries: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """What one asset becomes in Fabric, and where."""
+
+        primary = next(
+            (r for r in rows if r.get("kind") in self._PRIMARY_KINDS),
+            rows[0] if rows else None,
+        )
+        if primary is None:
+            disposition = asset.get("disposition") or ""
+            return {
+                "i": "later",
+                "type": "Not landed in Fabric",
+                "name": (
+                    "Kept in the record"
+                    if disposition.lower().startswith("preserve")
+                    else (asset.get("destination") or "No Fabric landing")
+                ),
+                "tone": "later",
+                "where": [],
+            }
+        op = self._op_of(primary)
+        dest = (op.get("destination") or {}).get("name") or primary.get(
+            "destination_label"
+        )
+        gid = primary.get("destination_group")
+        entry = entries.get(gid) if gid else None
+        if gid and gid not in entries:
+            from sempy_labs.migration._purview_to_fabric import (
+                _destinations as destinations,
+            )
+
+            value = (
+                destinations.entry(self._ctx.decisions, gid)
+                if self._ctx is not None
+                else None
+            )
+            entry = entries[gid] = (
+                (destinations.summarize(value), value) if value else None
+            )
+        return {
+            "i": glance.fabric_icon(primary.get("kind")),
+            "type": glance.fabric_type(primary.get("kind")),
+            "name": (
+                "Landed by hand"
+                if primary.get("kind") == "guided_landing"
+                else glance.short_text(str(dest or ""), 90)
+            ),
+            "tone": "guided" if primary.get("kind") == "guided_landing" else "fab",
+            "where": glance.item_crumb(
+                glance.crumb_of_entry(*entry) if entry else [], primary.get("kind")
+            ),
+            "op": primary["op_id"],
+            "status": primary.get("status"),
+        }
+
+    def objects_view(self, data: Dict[str, Any]) -> None:
+        """One page of Purview objects (assets with their curation and what they become)
+        or of governance concepts (with their configuration). Light."""
+
+        params = self._objects_params = dict(
+            self._objects_params or {"mode": "objects", "offset": 0}
+        )
+        for k in ("mode", "query", "curation", "status", "coll", "ckind"):
+            if k in data:
+                params[k] = str(data.get(k) or "")
+                params["offset"] = 0
+        if "offset" in data:
+            params["offset"] = max(0, int(data.get("offset") or 0))
+        index = self._glance_index()
+        if index is None:
+            self.widget.objects = {"params": params, "rows": [], "rows_total": 0}
+            return
+        if params.get("mode") == "concepts":
+            page = self._concept_page(index, params)
+        else:
+            page = self._object_page(index, params)
+        self.widget.objects = page
+
+    def _object_page(
+        self, index: glance.CurationIndex, params: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        query = str(params.get("query") or "").strip().casefold()
+        code = params.get("curation") or ""
+        status = params.get("status") or ""
+        coll = params.get("coll") or ""
+        by_asset = self._ops_by_asset()
+        assets = self._asset_index()
+        pool = []
+        for key, asset in assets.items():
+            if (
+                query
+                and query not in str(asset.get("name") or "").casefold()
+                and query not in str(asset.get("qualified_name") or "").casefold()
+            ):
+                continue
+            if code and not index.curation(key).get(code):
+                continue
+            if coll and (index.collection_name(key) or "") != coll:
+                continue
+            rows = by_asset.get(key) or []
+            if status == "landing" and not rows:
+                continue
+            if status == "needs" and not any(
+                r.get("status") == "needs_decision" for r in rows
+            ):
+                continue
+            pool.append(
+                (index.collection_name(key) or "", str(asset.get("name") or ""), key)
+            )
+        pool.sort(key=lambda x: (x[0].casefold(), x[1].casefold()))
+        offset = min(int(params.get("offset") or 0), max(0, len(pool) - 1))
+        offset -= offset % OBJECT_PAGE
+        params["offset"] = offset
+        carried = self._carried()
+        tiers = self._tier_of_ops()
+        entries: Dict[str, Any] = {}
+        rows = []
+        for coll, name, key in pool[offset:][:OBJECT_PAGE]:
+            asset = assets[key]
+            becomes = self._becomes(by_asset.get(key) or [], asset, entries)
+            rows.append(
+                {
+                    "key": key,
+                    "name": glance.short_text(name, 90) or key,
+                    "type": glance.short_text(str(asset.get("source_type") or ""), 50),
+                    "source": asset.get("source"),
+                    "kind": glance.asset_kind(asset.get("source_type")),
+                    "i": glance.source_icon(
+                        asset.get("source"), asset.get("source_type")
+                    ),
+                    "coll": coll,
+                    "becomes": becomes,
+                    "cur": index.outcomes(key, carried.get(key, ())),
+                    "tier": tiers.get(becomes.get("op") or ""),
+                }
+            )
+        return {
+            "params": params,
+            "rows": rows,
+            "rows_total": len(pool),
+            "offset": offset,
+            "page": OBJECT_PAGE,
+            "total_assets": len(assets),
+        }
+
+    def _concept_page(
+        self, index: glance.CurationIndex, params: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        query = str(params.get("query") or "").strip().casefold()
+        deferred = self._concept_deferrals()
+        domain_ops: Dict[str, Dict[str, Any]] = {}
+        for row in self.rows or []:
+            if row.get("kind") in ("create_domain", "reuse_domain"):
+                for k in self._op_of(row).get("source_keys") or []:
+                    domain_ops[k] = row
+        pool = []
+        for obj in sorted(
+            (
+                o
+                for o in index.by_key.values()
+                if o.get("object_type") == "governance_domain"
+            ),
+            key=lambda o: str(o.get("name") or ""),
+        ):
+            pool.append(
+                ("governance_domain", "Governance domain", "purview_domain", obj)
+            )
+        for spec in glance.COMING_LATER:
+            for obj in index.concept_objects(spec["kind"]):
+                pool.append((spec["kind"], spec["one"].capitalize(), spec["icon"], obj))
+        if params.get("ckind"):
+            pool = [p for p in pool if p[0] == params["ckind"]]
+        if query:
+            pool = [
+                p
+                for p in pool
+                if query in str(p[3].get("name") or p[3].get("object_key")).casefold()
+            ]
+        offset = min(int(params.get("offset") or 0), max(0, len(pool) - 1))
+        offset -= offset % OBJECT_PAGE
+        params["offset"] = offset
+        rows = []
+        for kind, type_label, icon, obj in pool[offset:][:OBJECT_PAGE]:
+            config = glance.concept_config(obj)
+            if kind == "governance_domain":
+                op = domain_ops.get(obj.get("object_key"))
+                fabric = (
+                    {
+                        "i": "fabric_domain",
+                        "name": glance.short_text(
+                            str(op.get("destination_label") or ""), 60
+                        ),
+                        "how": (
+                            "reuse"
+                            if op.get("kind") == "reuse_domain"
+                            or (
+                                op.get("choice_aspect") == "reuse"
+                                and op.get("choice") not in (None, "defer")
+                            )
+                            else (
+                                "exists"
+                                if any(
+                                    str(c.get("label") or "").startswith(
+                                        "Reuse existing"
+                                    )
+                                    for c in op.get("choices") or []
+                                )
+                                else "new"
+                            )
+                        ),
+                        "status": op.get("status"),
+                        "op": op["op_id"],
+                        "tone": "fab",
+                    }
+                    if op
+                    else {"i": "later", "name": "Not planned", "tone": "later"}
+                )
+            else:
+                fabric = {
+                    "i": "later",
+                    "name": (
+                        "Deferred — coming later"
+                        if kind in deferred
+                        else "Kept for later"
+                    ),
+                    "tone": "later",
+                    "kind": kind,
+                }
+            rows.append(dict(config, kind=kind, type=type_label, i=icon, fabric=fabric))
+        return {
+            "params": params,
+            "rows": rows,
+            "rows_total": len(pool),
+            "offset": offset,
+            "page": OBJECT_PAGE,
+        }
+
+    def _detail_object(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The object an operation is about: what it becomes, where, and its curation."""
+
+        try:
+            index = self._glance_index()
+        except Exception:
+            index = None
+        if index is None:
+            return None
+        op = self._op_of(row)
+        keys = op.get("source_keys") or []
+        key = keys[0] if keys else None
+        obj = index.by_key.get(key) if key else None
+        asset = (self._asset_index() or {}).get(key) or {}
+        becomes = self._becomes([row], asset, {})
+        values = index.curation(key) if key else {}
+        outcomes = {
+            code: outcome
+            for code, outcome, _, _ in (
+                index.outcomes(key, self._carried().get(key, ())) if key else []
+            )
+        }
+        return {
+            "key": key,
+            "name": glance.short_text(
+                str((obj or {}).get("name") or row.get("source_label") or ""), 90
+            ),
+            "type": " \u00b7 ".join(
+                x
+                for x in (
+                    row.get("source"),
+                    glance.asset_kind((obj or {}).get("source_type")) if obj else None,
+                )
+                if x
+            ),
+            "i": glance.source_icon(row.get("source"), (obj or {}).get("source_type")),
+            "coll": index.collection_name(key) if key else None,
+            "qn": glance.short_text(str((obj or {}).get("qualified_name") or ""), 200),
+            "becomes": becomes,
+            "curation": [
+                [
+                    code,
+                    glance.CURATION_LABEL[code],
+                    (values.get(code) or [])[:4],
+                    len(values.get(code) or []),
+                    outcomes.get(code),
+                ]
+                for code, _, _ in glance.CURATION
+            ],
+        }
+
+    # -- actions -------------------------------------------------------------------------
+    def concept_defer(self, data: Dict[str, Any]) -> None:
+        """Keep a governance concept kind for later (or reopen it): no plan effect."""
+
+        session = self._require_session()
+        kind = str(data.get("kind") or "")
+        spec = glance.CONCEPT_BY_KIND.get(kind)
+        if spec is None:
+            self._status("Choose a governance concept to keep for later.", "error")
+            return
+        value = (
+            {
+                "status": "deferred",
+                "reason": f"{spec['missing']}; kept, ready to migrate later.",
+            }
+            if data.get("value", True)
+            else None
+        )
+        session.decide_many(
+            [(glance.concept_subject(kind), glance.DEFER_ASPECT, value)], replan=False
+        )
+        self._publish_groups()
+        self._status(
+            (
+                (
+                    f"{spec['label']} are kept for later: deferred, coming later. Nothing is "
+                    "written to Fabric, and the plan is unchanged."
+                )
+                if value
+                else f"{spec['label']} are open again."
+            ),
+            "success",
+        )
+
+
+def queues_item_key(row: Dict[str, Any]) -> str:
+    from sempy_labs.migration._purview_to_fabric import _queues as queues
+
+    return queues.item_key(row)

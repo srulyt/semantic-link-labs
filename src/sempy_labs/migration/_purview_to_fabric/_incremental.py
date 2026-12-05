@@ -37,7 +37,9 @@ from sempy_labs.migration._purview_to_fabric._planning import (
 )
 
 # Decision aspects no planning step reads (a conflict on them is still checked).
-NO_PLAN_EFFECT = frozenset({"review", "rule", "view", "visit", "auth", "evidence"})
+NO_PLAN_EFFECT = frozenset(
+    {"review", "rule", "view", "visit", "auth", "evidence", "defer"}
+)
 # Aspects planning reads only to organize operations (fields and fingerprint).
 ORGANIZATION = frozenset({"assign", "wave", "priority", "bind"})
 INCLUDE = "include"
@@ -227,11 +229,16 @@ def _landing_subject(subject: str, aspect: str) -> bool:
         return aspect in SHORTCUT_ASPECTS or aspect.startswith("prereq:")
     if subject.startswith("mirror|"):
         return aspect in MIRROR_ASPECTS or aspect.startswith("prereq:")
+    if subject.startswith("mirror_description|"):
+        return aspect == "value"
     return False
 
 
 SHORTCUT_KINDS = ("create_shortcut", "reuse_shortcut")
 MIRROR_KINDS = ("create_mirror", "reuse_mirror", "update_mirror_tables", "start_mirror")
+# The mirrored database's own description and label, planned with the mirror.
+CURATION_KINDS = ("set_item_description", "set_item_label")
+MIRROR_PREFIXES = ("mirror|", "mirror_start|", "mirror_description|", "mirror_label|")
 # Creates a destination-map entry plans for its group (_landing.LandingPlanner._planned).
 PLANNED_KINDS = ("create_workspace", "create_lakehouse", "assign_workspace_domain")
 
@@ -246,13 +253,20 @@ def _landing_unit(planner: Any, op_id: str) -> Tuple[str, Any, List[str]]:
         if found is None:
             raise NotLocal(f"{op_id} is not a planned shortcut")
         return "shortcut", found, [op_id]
-    if op_id.startswith(("mirror|", "mirror_start|")):
+    if op_id.startswith(MIRROR_PREFIXES):
         key = op_id.split("|", 1)[1]
         unit = (units.get("mirrors") or {}).get(key)
         if unit is None:
             raise NotLocal(f"{op_id} is not a planned mirror")
-        return "mirror", unit, [f"mirror|{key}", f"mirror_start|{key}"]
+        return "mirror", unit, [f"{prefix}{key}" for prefix in MIRROR_PREFIXES]
     raise NotLocal(f"{op_id} is not a shortcut or a mirror")
+
+
+def _present(unit_ids: List[str], index: Dict[str, int]) -> Tuple[str, ...]:
+    """A mirror always has its create and start; the description and label of its
+    database only when the source has them."""
+
+    return tuple(i for n, i in enumerate(unit_ids) if n < 2 or i in index)
 
 
 def _rebuild_landing(
@@ -295,7 +309,7 @@ def _rebuild_landing(
     units: Dict[Tuple[str, ...], Tuple[str, Any]] = {}
     for op_id in ids:
         kind, source, unit_ids = _landing_unit(planner, op_id)
-        units[tuple(unit_ids)] = (kind, source)
+        units[_present(unit_ids, index)] = (kind, source)
 
     def unit_groups(selected):
         found = set()
@@ -331,12 +345,14 @@ def _rebuild_landing(
                 SHORTCUT_KINDS + MIRROR_KINDS
             ):
                 kind, source, unit_ids = _landing_unit(planner, op["op_id"])
-                units[tuple(unit_ids)] = (kind, source)
+                units[_present(unit_ids, index)] = (kind, source)
     if sum(len(u) for u in units) > MAX_LOCAL_REBUILD:
         raise NotLocal("too many operations changed")
     for unit_ids in units:
         kind, _ = units[unit_ids]
-        allowed = SHORTCUT_KINDS if kind == "shortcut" else MIRROR_KINDS
+        allowed = (
+            SHORTCUT_KINDS if kind == "shortcut" else MIRROR_KINDS + CURATION_KINDS
+        )
         olds = [operations[index[i]] for i in unit_ids if i in index]
         if len(olds) != len(unit_ids):
             raise NotLocal(

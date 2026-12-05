@@ -1066,6 +1066,95 @@ function sllsInstallColumnResizers(table, config) {
 ICONS["builder"] = ICONS["hammer"]
 
 
+def _glyph(paths: str) -> str:
+    return (
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" '
+        f'stroke-linejoin="round" aria-hidden="true">{paths}</svg>'
+    )
+
+
+# Catalog objects: Fabric items, Purview sources and governance metadata, so tools can
+# show "this source becomes this Fabric item, here" at a glance.
+ICONS.update(
+    {
+        "fabric_domain": _glyph(
+            '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/>'
+            '<path d="M12 12l8-4.5M12 12v9M12 12 4 7.5"/>'
+        ),
+        "purview_domain": _glyph(
+            '<circle cx="12" cy="12" r="9"/>'
+            '<path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>'
+        ),
+        "workspace": _glyph(
+            '<rect x="3" y="3" width="8" height="8" rx="2"/>'
+            '<rect x="13" y="3" width="8" height="8" rx="2"/>'
+            '<rect x="3" y="13" width="8" height="8" rx="2"/>'
+            '<rect x="13" y="13" width="8" height="8" rx="2"/>'
+        ),
+        "lakehouse": _glyph(
+            '<path d="M3 11l9-7 9 7"/><path d="M5 10v9h14v-9"/>'
+            '<path d="M8 16c1.3-1 2.7-1 4 0s2.7 1 4 0"/>'
+        ),
+        "shortcut": _glyph(
+            '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/>'
+            '<path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>'
+        ),
+        "mirrored_database": _glyph(
+            '<ellipse cx="8" cy="6" rx="5" ry="2.3"/><path d="M3 6v9c0 1.3 2.2 2.3 5 2.3"/>'
+            '<ellipse cx="16" cy="9" rx="5" ry="2.3"/>'
+            '<path d="M11 9v9c0 1.3 2.2 2.3 5 2.3s5-1 5-2.3V9"/>'
+        ),
+        "connection": _glyph(
+            '<path d="M7 12h10"/><circle cx="5" cy="12" r="2.5"/>'
+            '<circle cx="19" cy="12" r="2.5"/>'
+        ),
+        "storage_account": _glyph(
+            '<rect x="3" y="4" width="18" height="6" rx="2"/>'
+            '<rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/>'
+        ),
+        "sql_database": _glyph(
+            '<ellipse cx="12" cy="6" rx="7" ry="3"/>'
+            '<path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/>'
+            '<path d="M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/>'
+        ),
+        "snowflake": _glyph('<path d="M12 2v20M4.9 6l14.2 12M19.1 6 4.9 18"/>'),
+        "s3_bucket": _glyph(
+            '<path d="M4 7l8-4 8 4v10l-8 4-8-4z"/><path d="M4 7l8 4 8-4M12 11v10"/>'
+        ),
+        "sap": _glyph(
+            '<rect x="3" y="5" width="18" height="14" rx="2"/>'
+            '<path d="M7 15l3-6 3 6M15 9v6"/>'
+        ),
+        "glossary": _glyph(
+            '<path d="M4 4h10a4 4 0 0 1 4 4v12H8a4 4 0 0 1-4-4z"/><path d="M8 8h6M8 12h6"/>'
+        ),
+        "classification": _glyph(
+            '<circle cx="12" cy="12" r="8"/><path d="M9 12l2 2 4-4"/>'
+        ),
+        "sensitivity_label": _glyph(
+            '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/>'
+        ),
+        "tag": _glyph(
+            '<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="7.5" r="1.3"/>'
+        ),
+        "description": _glyph('<path d="M5 6h14M5 10h14M5 14h9M5 18h6"/>'),
+        "owner": _glyph(
+            '<circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/>'
+        ),
+        "data_product": _glyph(
+            '<path d="M21 8l-9-5-9 5 9 5z"/><path d="M3 8v8l9 5 9-5V8"/>'
+        ),
+        "critical_data_element": _glyph(
+            '<path d="M12 3l2.6 5.6 6 .6-4.5 4 1.3 6-5.4-3.1-5.4 3.1 1.3-6-4.5-4 6-.6z"/>'
+        ),
+        "later": _glyph('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+        "guided": _glyph('<path d="M4 4h16v12H8l-4 4z"/><path d="M9 9h6M9 12h4"/>'),
+        "arrow_right": _glyph('<path d="M4 12h15M14 6l6 6-6 6"/>'),
+    }
+)
+
+
 # Styles for the handles added by ``sllsInstallColumnResizers`` when it is
 # called with its default class names; inject via
 # :func:`scoped_table_column_resize_css`.
@@ -2936,6 +3025,38 @@ __R__ .ui-sticky { position: sticky; top: 0; z-index: 5; background: var(--ui-gl
   border-bottom: 1px solid var(--ui-border); }
 __R__ .ui-crumbbar { display: flex; flex-wrap: wrap; gap: var(--ui-sp-1); align-items: center; padding: 6px var(--ui-sp-2); font-size: var(--ui-fs-sm); color: var(--ui-text-secondary); }
 __R__ .ui-crumbbar b { color: var(--ui-text); font-weight: 600; }
+__R__ .ui-ico { width: 30px; height: 30px; border-radius: 8px; display: inline-grid; place-items: center; flex: none; background: var(--ui-bg-secondary); color: var(--ui-text-secondary); }
+__R__ .ui-ico svg { width: 16px; height: 16px; }
+__R__ .ui-ico.sm { width: 22px; height: 22px; border-radius: 6px; } __R__ .ui-ico.sm svg { width: 13px; height: 13px; }
+__R__ .ui-ico.fab { background: var(--ui-accent-soft); color: var(--ui-accent); }
+__R__ .ui-ico.later { background: var(--ui-c-preserve-bg); color: var(--ui-c-preserve-fg); }
+__R__ .ui-ico.guided { background: var(--ui-c-guided-bg); color: var(--ui-c-guided-fg); }
+__R__ .ui-map { display: grid; grid-template-columns: minmax(0, 1fr) 48px minmax(0, 1.25fr); align-items: stretch; }
+__R__ .ui-map-obj { border: 1px solid var(--ui-border); border-radius: var(--ui-r-md); padding: 12px 14px; background: var(--ui-bg-secondary); min-width: 0; }
+__R__ .ui-map-obj.fab { background: var(--ui-accent-soft); border-color: var(--ui-accent); }
+__R__ .ui-map-obj.later { background: var(--ui-c-preserve-bg); border-color: var(--ui-c-preserve-bar); }
+__R__ .ui-map-obj.guided { background: var(--ui-c-guided-bg); border-color: var(--ui-c-guided-bar); }
+__R__ .ui-map-side { font-size: var(--ui-fs-xs); text-transform: uppercase; letter-spacing: .05em; color: var(--ui-text-secondary); font-weight: 650; }
+__R__ .ui-map-type { font-size: var(--ui-fs-sm); color: var(--ui-text-secondary); margin-top: 2px; }
+__R__ .ui-map-name { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 650; margin-top: 6px; min-width: 0; }
+__R__ .ui-map-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+__R__ .ui-map-sub { font-size: var(--ui-fs-sm); color: var(--ui-text-secondary); margin-top: 4px; }
+__R__ .ui-map-obj:is(.fab, .later, .guided) :is(.ui-map-side, .ui-map-type, .ui-map-sub) { color: var(--ui-text); }
+__R__ .ui-map-arrow { display: grid; place-items: center; color: var(--ui-text-tertiary); }
+__R__ .ui-map-arrow svg { width: 24px; height: 24px; }
+__R__ .ui-crumb { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: var(--ui-fs-sm); }
+__R__ .ui-map-obj .ui-crumb { margin-top: 10px; }
+__R__ .ui-crumb .c { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 6px; background: var(--ui-bg); border: 1px solid var(--ui-border); color: var(--ui-text);
+  white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+__R__ .ui-crumb .c svg { width: 13px; height: 13px; color: var(--ui-text-secondary); flex: none; }
+__R__ .ui-crumb .c.new { border-style: dashed; }
+__R__ .ui-crumb .c.none { color: var(--ui-text-secondary); border-style: dashed; }
+__R__ .ui-crumb .sep { color: var(--ui-text-tertiary); }
+__R__ .ui-crumb .planned { font-size: var(--ui-fs-xs); font-weight: 600; padding: 0 6px; border-radius: var(--ui-r-pill); background: var(--ui-bg-secondary); color: var(--ui-text-secondary); }
+__R__ .ui-mini { display: flex; align-items: center; gap: 5px; min-width: 0; font-size: var(--ui-fs-sm); color: var(--ui-text-secondary); }
+__R__ .ui-mini svg { width: 13px; height: 13px; flex: none; }
+__R__ .ui-mini span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 900px) { __R__ .ui-map { grid-template-columns: 1fr; } __R__ .ui-map-arrow { transform: rotate(90deg); height: 32px; } }
 @keyframes ui-reveal { from { opacity: 0; transform: translateY(-6px); clip-path: inset(0 0 100% 0); } to { opacity: 1; transform: none; clip-path: inset(0 0 -20% 0); } }
 @keyframes ui-hide { to { opacity: 0; transform: translateY(-6px); clip-path: inset(0 0 100% 0); } }
 @keyframes ui-shimmer { 100% { transform: translateX(100%); } }
@@ -3051,6 +3172,22 @@ function sllsKit(root, opt) {
   K.tone = (name) => TONES[String(name == null ? "" : name).toLowerCase()] || "";
   K.chip = (text, name, title) => { const t = K.tone(name); return `<span class="ui-chip"${t ? ` data-tone="${t}"` : ""}${title ? ` title="${esc(title)}"` : ""}>${esc(text)}</span>`; };
   K.legend = (items) => `<div class="ui-legend">${items.map(([tone, label]) => `<span data-tone="${esc(K.tone(tone))}"><i></i>${esc(label)}</span>`).join("")}</div>`;
+  // "What becomes what, and where": an icon tile, a Domain > Workspace > Item breadcrumb and
+  // a source -> destination mapping row. Icons are trusted SVG; every text is escaped.
+  K.ico = (svg, cls, size) => `<span class="ui-ico${size ? ` ${size}` : ""}${cls ? ` ${cls}` : ""}" aria-hidden="true">${svg || ""}</span>`;
+  K.crumb = (parts, empty) => {
+    const list = (parts || []).filter((p) => p && p.name);
+    if (!list.length) return empty ? `<div class="ui-crumb"><span class="c none">${esc(empty)}</span></div>` : "";
+    return `<div class="ui-crumb" aria-label="Lands in ${esc(list.map((p) => p.name).join(" \u203a "))}">${list.map((p, i) =>
+      `${i ? '<span class="sep" aria-hidden="true">\u203a</span>' : ""}<span class="c${p.planned ? " new" : ""}" title="${esc(p.title || p.name)}">` +
+      `${p.svg || ""}${esc(p.name)}${p.planned ? ' <span class="planned">new \u00b7 planned</span>' : ""}</span>`).join("")}</div>`;
+  };
+  K.mapObj = (o, side) => `<div class="ui-map-obj ${o.tone || ""}"><div class="ui-map-side">${esc(side)}</div><div class="ui-map-type">${esc(o.type || "")}</div>
+    <div class="ui-map-name">${K.ico(o.svg, o.tone === "fab" ? "fab" : o.tone || "")}<span title="${esc(o.name)}">${esc(o.name)}</span></div>` +
+    `${o.sub ? `<div class="ui-map-sub">${esc(o.sub)}</div>` : ""}${o.after || ""}</div>`;
+  K.mapping = (from, to, arrow, sides) => `<div class="ui-map" data-testid="mapping-row">${K.mapObj(from, (sides || [])[0] || "In Purview")}` +
+    `<div class="ui-map-arrow" role="img" aria-label="becomes">${arrow || "\u2192"}</div>${K.mapObj(to, (sides || [])[1] || "In Fabric")}</div>`;
+  K.mini = (fromSvg, fromName, toSvg, toName, arrow) => `<span class="ui-mini">${fromSvg || ""}<span>${esc(fromName)}</span>${arrow || "\u2192"}${toSvg || ""}<span>${esc(toName)}</span></span>`;
 
   K.countUp = (scope) => {
     (scope || root).querySelectorAll("[data-count-up]").forEach((el) => {
@@ -3144,7 +3281,7 @@ function sllsKit(root, opt) {
   K.svg = sv;
 
   // ---- skeletons and empty states ----
-  K.skeleton = (n) => '<div aria-busy="true" aria-label="Loading">' + Array.from({ length: n || 3 }, (_,
+  K.skeleton = (n) => '<div role="status" aria-busy="true" aria-label="Loading">' + Array.from({ length: n || 3 }, (_,
       i) => `<div class="ui-skel ${i % 3 === 1 ? "w80" : i % 3 === 2 ? "w60" : ""}"></div>`).join("") + "</div>";
   const ART = {
     inbox: '<svg viewBox="0 0 72 72" aria-hidden="true"><circle class="ui-ill-a" cx="36" cy="38" r="28"/><path class="ui-ill-c" d="M14 40l8-16h28l8 16v14a4 4 0 0 1-4 4H18a4 4 0 0 1-4-4z"/>' +

@@ -11,6 +11,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 from sempy_labs.migration._purview_to_fabric import _destinations as destinations
+from sempy_labs.migration._purview_to_fabric import _glance as glance
+from sempy_labs.migration._purview_to_fabric._glance_ui import GlanceMixin
 
 GROUP_PAGE = 25
 PICK_PAGE = 40
@@ -34,7 +36,7 @@ def _family_label(fam: str) -> str:
     return "Shortcuts" if fam == "shortcut" else "Mirrored databases"
 
 
-class DestinationsMixin:
+class DestinationsMixin(GlanceMixin):
     """Mixed into the controller; uses ``self.rows``, ``self._ctx`` and ``self.session``."""
 
     _dest_cache: Optional[Dict[str, Any]] = None
@@ -139,6 +141,7 @@ class DestinationsMixin:
             if row.get("queue") == "hidden":
                 continue
             g["items"] += 1
+            g.setdefault("_members", []).append(row)
             needs = row.get("status") == "needs_decision"
             if needs:
                 g["open"] += 1
@@ -157,7 +160,7 @@ class DestinationsMixin:
                 a["items"] += 1
                 a["open"] += needs
         for gid, g in groups.items():
-            fams = g.pop("fams")
+            fams = g["fams"] = sorted(g["fams"])
             g["family"] = "shortcut" if "shortcut" in fams else "mirror"
             if len(fams) > 1:
                 g["kind_label"] = "Shortcuts and mirrored databases"
@@ -171,6 +174,21 @@ class DestinationsMixin:
             g["accounts"] = accounts
         return list(groups.values())
 
+    def _dest_noise(self) -> frozenset:
+        """Tokens nearly every source group and destination share (a company prefix
+        such as 'contoso'); matching ignores them. Computed once per directory."""
+
+        directory = self._dest_directory()
+        if directory.get("noise") is None:
+            sources = [
+                g.get("collection") or g.get("label") for g in self._dest_groups()
+            ]
+            names = [d.get("name") for d in directory["domains"]] + [
+                w.get("name") for w in directory["workspaces"]
+            ]
+            directory["noise"] = destinations.shared_tokens(sources, names)
+        return directory["noise"]
+
     def _dest_status(self, g: Dict[str, Any]) -> str:
         if g["entry"] is None:
             return "unassigned"
@@ -183,13 +201,14 @@ class DestinationsMixin:
         if slug and slug[0].startswith("@") and slug[0][1:] not in ("-", ""):
             hints.append(slug[0][1:])
         directory = self._dest_directory()
+        ignore = self._dest_noise()
         rec = destinations.recommend(
-            hints, directory["domains"], directory["workspaces"]
+            hints, directory["domains"], directory["workspaces"], ignore=ignore
         )
         if g["family"] == "shortcut" and rec.get("workspace"):
             lakehouses = self._dest_lakehouses(rec["workspace"]["id"])
             rec["lakehouse"] = next(
-                iter(destinations.best_matches(hints, lakehouses, 1)), None
+                iter(destinations.best_matches(hints, lakehouses, 1, ignore)), None
             )
             if rec["lakehouse"] is None and len(lakehouses) == 1:
                 only = lakehouses[0]
@@ -269,19 +288,32 @@ class DestinationsMixin:
 
         A decision is one question about one source: the shared question of a group of
         open operations (for example "choose the connection" for one storage account),
-        or where one Purview source group lands in Fabric. Progress counts items, not
-        decisions, and is recomputed from the current rows each time."""
+        where one Purview source group lands in Fabric, or whether to keep a governance
+        concept Fabric cannot receive yet for later. Each row says what the Purview
+        object becomes in Fabric and where (``from``, ``to``, ``where``), with a few of
+        its items and the curation that travels with them.
 
+        Rows are ordered by confidence tier (High, Medium, Low, then guided work), then
+        by impact. Progress counts items, not decisions, and is recomputed from the
+        current rows each time."""
+
+        from sempy_labs.migration._purview_to_fabric import _glance as glance
         from sempy_labs.migration._purview_to_fabric import _queues as queues
 
         units = queues.worklist(self.rows)
         prog = queues.progress(self.rows)
         groups = self._dest_groups() if self.session is not None else []
+        try:
+            index = self._glance_index()
+        except Exception:
+            index = None
         by_gid = {}
         for g in groups:
             g["status"] = self._dest_status(g)
             by_gid[g["gid"]] = g
         rows: List[Dict[str, Any]] = []
+        members: Dict[str, List[Dict[str, Any]]] = {}
+        keysets = []
         for g in groups:
             if g["status"] == "assigned":
                 continue
@@ -289,71 +321,77 @@ class DestinationsMixin:
                 rec = self._rec_view(self._recommendation(g))
             except Exception:
                 rec = None
-            rows.append(
-                {
-                    "id": f"dest.{g['gid']}",
-                    "type": "dest",
-                    "stage": "Where it goes",
-                    "label": g["label"],
-                    "gid": g["gid"],
-                    "family": g["family"],
-                    "kind_label": g["kind_label"],
-                    "count": g["open"] or g["items"],
-                    "status": g["status"],
-                    "rec": rec,
-                    "entry": g["entry"],
-                    "accounts": [
-                        {"name": a["name"], "items": a["items"]}
-                        for a in g["accounts"][:8]
-                    ],
-                    "accounts_total": len(g["accounts"]),
-                }
-            )
+            row = {
+                "id": f"dest.{g['gid']}",
+                "type": "dest",
+                "stage": "Where it goes",
+                "label": g["label"],
+                "gid": g["gid"],
+                "family": g["family"],
+                "kind_label": g["kind_label"],
+                "count": g["open"] or g["items"],
+                "status": g["status"],
+                "rec": rec,
+                "entry": g["entry"],
+                "accounts": [
+                    {"name": a["name"], "items": a["items"]} for a in g["accounts"][:8]
+                ],
+                "accounts_total": len(g["accounts"]),
+            }
+            self._describe_dest_row(row, g, index)
+            members[row["id"]] = g.get("_members") or []
+            rows.append(row)
+            keysets.append((row["count"], g.get("_keys") or set()))
         for u in units:
+            unit_members = u.pop("_members", [])
             g = by_gid.get(u.get("destination_group") or "")
-            rows.append(
-                dict(
-                    u,
-                    type="group",
-                    lands=(
-                        {
-                            "gid": g["gid"],
-                            "label": g["label"],
-                            "family": g["family"],
-                            "entry": g["entry"],
-                            "status": g["status"],
-                        }
-                        if g
-                        else None
-                    ),
-                )
+            row = dict(
+                u,
+                type="group",
+                lands=(
+                    {
+                        "gid": g["gid"],
+                        "label": g["label"],
+                        "family": g["family"],
+                        "entry": g["entry"],
+                        "status": g["status"],
+                    }
+                    if g
+                    else None
+                ),
             )
-        order = {s: i for i, s in enumerate(queues.STAGES)}
-        rows.sort(key=lambda r: (order.get(r["stage"], 99), -r["count"], r["label"]))
-        keysets = []
-        for r in rows:
-            if r["type"] == "dest":
-                keysets.append((r["count"], by_gid[r["gid"]].get("_keys") or set()))
-            else:
-                keysets.append((r["count"], set(r.get("item_keys") or [])))
-        for r in rows:
-            r.pop("item_keys", None)
+            self._describe_group_row(row, unit_members, index)
+            members[row["id"]] = unit_members
+            keysets.append((row["count"], set(row.pop("item_keys", None) or [])))
+            rows.append(row)
+        rows.extend(self._defer_rows(index))
+        glance.order_rows(rows)
+        self._attach_items(rows[:WORKLIST_CAP], members)
         keys = set().union(*(k for _, k in keysets)) if keysets else set()
         covered = len(keys)
         top = set().union(
             *(k for _, k in sorted(keysets, key=lambda x: -x[0])[:25]), set()
         )
+        open_rows = [r for r in rows if not r.get("done")]
         stages: Dict[str, int] = {}
-        for r in rows:
+        tiers: Dict[str, int] = {}
+        for r in open_rows:
             stages[r["stage"]] = stages.get(r["stage"], 0) + 1
+            tiers[r["tier"]] = tiers.get(r["tier"], 0) + 1
         return {
-            "left": len(rows),
+            "left": len(open_rows),
             "covered": covered,
             "top25": round(100 * len(top) / covered) if covered else 0,
             "items": prog["items"],
             "items_open": prog["open"],
             "items_resolved": prog["resolved"],
-            "stages": [[s, stages[s]] for s in queues.STAGES if s in stages],
+            "stages": [[s, stages[s]] for s in stages],
+            "tiers": [
+                [t, name, note, tiers.get(t, 0)] for t, name, note in glance.TIERS
+            ],
+            # The largest open decision, when tier order puts it out of first view.
+            # The largest open decision, when tier order puts it out of first view.
+            "biggest": glance.biggest(rows, covered),
             "rows": rows[:WORKLIST_CAP],
             "rows_total": len(rows),
         }
@@ -429,6 +467,22 @@ class DestinationsMixin:
                 except Exception:
                     rec = {}
                 row["recommendation"] = self._rec_view(rec)
+            # Domain > Workspace > Lakehouse: the recorded destination, else the suggestion.
+            row["where"] = glance.crumb_of_entry(
+                g["entry"], g.get("value")
+            ) or glance.crumb_of_rec(row.get("recommendation"))
+            row["domain"] = next(
+                (part["n"] for part in row["where"] if part["k"] == "domain"), ""
+            )
+            mirrors = sum(
+                1 for m in g.get("_members") or [] if "mirror" in str(m.get("kind"))
+            )
+            shortcuts = len(g.get("_members") or []) - mirrors
+            row["becomes"] = ", ".join(
+                f"{n:,} {word}{'' if n == 1 else 's'}"
+                for n, word in ((shortcuts, "shortcut"), (mirrors, "mirrored database"))
+                if n
+            )
             rows.append(row)
         directory = self._dest_directory() if params.get("active") else {"note": None}
         self.widget.dest_view = {
@@ -492,14 +546,66 @@ class DestinationsMixin:
         params["active"] = True
         self._publish_destinations()
 
+    def _pick_context(self, gid: str) -> Dict[str, Any]:
+        """The picker's starting point for one source group: its recommendation, its
+        current destination and the selection to show first (current, else the
+        recommendation's existing workspace and lakehouse)."""
+
+        g = next((x for x in self._dest_groups() if x["gid"] == gid), None)
+        if g is None:
+            return {}
+        try:
+            rec = self._rec_view(self._recommendation(g))
+        except Exception:
+            rec = None
+        value = g.get("value") or {}
+        start = value or (rec or {}).get("value") or {}
+        ws = start.get("workspace") or {}
+        lh = start.get("lakehouse") or {}
+        selected = None
+        if ws.get("id"):
+            directory = self._dest_directory()
+            known = next(
+                (w for w in directory["workspaces"] if w.get("id") == ws["id"]), {}
+            )
+            selected = {
+                "from": "current" if value else "recommended",
+                "domain": known.get("domainId") if directory["grouped"] else None,
+                "workspace": {
+                    "id": ws["id"],
+                    "name": ws.get("name") or known.get("name"),
+                },
+                "item": (
+                    {"id": lh["id"], "name": lh.get("name")} if lh.get("id") else None
+                ),
+            }
+        return {
+            "gid": gid,
+            "label": g["label"],
+            "family": g["family"],
+            "items_count": g["open"] or g["items"],
+            "rec": rec,
+            "where_rec": glance.crumb_of_rec(rec),
+            "where_now": glance.crumb_of_entry(g["entry"], value),
+            "selected": selected,
+        }
+
     def dest_pick(self, data: Dict[str, Any]) -> None:
         """One page of the picker: domains with counts, workspaces, or a workspace's items.
 
         Search-first: the person types before any long list is drawn. Without domains
-        (not an admin or a domain member) it degrades to one flat workspace list.
+        (not an admin or a domain member) it degrades to one flat workspace list. With
+        ``gid`` (the picker opening for a source group) it also sends the group's
+        recommendation and current destination, and starts at that selection.
         """
 
         directory = self._dest_directory(refresh=bool(data.get("refresh")))
+        context = self._pick_context(str(data["gid"])) if data.get("gid") else {}
+        selected = context.get("selected") if data.get("start") else None
+        if selected:
+            data = dict(data, workspace_id=selected["workspace"]["id"])
+            if selected.get("domain"):
+                data["domain_id"] = selected["domain"]
         query = str(data.get("query") or "").strip().casefold()
         domain_id = data.get("domain_id")
         workspaces = directory["workspaces"]
@@ -518,7 +624,10 @@ class DestinationsMixin:
         recommended = {
             m["id"]: m
             for m in destinations.best_matches(
-                hints, [w for w in pool if destinations.writable(w)], 5
+                hints,
+                [w for w in pool if destinations.writable(w)],
+                5,
+                self._dest_noise() if self.session is not None else (),
             )
         }
         page = pool[offset:][:PICK_PAGE]
@@ -549,6 +658,7 @@ class DestinationsMixin:
             "query": data.get("query") or "",
             "domain_id": domain_id,
             "items": None,
+            **context,
         }
         workspace_id = data.get("workspace_id")
         if workspace_id:
