@@ -1337,6 +1337,93 @@ class PurviewToFabricSession:
         )
         return proposals.comment_view(record)
 
+    def ask(
+        self,
+        op_ids: List[str],
+        assignee: Any,
+        note: Optional[str] = None,
+        mode: str = "decide",
+        value: Any = None,
+        value_label: Optional[str] = None,
+        subject: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Ask a person to make a decision, or to review a choice (FR-44).
+
+        The operations are assigned to the person and a review request records the
+        note, the mode and the choice. It is what the tool's "Ask someone..." records,
+        so the person sees it in their Worklist under "Assigned to me".
+
+        Parameters
+        ----------
+        op_ids : list[str]
+            The operations the decision covers.
+        assignee : str | dict
+            A name, user principal name or object ID from :meth:`people`, or
+            ``{"object_id" | "upn" | "name"}``.
+        note : str, default=None
+            A message for the person.
+        mode : str, default="decide"
+            ``decide`` or ``review`` (confirm or change ``value``).
+        value, value_label : default=None
+            The choice to review, as recorded and in words.
+        subject : str, default=None
+            What is decided; defaults to the first operation.
+        label : str, default=None
+            The decision in words.
+        """
+
+        def run():
+            ctx = self._context()
+            wanted = assignee if isinstance(assignee, dict) else {"name": str(assignee)}
+            try:
+                person = proposals._resolve_person(dict(wanted), ctx)
+            except proposals._Invalid as exc:
+                raise ValueError(str(exc)) from None
+            if not op_ids and not subject:
+                raise ValueError("Give the operations or the subject to decide.")
+            return proposals.ask_person(
+                self._session,
+                subject or op_ids[0],
+                person,
+                mode=mode,
+                note=note,
+                op_ids=op_ids,
+                label=label,
+                value=value,
+                value_label=value_label,
+            )
+
+        record, _ = self._run(run)
+        self._ctx = None
+        return proposals.comment_view(record)
+
+    def asks(self, open_only: bool = False) -> List[Dict[str, Any]]:
+        """Delegated decisions (who asked whom, what for, and how it was answered)."""
+
+        state = proposals.refresh_reviews(self._session)
+        return [
+            proposals.comment_view(c)
+            for c in proposals.asks(state)
+            if not (open_only and c.get("resolved_by"))
+        ]
+
+    def answer(
+        self,
+        comment_id: str,
+        action: str = "decided",
+        value_label: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Mark a delegated decision answered (``decided``, ``confirmed`` or
+        ``withdrawn``) once the decision itself is recorded."""
+
+        record = self._run(
+            lambda: proposals.resolve_ask(
+                self._session, comment_id, action, value_label
+            )
+        )
+        return proposals.comment_view(record)
+
     # -- read models -----------------------------------------------------------------------
     def read_models(self, plan: bool = True) -> Dict[str, List[Dict[str, Any]]]:
         """The rows of the derived read-model tables (see :data:`READ_MODELS`)."""

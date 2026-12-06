@@ -33,6 +33,8 @@ def _run(script: str, **env) -> None:
         [node, os.path.join(HERE, "js", script)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=ROOT,
         env=dict(
             os.environ,
@@ -61,4 +63,18 @@ def test_scopes_denied_by_permissions_are_amber_in_the_real_widget():
         "access_notice.js",
         P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py")
         + ":domain_scoped_controller",
+    )
+
+
+def test_asking_someone_from_a_worklist_card_in_the_real_widget():
+    _run(
+        "ask.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
+    )
+
+
+def test_the_person_asked_confirms_in_the_real_widget():
+    _run(
+        "ask_assignee.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":ren_controller",
     )

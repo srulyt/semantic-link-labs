@@ -19,6 +19,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric._delegation import (
+    assignment_matches,
     assignment_of,
     principal_label,
 )
@@ -1143,9 +1144,12 @@ def add_comment(
     author: Optional[Tuple[Optional[str], Dict[str, Any]]] = None,
     provenance: Optional[Dict[str, Any]] = None,
     save: bool = True,
+    ask: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Add a comment (or a review request) on an operation, object, proposal or
-    the whole migration (``subject="migration"``). Secrets in the text are redacted."""
+    the whole migration (``subject="migration"``). Secrets in the text are redacted.
+
+    ``ask`` makes a review request a delegated decision (see :func:`ask_person`)."""
 
     if kind not in COMMENT_KINDS:
         raise ValueError(f"kind must be one of {', '.join(COMMENT_KINDS)}.")
@@ -1165,8 +1169,10 @@ def add_comment(
         provenance if provenance is not None else session.provenance,
         kind=kind,
     )
+    if ask is not None:
+        record["ask"] = ask
     state.put("comments", record)
-    if kind == "review_request":
+    if kind == "review_request" and ask is None:
         session._event(
             "review_requested", {"comment_id": record["comment_id"], "subject": subject}
         )
@@ -1210,6 +1216,190 @@ def resolve_review_request(session: Any, comment_id: str) -> Dict[str, Any]:
     return record
 
 
+# ---------------------------------------------------------------------------
+# Asking a person to decide, or to review a choice (FR-44)
+# ---------------------------------------------------------------------------
+ASK_MODES = ("decide", "review")
+ASK_ACTIONS = ("decided", "confirmed", "withdrawn")
+
+
+def ask_person(
+    session: Any,
+    subject: str,
+    assignee: Dict[str, Any],
+    mode: str = "decide",
+    note: Optional[str] = None,
+    op_ids: Optional[Iterable[str]] = None,
+    label: Optional[str] = None,
+    value: Any = None,
+    value_label: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Ask a person to make one decision, or to review the asker's choice.
+
+    The operations of the decision are assigned to the person (an ordinary
+    assignment, AC-44.1 to AC-44.6: it grants no access and is no approval), and a
+    review request records who asked whom, what for, the note and the asker's
+    choice. It is answered when anyone records the decision (:func:`resolve_ask`).
+
+    Parameters
+    ----------
+    subject : str
+        What is decided: a Worklist decision (``worklist|<id>``), an operation or
+        an object.
+    assignee : dict
+        ``{"actor": name}`` and/or ``{"principal": {"object_id", "tenant_id",
+        "type", "name", "upn"}}`` from :meth:`MigrationSession.people`.
+    mode : str, default="decide"
+        ``decide`` (the person decides) or ``review`` (they confirm or change
+        ``value``).
+    note : str, default=None
+        A message for the person.
+    op_ids : typing.Iterable[str], default=None
+        The operations the decision covers; they are assigned to the person.
+    label : str, default=None
+        What the decision is about, in words.
+    value, value_label : default=None
+        The asker's choice (``review``), as recorded and in words.
+
+    Returns
+    -------
+    tuple
+        The review request record, and the plan after the assignment (None
+        without operations).
+    """
+
+    if mode not in ASK_MODES:
+        raise ValueError(f"mode must be one of {', '.join(ASK_MODES)}.")
+    principal = assignee.get("principal") or None
+    actor = assignee.get("actor") or (principal_label(principal) if principal else None)
+    if not actor:
+        raise ValueError("Say who is asked.")
+    if mode == "review" and value is None:
+        raise ValueError("A review needs the choice to review.")
+    op_ids = [str(o) for o in op_ids or []]
+    plan = None
+    if op_ids:
+        plan = session.assign(
+            op_ids,
+            actor=actor if principal is None else None,
+            principal=principal,
+            reason=note,
+        )
+    identity = None
+    if principal:
+        identity = {
+            k: principal.get(k)
+            for k in ("tenant_id", "object_id", "type", "name", "upn")
+        }
+        identity["tenant_id"] = identity.get("tenant_id") or (
+            session.connection or {}
+        ).get("tenant_id")
+    text = (note or "").strip() or (
+        f"Please review my choice: {value_label or value}."
+        if mode == "review"
+        else "Please make this decision."
+    )
+    record = add_comment(
+        session,
+        subject,
+        text,
+        kind="review_request",
+        ask={
+            "mode": mode,
+            "assignee": {"actor": actor, "principal": identity},
+            "label": label,
+            "ops": len(op_ids),
+            "value": value,
+            "value_label": value_label,
+            "note": bool((note or "").strip()),
+        },
+        save=False,
+    )
+    session._event(
+        "decision_delegated",
+        {
+            "comment_id": record["comment_id"],
+            "subject": subject,
+            "mode": mode,
+            "to": actor,
+            "operations": len(op_ids),
+        },
+    )
+    _save(session, "The request")
+    return record, plan
+
+
+def asks(state: contract.MigrationState) -> List[Dict[str, Any]]:
+    """Delegated decisions, newest first."""
+
+    return sorted(
+        (c for c in state.records("comments") if c.get("ask")),
+        key=lambda c: c.get("created_at") or "",
+        reverse=True,
+    )
+
+
+def asked_of(comment: Dict[str, Any], identity: Dict[str, Any]) -> bool:
+    """Whether a delegated decision asks this person (tenant and object ID; a name
+    only for a person typed in by name; never a group member, AC-44.7)."""
+
+    assignee = (comment.get("ask") or {}).get("assignee") or {}
+    return assignment_matches(
+        {"actor": assignee.get("actor"), "principal": assignee.get("principal")},
+        identity,
+    )
+
+
+def resolve_ask(
+    session: Any,
+    comment_id: str,
+    action: str = "decided",
+    value_label: Optional[str] = None,
+    save: bool = True,
+) -> Dict[str, Any]:
+    """Record that a delegated decision was answered: ``decided`` (a value was
+    applied), ``confirmed`` (the asker's choice was accepted) or ``withdrawn``."""
+
+    if action not in ASK_ACTIONS:
+        raise ValueError(f"action must be one of {', '.join(ASK_ACTIONS)}.")
+    state = _refresh(session)
+    record = state.get("comments", comment_id)
+    if record is None or not record.get("ask"):
+        raise ValueError(f"No request {comment_id!r}.")
+    if record.get("resolved_by"):
+        return record
+    actor, identity = _author(session)
+    now = contract.utc_now()
+    ask = record["ask"]
+    record = state.update(
+        "comments",
+        comment_id,
+        resolved_by=actor,
+        resolved_at=now,
+        resolution={
+            "action": action,
+            "by": actor,
+            "by_identity": identity,
+            "at": now,
+            "value_label": value_label
+            or (ask.get("value_label") if action == "confirmed" else None),
+            "provenance": session.provenance,
+        },
+    )
+    session._event(
+        "delegation_answered",
+        {
+            "comment_id": comment_id,
+            "subject": record["subject"],
+            "action": action,
+            "asked_by": record.get("author"),
+        },
+    )
+    if save:
+        _save(session, "The answer")
+    return record
+
+
 def comment_view(comment: Dict[str, Any]) -> Dict[str, Any]:
     provenance = comment.get("provenance") or {}
     return {
@@ -1222,4 +1412,6 @@ def comment_view(comment: Dict[str, Any]) -> Dict[str, Any]:
         "via": provenance.get("via"),
         "created_at": comment.get("created_at"),
         "resolved_by": comment.get("resolved_by"),
+        "ask": comment.get("ask"),
+        "resolution": comment.get("resolution"),
     }

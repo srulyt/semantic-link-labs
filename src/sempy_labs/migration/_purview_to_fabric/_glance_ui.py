@@ -6,6 +6,7 @@ inventory, the plan and the decisions; the only write is a deferral of a governa
 concept, which has no plan effect (it changes no operation, signature or approval).
 """
 
+import re
 from collections import Counter
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -20,6 +21,26 @@ SECTION_CAP = 3
 _CODES = [c for c, _, _ in glance.CURATION]
 
 
+ASK_PREFIX = "worklist|"
+# Answered requests shown in the Worklist rail (what the people you asked decided).
+ANSWERED_CAP = 3
+
+
+def _first_name(text: Optional[str]) -> str:
+    """'Ren Ito (ren@contoso.com)' -> 'Ren Ito'."""
+
+    text = str(text or "").strip()
+    return text.split(" (", 1)[0].strip() or text
+
+
+def _initials(text: Optional[str]) -> str:
+    name = _first_name(text)
+    if "@" in name and " " not in name:
+        name = name.split("@", 1)[0]
+    words = [w for w in re.split(r"[\s._-]+", name) if w]
+    return "".join(w[0] for w in words[:2]).upper() or "?"
+
+
 class GlanceMixin:
     """Uses ``self.session``, ``self._ctx``, ``self.rows`` and ``self.widget``."""
 
@@ -28,6 +49,119 @@ class GlanceMixin:
     _conn_cache: Optional[List[Dict[str, Any]]] = None
     _objects_params: Optional[Dict[str, Any]] = None
     _wl_members: Optional[Dict[str, List[Dict[str, Any]]]] = None
+
+    # -- asking someone else (FR-44) -------------------------------------------------------
+    def _ask_view(self, comment: Dict[str, Any], me: Dict[str, Any]) -> Dict[str, Any]:
+        from sempy_labs.migration._purview_to_fabric import _proposals as proposals
+        from sempy_labs.migration._purview_to_fabric._delegation import same_identity
+
+        ask = comment.get("ask") or {}
+        to = (ask.get("assignee") or {}).get("actor")
+        author = comment.get("author_identity") or {}
+        resolution = comment.get("resolution") or {}
+        return {
+            "id": comment["comment_id"],
+            "row": str(comment.get("subject") or "").split("|", 1)[-1],
+            "label": ask.get("label"),
+            "mode": ask.get("mode"),
+            "note": comment.get("text") if ask.get("note") else "",
+            "by": _first_name(comment.get("author")) or "Someone",
+            "at": comment.get("created_at"),
+            "to": _first_name(to),
+            "initials": _initials(to),
+            "mine": proposals.asked_of(comment, me),
+            "by_me": same_identity(author, me)
+            or (
+                not author.get("object_id")
+                and bool(me.get("name"))
+                and comment.get("author") == me.get("name")
+            ),
+            "value": ask.get("value"),
+            "value_label": ask.get("value_label"),
+            "ops": ask.get("ops") or 0,
+            "open": not comment.get("resolved_by"),
+            "answer": (
+                {
+                    "action": resolution.get("action"),
+                    "by": _first_name(resolution.get("by")),
+                    "at": resolution.get("at"),
+                    "value_label": resolution.get("value_label"),
+                }
+                if comment.get("resolved_by")
+                else None
+            ),
+        }
+
+    def _wl_asks(
+        self, rows: List[Dict[str, Any]], members: Dict[str, List[Dict[str, Any]]]
+    ) -> Dict[str, Any]:
+        """Who was asked to decide what: each row's open request (``ask``), the rows
+        asked of this person or assigned to them (``mine``, by tenant and object ID,
+        AC-44.7), and the latest answers to requests this person made or received."""
+
+        from sempy_labs.migration._purview_to_fabric import _proposals as proposals
+        from sempy_labs.migration._purview_to_fabric._delegation import same_identity
+
+        self._wl_ops = {rid: [m["op_id"] for m in ms] for rid, ms in members.items()}
+        session = self.session
+        if session is None or session.state is None:
+            return {"mine": 0, "waiting": 0, "answered": []}
+        me = session._actor_identity()
+        records = [
+            c
+            for c in proposals.asks(session.state)
+            if str(c.get("subject") or "").startswith(ASK_PREFIX)
+        ]
+        open_by_row: Dict[str, Dict[str, Any]] = {}
+        answered_by_row: Dict[str, Dict[str, Any]] = {}
+        for c in records:
+            view = self._ask_view(c, me)
+            if not c.get("resolved_by"):
+                open_by_row.setdefault(view["row"], view)
+            elif view["answer"]["action"] != "withdrawn" and not same_identity(
+                (c.get("resolution") or {}).get("by_identity"), me
+            ):
+                answered_by_row.setdefault(view["row"], view)
+        mine = 0
+        for row in rows:
+            ask = open_by_row.get(row["id"])
+            if ask is not None:
+                row["request"] = ask
+            elif row["id"] in answered_by_row and not row.get("done"):
+                # Someone answered in another session; this plan has not seen it yet.
+                row["answered"] = answered_by_row[row["id"]]
+            row["mine"] = bool(
+                (ask and ask["mine"])
+                or any(m.get("assigned_to_me") for m in members.get(row["id"]) or [])
+            )
+            mine += row["mine"] and not row.get("done")
+        # Asked of you first, then the usual tier order (a stable sort keeps it).
+        rows.sort(key=lambda r: not r.get("mine"))
+        subject = self._visit_subject() if hasattr(self, "_visit_subject") else None
+        marker = (
+            self._ctx.decisions.get(subject, "visit")
+            if subject and self._ctx is not None
+            else None
+        )
+        since = (marker or {}).get("at") if isinstance(marker, dict) else ""
+        answered = []
+        for c in sorted(
+            (c for c in records if c.get("resolved_by")),
+            key=lambda c: c.get("resolved_at") or "",
+            reverse=True,
+        ):
+            if (c.get("resolved_at") or "") <= (since or ""):
+                break
+            view = self._ask_view(c, me)
+            if view["by_me"] or view["mine"]:
+                answered.append(view)
+            if len(answered) >= ANSWERED_CAP:
+                break
+        return {
+            "mine": mine,
+            "waiting": sum(1 for a in open_by_row.values() if a["by_me"]),
+            "answered": answered,
+        }
 
     def _glance_reset(self) -> None:
         self._glance_cache = None

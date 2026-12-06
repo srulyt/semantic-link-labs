@@ -520,20 +520,36 @@ def make_session(
     return session, http
 
 
-def controller(widget=None, domain_scoped: bool = False):
-    """A controller connected to the happy-path estate, inventoried and planned."""
+def controller(
+    widget=None,
+    domain_scoped: bool = False,
+    store=None,
+    fabric: Optional["HappyFabric"] = None,
+    actor: Optional[str] = None,
+):
+    """A controller connected to the happy-path estate, inventoried and planned.
+
+    With ``store`` and ``fabric`` of another controller and an ``actor`` (a user
+    principal name), it is that person opening the same migration: nothing is read
+    from Purview again, the saved inventory is planned."""
 
     from sempy_labs.migration._purview_to_fabric import _widget
     from tests.purview_to_fabric.test_widget import _stand_in
 
     widget = widget or _stand_in()
-    fabric = HappyFabric()
+    shared = fabric is not None
+    fabric = fabric or HappyFabric()
+    if actor:
+        fabric._actor = actor
     store_holder: Dict[str, Any] = {}
 
     def factory(form, *args, **kwargs):
         if "session" not in store_holder:
             store_holder["session"] = make_session(
-                fabric=fabric, domain_scoped=domain_scoped
+                store=store,
+                fabric=fabric,
+                domain_scoped=domain_scoped,
+                **({"token": fakes.FakeTokenProvider(name=actor)} if actor else {}),
             )[0]
         return store_holder["session"]
 
@@ -553,9 +569,49 @@ def controller(widget=None, domain_scoped: bool = False):
             "form": {"purview_account": ACCOUNT, "lakehouse_id": "lh"},
         }
     )
-    ctl.handle({"action": "inventory"})
+    if not shared:
+        ctl.handle({"action": "inventory"})
     ctl.handle({"action": "plan"})
     return ctl, widget, fabric
+
+
+SALES_NOTE = "Please confirm the Sales lakehouse with your team."
+
+
+def ask_ren(ctl, widget) -> Dict[str, Any]:
+    """Adi asks Ren to review where Sales lands (the recommended place)."""
+
+    row = next(
+        r
+        for r in widget.decide["worklist"]["rows"]
+        if r["type"] == "dest" and r["label"] == "Sales"
+    )
+    rec = row["rec"]
+    value = {
+        "workspace": {"id": rec["workspace"]["id"], "name": rec["workspace"]["name"]},
+        "lakehouse": {"id": rec["lakehouse"]["id"], "name": rec["lakehouse"]["name"]},
+    }
+    ctl.handle(
+        {
+            "action": "ask",
+            "row": row["id"],
+            "person": "Ren (ren@contoso.com)",
+            "note": SALES_NOTE,
+            "mode": "review",
+            "label": "Where it lands: Sales",
+            "value": {"kind": "dest", "gid": row["gid"], "value": value},
+            "value_label": "Sales \u203a lh_sales",
+        }
+    )
+    return row
+
+
+def ren_controller():
+    """Ren opens the migration after Adi asked them to review where Sales lands."""
+
+    adi, widget, fabric = controller()
+    ask_ren(adi, widget)
+    return controller(store=adi.session.store, fabric=fabric, actor="ren@contoso.com")
 
 
 def domain_scoped_controller():

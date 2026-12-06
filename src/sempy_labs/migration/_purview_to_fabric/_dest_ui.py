@@ -366,6 +366,7 @@ class DestinationsMixin(GlanceMixin):
             rows.append(row)
         rows.extend(self._defer_rows(index))
         glance.order_rows(rows)
+        asks = self._wl_asks(rows, members)
         self._attach_items(rows[:WORKLIST_CAP], members)
         keys = set().union(*(k for _, k in keysets)) if keysets else set()
         covered = len(keys)
@@ -394,6 +395,7 @@ class DestinationsMixin(GlanceMixin):
             "biggest": glance.biggest(rows, covered),
             "rows": rows[:WORKLIST_CAP],
             "rows_total": len(rows),
+            "asks": asks,
         }
 
     def _publish_destinations(self) -> None:
