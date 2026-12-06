@@ -1602,7 +1602,16 @@ class LandingPlanner:
             workspace_id, lakehouse_id, path, name
         )
         if error is not None:
-            _block(op, BLOCKED, SHORTCUTS_UNREADABLE)
+            # Not a blocker: whoever runs it creates the shortcut with the conflict
+            # policy 'Abort', so an existing shortcut is never overwritten; a name
+            # conflict is reported at run time (seen in Fabric: a Contributor's
+            # listing failed while creating would have worked).
+            op["warnings"].append(
+                f"{SHORTCUTS_UNREADABLE[:-1]} ({getattr(error, 'kind', 'unverifiable')}"
+                + (f", HTTP {error.status}" if getattr(error, "status", None) else "")
+                + "); a name conflict is found when it runs, and an existing shortcut "
+                "is never overwritten."
+            )
         elif existing and same_target(existing.get("target"), target):
             op.update(
                 kind="reuse_shortcut", requires=None, disclosures=op["disclosures"][1:]

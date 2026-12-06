@@ -344,24 +344,40 @@ class Executor:
         # create_shortcut
         target = dest["target"]
         self.fabric.get_connection(next(iter(target.values()))["connectionId"])
-        existing = self.fabric.get_shortcut(
-            dest["workspace_id"], dest["lakehouse_id"], dest["path"], dest["name"]
-        )
         shortcut_id = f"{dest['path']}/{dest['name']}"
+        try:
+            existing = self.fabric.get_shortcut(
+                dest["workspace_id"], dest["lakehouse_id"], dest["path"], dest["name"]
+            )
+            checked = True
+        except FabricOperationError as exc:
+            if exc.kind in ("throttled", "denied"):
+                raise
+            # The check failed; create it without overwriting anything ('Abort').
+            existing, checked = None, False
         if existing and same_target(existing.get("target"), target):
             return {"id": shortcut_id, "existing": True}
         if existing and not dest.get("overwrite"):
             raise _Conflict(
                 "A shortcut with this name now exists with a different target; it is kept."
             )
-        self.fabric.create_shortcut(
-            dest["workspace_id"],
-            dest["lakehouse_id"],
-            dest["path"],
-            dest["name"],
-            target,
-            overwrite=bool(dest.get("overwrite")),
-        )
+        try:
+            self.fabric.create_shortcut(
+                dest["workspace_id"],
+                dest["lakehouse_id"],
+                dest["path"],
+                dest["name"],
+                target,
+                overwrite=bool(dest.get("overwrite")) and checked,
+            )
+        except FabricOperationError as exc:
+            if exc.kind != "conflict":
+                raise
+            raise _Conflict(
+                "A shortcut with this name already exists"
+                + ("" if checked else " (it could not be read before)")
+                + "; it is kept, not overwritten."
+            )
         return {"id": shortcut_id}
 
     def _dispatch_undo(

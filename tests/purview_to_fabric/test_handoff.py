@@ -183,7 +183,10 @@ def test_work_blocked_by_reads_a_viewer_cannot_make_is_still_handed_over():
     for op in ops:
         assert op["status"] == "blocked" and op["run_blocked"]["ready"]
         assert op["blockers"][0].startswith("Needs Contributor on 'Sales'")
-        assert "Existing shortcuts in the lakehouse cannot be read." in op["blockers"]
+        assert any(
+            w.startswith("Existing shortcuts in the lakehouse cannot be read (denied")
+            for w in op["warnings"]
+        )
     (group,) = aw.tasks["handoff"]["blocked"]
     assert group["ready"] == len(ops) and group["role"] == "Viewer"
     # Work blocked for another reason (an open decision) is not asked to be run.
@@ -373,14 +376,51 @@ def asked_ops(ctl):
     return set(asks(ctl.session.state)[0]["ask"]["op_ids"])
 
 
-def test_asked_decisions_stay_on_the_worklist_when_something_else_holds_them():
-    # Whatever else blocks them on the asked person's side (here their own read of the
-    # lakehouse fails), the decisions they were asked for stay decidable, and Run says
-    # what else holds the work back.
+def _ren_decides_and_runs(ren, rw, fabric):
+    ren._publish_plan(
+        ren.session.decide_many(
+            [
+                (f"shortcut|data_map:asset:{g}", "connection", _finance_lake(fabric))
+                for g in happy_path.FINANCE_SHORTCUTS
+            ]
+        )
+    )
+    (asked,) = rw.tasks["handoff"]["for_me"]
+    ren.handle(
+        {"action": "ask_approve", "ask_id": asked["id"], "digest": asked["digest"]}
+    )
+    for _ in range(10):
+        ren.handle({"action": "execute"})
+        if not rw.execution.get("running"):
+            break
+    return asked
+
+
+def test_a_listing_that_fails_for_the_person_asked_does_not_hold_the_work_back():
+    # Seen in Fabric: Ren (Contributor) could not list the lakehouse's shortcuts, so
+    # the decided shortcuts stayed blocked. Creating needs no listing: it is created
+    # with the conflict policy 'Abort', and a name conflict is reported when it runs.
     ren, rw, fabric = happy_path.ren_asked_to_decide_and_run(ren_reads_denied=True)
+    fabric.fail["get_shortcut"] = [fakes.fabric_error("failed", 500)] * 20
     _ren_opens(ren)
     (asked,) = rw.tasks["handoff"]["for_me"]
-    assert asked["decide"] == 2
-    assert asked["held"] == "Existing shortcuts in the lakehouse cannot be read."
+    assert asked["decide"] == 2 and asked["held"] is None
     card = rw.decide["worklist"]["rows"][0]
     assert card["mine"] and card["decisions"][0]["aspect"] == "connection"
+    asked = _ren_decides_and_runs(ren, rw, fabric)
+    assert (asked["ready"], asked["decide"]) == (2, 0)
+    created = [w for w in fabric.writes if w[0] == "create_shortcut"]
+    assert len(created) == 2 and not any(w[2] for w in created)  # never overwrite
+    answer = rw.decide["worklist"]["asks"]["answered"][0]["answer"]
+    assert answer["value_label"] == "2 applied"
+
+
+def test_a_name_conflict_found_only_at_run_time_keeps_the_existing_shortcut():
+    ren, rw, fabric = happy_path.ren_asked_to_decide_and_run(ren_reads_denied=True)
+    fabric.fail["get_shortcut"] = [fakes.fabric_error("failed", 500)] * 20
+    fabric.fail["create_shortcut"] = [fakes.fabric_error("conflict", 409)] * 20
+    _ren_opens(ren)
+    _ren_decides_and_runs(ren, rw, fabric)
+    tasks = [ren.session.state.get("tasks", o) for o in asked_ops(ren)]
+    assert {t["status"] for t in tasks} == {"blocked"}
+    assert all("could not be read before" in t["outcomes"][-1]["detail"] for t in tasks)
