@@ -34,6 +34,23 @@ const live = require("./live.js");
   out(/Please confirm the Sales lakehouse/.test(band ? band.textContent : ""), "with the note");
   out(!!$('[data-wl-pick][aria-current="true"] [data-testid="wl-waiting-chip"]'), "the rail row shows Ren's initials");
   out(t.traits.plan.revision === revision + 1, "the assignment is recorded as one plan revision");
+  // Decided work: the deferral, once done, can still be reviewed (no "Decide it").
+  await click($('[data-wl-pick="defer.glossary_terms"]'));
+  await click($("[data-wl-defer]"));
+  await click($('[data-wl-pick="defer.glossary_terms"]'));
+  await click($('[data-testid="wl-card"] [data-testid="wl-ask"]'));
+  out(!!form() && !form().querySelector('[data-ask-mode="decide"]') && /Already decided/.test(form().textContent), "a decided card offers Ask for review only");
+  await click(form().querySelector("[data-ask-cancel]"));
+  // A destination already chosen, from Where it goes.
+  await click($('[data-dtab="where"]'));
+  if (!$('[data-testid="dest-ask"]') && $("[data-dest-use]")) await click($("[data-dest-use]"));
+  const destAsk = $('[data-testid="dest-ask"]');
+  out(!!destAsk, "Where it goes offers Ask… on a chosen destination");
+  if (destAsk) {
+    await click(destAsk);
+    out(!!$('[data-ask-scrim] [data-testid="wl-ask-form"]') && /Decided:/.test(text('[data-testid="wl-ask-choice"]')), "it opens the same form, to review");
+    await click($("[data-ask-cancel]"));
+  }
   console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
   t.close(); process.exit(results.every(Boolean) && !errors.length ? 0 : 1);
 })().catch((e) => { console.log("HARNESS", e.stack); process.exit(1); });

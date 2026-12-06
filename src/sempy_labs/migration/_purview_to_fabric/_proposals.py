@@ -805,6 +805,57 @@ def open_changes(
     return result
 
 
+_COVER_NOUNS = {
+    "create_shortcut": ("shortcut", "shortcuts"),
+    "reuse_shortcut": ("shortcut", "shortcuts"),
+    "create_mirror": ("mirrored database", "mirrored databases"),
+    "reuse_mirror": ("mirrored database", "mirrored databases"),
+}
+
+
+def _counted(kinds: Iterable[Optional[str]]) -> Tuple[int, str]:
+    """``(n, "3 shortcuts and 1 mirrored database")`` for operations of these kinds."""
+
+    counts: Dict[Tuple[str, str], int] = {}
+    total = 0
+    for kind in kinds:
+        noun = _COVER_NOUNS.get(kind or "", ("operation", "operations"))
+        counts[noun] = counts.get(noun, 0) + 1
+        total += 1
+    parts = [
+        f"{n:,} {noun[0] if n == 1 else noun[1]}"
+        for noun, n in sorted(counts.items(), key=lambda kv: -kv[1])
+    ]
+    return total, " and ".join(parts[:2]) + (" and more" if len(parts) > 2 else "")
+
+
+def change_covers(
+    change: Dict[str, Any], ctx: PlanContext, groups: Dict[str, List[str]]
+) -> Optional[Dict[str, Any]]:
+    """What accepting one change decides: a destination decides every shortcut and
+    mirror of its source group; any other change decides its own operation."""
+
+    if change.get("intent") == "destination":
+        group = change.get("group") or change.get("source_key")
+        n, text = _counted(groups.get(group) or [])
+        return {"count": n, "text": text} if n else None
+    op = ctx.ops.get(change.get("op_id") or "")
+    if op is None:
+        return None
+    n, text = _counted([op.get("kind")])
+    return {"count": n, "text": text}
+
+
+def _landing_groups(ctx: PlanContext) -> Dict[str, List[str]]:
+    groups: Dict[str, List[str]] = {}
+    for op in ctx.ops.values():
+        if op.get("kind") not in _COVER_NOUNS:
+            continue
+        for g in {op.get("destination_group"), op.get("destination_account")} - {None}:
+            groups.setdefault(g, []).append(op.get("kind"))
+    return groups
+
+
 def inbox_rows(session: Any, ctx: PlanContext) -> List[Dict[str, Any]]:
     """Open suggested changes with what they change now (the diff) and whether they
     still apply to the current plan."""
@@ -817,6 +868,7 @@ def inbox_rows(session: Any, ctx: PlanContext) -> List[Dict[str, Any]]:
             key = (change.get("subject"), change.get("aspect"))
             keys[key] = keys.get(key, 0) + 1
     rows = []
+    groups = _landing_groups(ctx) if pending else {}
     for proposal, change in pending:
         problem = None
         current = change.get("base")
@@ -856,6 +908,7 @@ def inbox_rows(session: Any, ctx: PlanContext) -> List[Dict[str, Any]]:
                 "model": provenance.get("model"),
                 "via": provenance.get("via"),
                 "created_at": proposal.get("created_at"),
+                "covers": change_covers(change, ctx, groups),
             }
         )
     return rows

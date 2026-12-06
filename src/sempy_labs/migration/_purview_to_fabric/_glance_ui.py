@@ -92,6 +92,43 @@ class GlanceMixin:
             ),
         }
 
+    def _answered_asks(
+        self, me: Dict[str, Any], records: Optional[List[Dict[str, Any]]] = None
+    ) -> List[Dict[str, Any]]:
+        """The latest answers (since this person's last visit) to requests they made
+        or received."""
+
+        from sempy_labs.migration._purview_to_fabric import _proposals as proposals
+        from sempy_labs.migration._purview_to_fabric._planning import Decisions
+
+        session = self.session
+        if records is None:
+            records = [
+                c
+                for c in proposals.asks(session.state)
+                if str(c.get("subject") or "").startswith(ASK_PREFIX)
+            ]
+        subject = self._visit_subject() if hasattr(self, "_visit_subject") else None
+        decisions = (
+            self._ctx.decisions if self._ctx is not None else Decisions(session.state)
+        )
+        marker = decisions.get(subject, "visit") if subject else None
+        since = (marker or {}).get("at") if isinstance(marker, dict) else ""
+        answered = []
+        for c in sorted(
+            (c for c in records if c.get("resolved_by")),
+            key=lambda c: c.get("resolved_at") or "",
+            reverse=True,
+        ):
+            if (c.get("resolved_at") or "") <= (since or ""):
+                break
+            view = self._ask_view(c, me)
+            if view["by_me"] or view["mine"]:
+                answered.append(view)
+            if len(answered) >= ANSWERED_CAP:
+                break
+        return answered
+
     def _wl_asks(
         self, rows: List[Dict[str, Any]], members: Dict[str, List[Dict[str, Any]]]
     ) -> Dict[str, Any]:
@@ -122,6 +159,32 @@ class GlanceMixin:
                 (c.get("resolution") or {}).get("by_identity"), me
             ):
                 answered_by_row.setdefault(view["row"], view)
+        # A request about something already decided or applied (no open row): it comes
+        # back as a review row for the person asked, and for the person who asked.
+        present = {r["id"] for r in rows}
+        for rid, ask in open_by_row.items():
+            if rid in present or not (ask["mine"] or ask["by_me"]):
+                continue
+            kind, _, rest = rid.partition(".")
+            gid = rest if kind == "dest" else None
+            op_id = rest if kind == "op" else None
+            rows.append(
+                {
+                    "id": rid,
+                    "type": "review",
+                    "tier": "waiting",
+                    "conf": None,
+                    "stage": "Review",
+                    "label": ask["label"] or "A decision",
+                    "title": ask["label"] or "A decision",
+                    "count": 0,
+                    "gid": gid,
+                    "op_id": op_id,
+                    "from": {"i": "users", "name": f"Asked by {ask['by']}"},
+                    "to": {"i": "check", "name": ask["value_label"] or "Review"},
+                }
+            )
+            members.setdefault(rid, [])
         mine = 0
         for row in rows:
             ask = open_by_row.get(row["id"])
@@ -134,29 +197,11 @@ class GlanceMixin:
                 (ask and ask["mine"])
                 or any(m.get("assigned_to_me") for m in members.get(row["id"]) or [])
             )
-            mine += row["mine"] and not row.get("done")
-        # Asked of you first, then the usual tier order (a stable sort keeps it).
-        rows.sort(key=lambda r: not r.get("mine"))
-        subject = self._visit_subject() if hasattr(self, "_visit_subject") else None
-        marker = (
-            self._ctx.decisions.get(subject, "visit")
-            if subject and self._ctx is not None
-            else None
-        )
-        since = (marker or {}).get("at") if isinstance(marker, dict) else ""
-        answered = []
-        for c in sorted(
-            (c for c in records if c.get("resolved_by")),
-            key=lambda c: c.get("resolved_at") or "",
-            reverse=True,
-        ):
-            if (c.get("resolved_at") or "") <= (since or ""):
-                break
-            view = self._ask_view(c, me)
-            if view["by_me"] or view["mine"]:
-                answered.append(view)
-            if len(answered) >= ANSWERED_CAP:
-                break
+            mine += row["mine"] and (not row.get("done") or ask is not None)
+        # Asked of you first (the requests themselves, then other work assigned to
+        # you), then the usual tier order (a stable sort keeps it).
+        rows.sort(key=lambda r: (not r.get("mine"), "request" not in r))
+        answered = self._answered_asks(me, records)
         return {
             "mine": mine,
             "waiting": sum(1 for a in open_by_row.values() if a["by_me"]),
@@ -669,7 +714,9 @@ class GlanceMixin:
         except Exception:
             index = None
         for position, row in enumerate(rows):
-            if row.get("type") == "defer" or "domain" in str(row.get("kind") or ""):
+            if row.get("type") in ("defer", "review") or "domain" in str(
+                row.get("kind") or ""
+            ):
                 continue
             if position < WL_DETAIL:
                 row.update(self._row_items(index, members.get(row["id"]) or []))

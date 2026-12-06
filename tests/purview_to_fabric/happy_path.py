@@ -526,6 +526,7 @@ def controller(
     store=None,
     fabric: Optional["HappyFabric"] = None,
     actor: Optional[str] = None,
+    plan: bool = True,
 ):
     """A controller connected to the happy-path estate, inventoried and planned.
 
@@ -571,7 +572,8 @@ def controller(
     )
     if not shared:
         ctl.handle({"action": "inventory"})
-    ctl.handle({"action": "plan"})
+    if plan:
+        ctl.handle({"action": "plan"})
     return ctl, widget, fabric
 
 
@@ -606,15 +608,23 @@ def ask_ren(ctl, widget) -> Dict[str, Any]:
     return row
 
 
-def ren_controller():
+def ren_controller(plan: bool = True):
     """Ren opens the migration after Adi asked them to review where Sales lands."""
 
     adi, widget, fabric = controller()
     ask_ren(adi, widget)
-    return controller(store=adi.session.store, fabric=fabric, actor="ren@contoso.com")
+    return controller(
+        store=adi.session.store, fabric=fabric, actor="ren@contoso.com", plan=plan
+    )
 
 
 def domain_scoped_controller():
     """The same estate read by an identity with governance-domain roles only."""
 
     return controller(domain_scoped=True)
+
+
+def ren_arrives():
+    """Ren opens the migration on Home: the plan is not loaded yet."""
+
+    return ren_controller(plan=False)

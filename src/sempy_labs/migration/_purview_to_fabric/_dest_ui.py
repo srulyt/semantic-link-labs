@@ -373,7 +373,7 @@ class DestinationsMixin(GlanceMixin):
         top = set().union(
             *(k for _, k in sorted(keysets, key=lambda x: -x[0])[:25]), set()
         )
-        open_rows = [r for r in rows if not r.get("done")]
+        open_rows = [r for r in rows if not r.get("done") and r["type"] != "review"]
         stages: Dict[str, int] = {}
         tiers: Dict[str, int] = {}
         for r in open_rows:

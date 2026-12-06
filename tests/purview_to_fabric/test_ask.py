@@ -247,3 +247,115 @@ def test_the_happy_path_assignee_sees_the_request_first():
     assert first["label"] == "Sales" and first["mine"]
     assert first["request"]["note"] == happy_path.SALES_NOTE
     assert widget.home["asks"]["for_me"] == 1
+
+
+# Home on open, review after the fact, and what Accept covers ---------------------------
+def test_home_shows_the_saved_plan_summary_before_the_plan_is_loaded():
+    ctl, widget, _ = happy_path.ren_arrives()
+    assert ctl._ctx is None and not ctl.rows
+    ctl.handle({"action": "home_summary"})
+    home = widget.home
+    assert home["saved"]["revision"] and home["operations"] and home["queues"]
+    assert home["asks"]["for_me"] == 1 and home["asks"]["from"] == [ADI]
+    assert home["since"]["tracked"]
+    # Nothing was planned: the controller still has no plan loaded.
+    assert ctl._ctx is None and not ctl.rows and not getattr(widget, "plan", None)
+    fresh, fw, _ = happy_path.controller(plan=False)
+    fresh.handle({"action": "home_summary"})
+    assert fw.home["partial"] and fw.home["plan_state"] == "none"
+
+
+def _decided_sales(adi, aw):
+    row = next(r for r in _rows(aw) if r["type"] == "dest" and r["label"] == "Sales")
+    rec = row["rec"]
+    value = {
+        "workspace": {"id": rec["workspace"]["id"], "name": rec["workspace"]["name"]},
+        "lakehouse": {"id": rec["lakehouse"]["id"], "name": rec["lakehouse"]["name"]},
+    }
+    adi.handle({"action": "dest_set", "gid": row["gid"], "value": value})
+    assert not any(r["id"] == row["id"] for r in _rows(aw))
+    return row
+
+
+def test_a_decided_destination_can_be_asked_for_review():
+    adi, aw, fabric = happy_path.controller()
+    row = _decided_sales(adi, aw)
+    adi.handle(
+        {
+            "action": "ask",
+            "gid": row["gid"],
+            "person": "Ren (ren@contoso.com)",
+            "mode": "review",
+            "label": "Where it lands: Sales",
+            "value": {"kind": "current"},
+            "value_label": "Sales > lh_sales",
+        }
+    )
+    assert aw.status["kind"] == "success"
+    waiting = next(r for r in _rows(aw) if r["id"] == row["id"])
+    assert waiting["type"] == "review" and waiting["request"]["to"] == "Ren"
+    left = aw.decide["worklist"]["left"]
+
+    ren, rw, _ = happy_path.controller(
+        store=adi.session.store, fabric=fabric, actor=REN
+    )
+    first = _rows(rw)[0]
+    assert first["type"] == "review" and first["mine"] and first["gid"] == row["gid"]
+    assert rw.decide["worklist"]["left"] == left  # a review is not a decision left
+    revision = rw.plan["revision"]
+    ren.handle(
+        {
+            "action": "ask_answer",
+            "ask_id": first["request"]["id"],
+            "ask_label": "Sales > lh_sales",
+        }
+    )
+    assert rw.plan["revision"] == revision
+    assert not any(r["type"] == "review" for r in _rows(rw))
+    adi.handle({"action": "poll_reviews"})
+    answer = aw.decide["worklist"]["asks"]["answered"][0]["answer"]
+    assert answer["by"] == REN and answer["action"] == "confirmed"
+
+
+def test_one_applied_operation_can_be_asked_for_review_from_its_details():
+    adi, aw, _ = happy_path.controller()
+    op = next(r for r in adi.rows if r["status"] != "needs_decision")
+    adi.handle(
+        {
+            "action": "ask",
+            "op_id": op["op_id"],
+            "person": REN,
+            "mode": "review",
+            "label": op["title"],
+            "value": {"kind": "current"},
+            "value_label": op.get("destination_label"),
+        }
+    )
+    review = next(r for r in _rows(aw) if r["id"] == f"op.{op['op_id']}")
+    assert review["type"] == "review" and review["op_id"] == op["op_id"]
+
+
+def test_accepting_a_suggestion_says_what_it_decides():
+    adi, aw, _ = happy_path.controller()
+    row = next(r for r in _rows(aw) if r["type"] == "dest" and r["label"] == "Sales")
+    rec = row["rec"]
+    PurviewToFabricSession(adi.session).propose(
+        [
+            {
+                "intent": "destination",
+                "group": row["gid"],
+                "value": {
+                    "workspace": {"id": rec["workspace"]["id"]},
+                    "lakehouse": {"id": rec["lakehouse"]["id"]},
+                },
+            }
+        ],
+        "Land Sales",
+    )
+    adi.handle({"action": "poll_reviews"})
+    (change,) = adi._lists["suggestions"]
+    assert change["covers"] == {
+        "count": 5,
+        "text": "4 shortcuts and 1 mirrored database",
+    }
+    assert aw.suggestions["proposals"][0]["covers"] == change["covers"]["text"]

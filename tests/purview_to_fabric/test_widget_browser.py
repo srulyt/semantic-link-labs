@@ -78,3 +78,10 @@ def test_the_person_asked_confirms_in_the_real_widget():
         "ask_assignee.js",
         P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":ren_controller",
     )
+
+
+def test_home_loads_what_was_asked_before_the_plan_in_the_real_widget():
+    _run(
+        "ask_home.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":ren_arrives",
+    )

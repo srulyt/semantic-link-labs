@@ -200,6 +200,8 @@ _GLANCE_CSS = """
 .slls-p2f .gl-askband.mine .slls-p2f-muted { color:var(--ui-text); }
 .slls-p2f .gl-askband.mine { background:var(--ui-accent-soft); border-color:var(--ui-accent); }
 .slls-p2f .gl-askband .tx { flex:1; min-width:0; } .slls-p2f .gl-asknote { margin:6px 0 0; padding:4px 10px; border-left:3px solid var(--ui-border-strong); color:var(--ui-text); font-style:italic; }
+.slls-p2f .gl-askmodal { width:min(560px, 92vw); margin:12vh auto 0; background:var(--ui-bg-solid, var(--ui-bg)); border-radius:12px; box-shadow:var(--ui-shadow-lg); }
+.slls-p2f .gl-askmodal .gl-askform { margin:0; }
 .slls-p2f .gl-askform { margin-top:12px; padding:12px; border:1px solid var(--ui-border); border-radius:8px; background:var(--ui-bg); display:grid; gap:10px; }
 .slls-p2f .gl-askform-h { display:flex; gap:8px; align-items:center; } .slls-p2f .gl-askform-h svg { width:16px; height:16px; }
 .slls-p2f .gl-field { display:grid; gap:4px; font-size:12px; color:var(--ui-text-secondary); } .slls-p2f .gl-field textarea { resize:vertical; font:inherit; }
@@ -590,6 +592,8 @@ function render({ model, el }) {
         return tone ? `<span class="ui-chip" data-tone="${tone}">${esc(text)}</span>` : `<span class="slls-p2f-pill ${cls || ""}">${esc(text)}</span>`;
     };
     const label = (value) => String(value || "").replace(/_/g, " ");
+    // An accepted suggestion decides everything it covers (a destination: its whole group).
+    const acceptText = (covers) => covers && covers.text ? `Accept for ${covers.text}` : "Accept";
     const s = { tab: model.get("tab") || "connect", objectQuery: "", sugSelect: {}, form: Object.assign({}, model.get("form") || {}) };
     // A click is only a request: in Fabric each action runs as a notebook statement.
     // Until the notebook reports it busy, the widget says the request is waiting, and
@@ -974,6 +978,24 @@ function render({ model, el }) {
         const ok = connected();
         if (ok !== wasConnected) { $("[data-connect-box]").open = !ok; wasConnected = ok; }
         const h = model.get("home") || {};
+        const snapId = (model.get("snapshot") || {}).snapshot_id;
+        if (ok && snapId && !h.queues && !h.partial && !plan().plan_id) {
+            // A saved plan's summary loads with Home, without planning or opening Decide.
+            const key = `${(model.get("connection") || {}).migration_id}|${snapId}`;
+            if (s.homeAsked !== key) { s.homeAsked = key; setTimeout(() => dispatch("home_summary"), 0); }
+            box.innerHTML = `<div data-testid="home-loading">${card(I.history, "Loading the saved plan\u2026", K.skeleton(4))}</div>`;
+            return;
+        }
+        const askLinesOf = (ak) => (ak.for_me ? `<div class="gl-homeask" data-testid="home-asked">${I.users}<span><b>${esc(num(ak.for_me))} decision${ak.for_me === 1 ? " was" : "s were"} assigned to you</b> by ${esc((ak.from || []).join(", ") || "a colleague")}.</span><button class="slls-p2f-btn primary" data-home-go="decide" data-ask-open>Open them</button></div>` : "")
+            + (ak.answered || []).map((a) => `<div class="gl-homeask" data-testid="home-answered">${ava(a.answer.by, "sm")}<span>${esc(answerText(a))} <span class="slls-p2f-muted">\u00b7 ${esc(ago(a.answer.at))}</span></span></div>`).join("")
+            + (ak.waiting || []).map((a) => `<div class="gl-homeask">${ava(a.to, "sm")}<span>Waiting on ${esc(a.to)}: \u201c${esc(a.label || "a decision")}\u201d <span class="slls-p2f-muted">\u00b7 asked ${esc(ago(a.at))}</span></span></div>`).join("");
+        if (ok && h.partial) {
+            // No current saved plan: requests still show; the plan is built on request.
+            const what = h.plan_state === "stale" ? "Decisions or outcomes changed since the plan was saved, so its summary is built with the plan." : "No plan has been built for this inventory yet.";
+            box.innerHTML = card(I.history, "Since your last visit", askLinesOf(h.asks || {}) + `<p class="slls-p2f-hint" data-testid="home-plan-pending">${esc(what)}</p>`, `<button class="slls-p2f-btn primary" data-plan ${busyAttr()}>${I.refresh}<span>${h.plan_state === "stale" ? "Load the plan" : "Build the plan"}</span></button>`);
+            homeTour(h);
+            return;
+        }
         if (!ok || !h.queues) { box.innerHTML = ""; return; }
         const q = h.queues || {};
         const steps = [["Inventoried", h.objects, `${num(h.assets)} assets \u00b7 ${num(h.operations)} operations`, "inventory", ""],
@@ -989,10 +1011,7 @@ function render({ model, el }) {
                 ["Suggestions from agents and people", si.proposals ? `${num(si.proposals)} proposal(s), ${num(si.suggested_changes)} change(s)` : 0],
                 ["Decisions by others", si.decisions_by_others], ["Outcomes", outcomes || 0], ["Hidden items that changed", si.resurfaced],
             ].map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${esc(typeof v === "number" ? num(v) : v)}</td></tr>`), "");
-        const ak = h.asks || {};
-        const askLines = (ak.for_me ? `<div class="gl-homeask" data-testid="home-asked">${I.users}<span><b>${esc(num(ak.for_me))} decision${ak.for_me === 1 ? " was" : "s were"} assigned to you</b> by ${esc((ak.from || []).join(", ") || "a colleague")}.</span><button class="slls-p2f-btn primary" data-home-go="decide" data-ask-open>Open them</button></div>` : "")
-            + (ak.answered || []).map((a) => `<div class="gl-homeask" data-testid="home-answered">${ava(a.answer.by, "sm")}<span>${esc(answerText(a))} <span class="slls-p2f-muted">\u00b7 ${esc(ago(a.answer.at))}</span></span></div>`).join("")
-            + (ak.waiting || []).map((a) => `<div class="gl-homeask">${ava(a.to, "sm")}<span>Waiting on ${esc(a.to)}: \u201c${esc(a.label || "a decision")}\u201d <span class="slls-p2f-muted">\u00b7 asked ${esc(ago(a.at))}</span></span></div>`).join("");
+        const askLines = askLinesOf(h.asks || {});
         const since = card(I.history, "Since your last visit", askLines + sinceRows, si.tracked ? `<button class="slls-p2f-btn" data-mark-seen ${busyAttr()}>Mark all as seen</button>` : "");
         const blockers = card(I.alert, "Top blockers", table(["Blocker", "Operations", ""], (h.blockers || []).map((b) => `<tr><td>${esc(b.text)}<div class="slls-p2f-muted">${esc(kindText(b.kind))}</div></td><td class="num">${esc(num(b.count))}</td><td><button class="slls-p2f-btn" data-home-go="decide" data-home-queue="${esc(b.queue)}" data-home-kind="${esc(b.kind)}" data-home-reason="${esc(b.reason || "")}" data-home-label="${esc(b.text)}">Decide</button></td></tr>`), "Nothing is blocked."));
         const order = [["applied", "done"], ["ready", "ready"], ["needs", "needs"], ["blocked", "blocked"], ["hidden", "hidden"]];
@@ -1004,8 +1023,16 @@ function render({ model, el }) {
             : q.needs ? ["operation(s) need a decision", q.needs, "Start deciding", "needs"] : q.ready ? ["operation(s) are ready to approve", q.ready, "Review ready", "ready"] : null;
         const nba = top ? K.nba(`<b>${esc(num(top[1]))}</b> ${esc(top[0])}`, top[2], `data-home-go="decide" data-home-queue="${top[3]}"`) : "";
         const visual = `<div class="slls-p2f-home-top">${K.svg.donut(parts, { label: "Operations by status", center: num((h.operations || 0)), sub: "operations" })}<div style="flex:1;min-width:0">${K.svg.stack(parts, { h: 14, label: "Operations by status" })}${K.legend(parts.map((p) => [p.tone, p.label]))}</div></div>`;
-        box.innerHTML = agents + nba + visual + funnel + `<div class="slls-p2f-grid"><div>${blockers}${card(I.workflow, "Progress by Purview source", legend + table(["Source", "Operations by status", "Total"], bars, "Build the plan to see progress."))}</div><div>${since}</div></div>`;
-        if (!s.toured) { s.toured = true; startTour(false); }
+        const savedNote = h.saved && !plan().plan_id ? `<div class="slls-p2f-hint" data-testid="home-saved">${I.info} From the saved plan (revision ${esc(h.saved.revision)}); it is checked against Fabric when you open Decide.</div>` : "";
+        box.innerHTML = agents + savedNote + nba + visual + funnel + `<div class="slls-p2f-grid"><div>${blockers}${card(I.workflow, "Progress by Purview source", legend + table(["Source", "Operations by status", "Total"], bars, "Build the plan to see progress."))}</div><div>${since}</div></div>`;
+        homeTour(h);
+    }
+    // The first-visit tour, except for someone arriving to answer a request: they see
+    // what was asked of them instead (the tour stays under ? and Help).
+    function homeTour(h) {
+        if (s.toured) return;
+        s.toured = true;
+        if (!((h.asks || {}).for_me)) startTour(false);
     }
     // ---------------------------------------------------------------- Explore: drill down by source and account
     function exploreHtml() {
@@ -1160,7 +1187,7 @@ function render({ model, el }) {
         const objs = (d.source_objects || []).map((o) => `<div class="slls-p2f-note"><strong>${esc(o.name)}</strong> <span class="slls-p2f-muted">${esc(label(o.object_type))}${o.source_type ? ` \u00b7 ${esc(o.source_type)}` : ""}</span><div class="slls-p2f-mono slls-p2f-muted">${esc(o.qualified_name)}</div>${o.description ? `<div>${esc(o.description)}</div>` : ""}</div>`).join("");
         const deps = (d.depends_on || []).map((x) => `<div class="slls-p2f-note">${esc(x.title)} ${pill(label(x.status), OP_STATUS_CLASS[x.status])}</div>`).join("");
         const hist = (d.decisions || []).slice().reverse().map((h) => `<div class="slls-p2f-note"><strong>${esc(label(h.aspect))}</strong>: ${esc(fmt(h.value && h.value.status ? h.value.status : h.value))} <span class="slls-p2f-muted">${esc(h.actor)}${h.via && h.via.agent ? ` via ${esc(h.via.agent)}` : ""}${h.suggested ? ` (suggested by ${esc((h.suggested.provenance || {}).agent || h.suggested.author)})` : ""} \u00b7 ${esc(h.at)}</span>${h.reason ? `<div>${esc(h.reason)}</div>` : ""}</div>`).join("");
-        const sugg = (d.open_suggestions || []).map((x) => `<div class="slls-p2f-note warn">Suggested ${esc(INTENT_LABEL[x.intent] || x.intent)}: ${esc(fmt(x.value))} <button class="slls-p2f-btn" data-sug-accept="${esc(x.proposal_id)}|${esc(x.change_id)}" ${busyAttr()}>Accept</button><button class="slls-p2f-btn" data-sug-reject="${esc(x.proposal_id)}|${esc(x.change_id)}" ${busyAttr()}>Reject</button></div>`).join("");
+        const sugg = (d.open_suggestions || []).map((x) => `<div class="slls-p2f-note warn">Suggested ${esc(INTENT_LABEL[x.intent] || x.intent)}: ${esc(fmt(x.value))} <button class="slls-p2f-btn" data-sug-accept="${esc(x.proposal_id)}|${esc(x.change_id)}" ${busyAttr()}>${esc(acceptText(x.covers))}</button><button class="slls-p2f-btn" data-sug-reject="${esc(x.proposal_id)}|${esc(x.change_id)}" ${busyAttr()}>Reject</button></div>`).join("");
         const one = { op_ids: [op.op_id] };
         const review = rv.status
             ? `<div class="slls-p2f-row">${pill(REVIEW_LABEL[rv.status] || rv.status)} <span class="slls-p2f-muted">${esc(rv.reason || "")}${rv.until ? ` until ${esc(rv.until)}` : ""} \u00b7 ${esc(rv.by)}</span><button class="slls-p2f-btn" data-one="${esc(JSON.stringify(bulkPayload("reopen", one)))}" ${busyAttr()}>Reopen</button></div>${op.resurfaced ? `<div class="slls-p2f-note warn">The source changed since it was hidden, so it is shown again.</div>` : ""}`
@@ -1180,6 +1207,7 @@ function render({ model, el }) {
             ${sec("Decide or edit", opControls(op) + landingControls(op))}
             ${sec("Agent suggestions", sugg)}
             ${sec("Review status", review)}
+            ${sec("Ask someone", `<button class="slls-p2f-btn" data-ask-op="${esc(op.op_id)}" data-testid="detail-ask">${I.users}<span>${op.status === "needs_decision" ? "Ask someone\u2026" : "Ask someone to review\u2026"}</span></button>`)}
             ${sec("Organize", `<div class="slls-p2f-row"><input class="slls-p2f-input" data-detail-wave placeholder="Wave" aria-label="Wave" value="${esc(op.wave || "")}"><button class="slls-p2f-btn" data-detail-set="wave" ${busyAttr()}>Set wave</button></div><div class="slls-p2f-row" style="margin-top:6px"><select class="slls-p2f-input" data-detail-level aria-label="Priority">${option("", "No priority", op.priority || "")}${["critical", "high", "medium", "low"].map((l) => option(l, l, op.priority || "")).join("")}</select><button class="slls-p2f-btn" data-detail-set="priority" ${busyAttr()}>Set priority</button></div><div class="slls-p2f-row" style="margin-top:6px"><input class="slls-p2f-input" data-detail-assignee list="slls-p2f-people" placeholder="Assignee: name or email" aria-label="Assignee" value="${esc(op.assigned_actor || "")}"><button class="slls-p2f-btn" data-detail-assign="${esc(op.op_id)}" ${busyAttr()}>Assign</button></div>`)}
             ${sec("Source objects", objs)}${sec("Waits for", deps)}${sec("History", hist || '<div class="slls-p2f-muted">No decisions yet.</div>')}
             <div class="slls-p2f-dsec"><h4>Comments</h4>${commentsBlock(Object.assign({}, op, { comments: d.comments, comments_total: (d.comments || []).length }))}</div></aside>`;
@@ -1235,7 +1263,7 @@ function render({ model, el }) {
             const fam = g.family === "shortcut" ? ["shortcut", g.items === 1 ? "shortcut" : "shortcuts"] : ["mirrored_database", g.items === 1 ? "mirrored database" : "mirrored databases"];
             const conf = g.entry ? (g.status === "incomplete" ? `<span class="gl-pill t-medium">Needs a lakehouse</span>` : `<span class="gl-pill o-go">Set</span>`) : rec ? tierPill(rec.confidence) : `<span class="slls-p2f-muted">No suggestion</span>`;
             const canUse = !g.entry && rec && rec.workspace && rec.confidence && rec.confidence !== "low" && (g.family !== "shortcut" || rec.lakehouse);
-            const acts = `${canUse ? `<button class="slls-p2f-btn" data-dest-use="${esc(g.gid)}" ${busyAttr()}>Use suggestion</button>` : ""}<button class="slls-p2f-btn ${g.entry || canUse ? "" : "primary"}" data-dest-choose="${esc(g.gid)}" data-label="${esc(g.label)}" data-family="${esc(g.family)}">${g.entry ? "Change\u2026" : "Choose\u2026"}</button>${g.entry ? `<button class="slls-p2f-link" data-dest-clear="${esc(g.gid)}" ${busyAttr()}>Clear</button>` : ""}`;
+            const acts = `${canUse ? `<button class="slls-p2f-btn" data-dest-use="${esc(g.gid)}" ${busyAttr()}>Use suggestion</button>` : ""}<button class="slls-p2f-btn ${g.entry || canUse ? "" : "primary"}" data-dest-choose="${esc(g.gid)}" data-label="${esc(g.label)}" data-family="${esc(g.family)}">${g.entry ? "Change\u2026" : "Choose\u2026"}</button>${g.entry ? `<button class="slls-p2f-link" data-dest-clear="${esc(g.gid)}" ${busyAttr()}>Clear</button><button class="slls-p2f-link" data-ask-dest="${esc(g.gid)}" data-label="${esc(g.label)}" data-n="${esc(g.items || 0)}" data-value-label="${esc(parts.map((p) => p.name).join(" \u203a "))}" data-testid="dest-ask" style="margin-left:10px">Ask\u2026</button>` : ""}`;
             const isOpen = !!(s.whereOpen || {})[g.gid];
             const accts = isOpen ? `<div class="gl-accts">${(g.accounts || []).map((a) => `<div class="gl-acct" data-testid="dest-account"><span class="x">${K.ico(gi(srcIcon(g.label)), "", "sm")}<span><b>${esc(a.name)}</b> <span class="slls-p2f-muted">${esc(num(a.items))} item(s)</span></span></span><span>${a.entry ? `${K.crumb(crumbParts([{ k: "domain", n: a.entry.domain }, { k: "workspace", n: a.entry.workspace, new: a.entry.workspace_new }, { k: "lakehouse", n: a.entry.lakehouse, new: a.entry.lakehouse_new }].filter((x) => x.n)))} ${pill("exception", "warn")}` : `<span class="slls-p2f-muted">Same as ${esc(g.label)}</span>`}</span><span class="acts"><button class="slls-p2f-btn" data-dest-choose="${esc(a.gid)}" data-label="${esc(`${a.name} (${g.label})`)}" data-family="${esc(g.family)}">${a.entry ? "Change" : "Override\u2026"}</button>${a.entry ? ` <button class="slls-p2f-link" data-dest-clear="${esc(a.gid)}" ${busyAttr()}>Clear</button>` : ""}</span></div>`).join("")}${(g.accounts_total || 0) > (g.accounts || []).length ? `<div class="slls-p2f-muted gl-acct">The ${esc(num((g.accounts || []).length))} largest of ${esc(num(g.accounts_total))} accounts are listed.</div>` : ""}</div>` : "";
             const caret = (g.accounts_total || 0) > 0 ? `<button class="slls-p2f-caret" data-where-expand="${esc(g.gid)}" aria-expanded="${isOpen}" aria-label="Show the accounts in ${esc(g.label)}">${isOpen ? "\u25BE" : "\u25B8"}</button>` : `<span class="gl-caret-pad"></span>`;
@@ -1398,7 +1426,7 @@ function render({ model, el }) {
             const v = recToValue(rec);
             return { value: { kind: "dest", gid: r.gid, value: v }, label: destLabel(v) || r.label };
         }
-        if (r.type === "defer") return r.done ? null : { value: { kind: "defer", concept: r.kind }, label: `Keep ${String(r.label).toLowerCase()} for later` };
+        if (r.type === "defer") return { value: r.done ? { kind: "current" } : { kind: "defer", concept: r.kind }, label: `Keep ${String(r.label).toLowerCase()} for later` };
         const choices = wlChoices(r.decisions || []);
         const cur = choices.find((x) => x.key === s.wlAspect) || choices[0];
         const d = cur && !cur.dest ? cur.d : null;
@@ -1416,7 +1444,7 @@ function render({ model, el }) {
         if (!cur || !cur.request) return p;
         const all = (p.selection || {}).all || {};
         let text = null;
-        if (action === "dest_set" && cur.type === "dest" && p.gid === cur.gid && p.value) text = destLabel(p.value);
+        if (action === "dest_set" && (cur.type === "dest" || cur.type === "review") && p.gid === cur.gid && p.value) text = destLabel(p.value);
         else if (action === "bulk" && all.wl && all.group === cur.group && all.sub === cur.sub && ["set", "exclude", "acknowledge"].includes(p.op)) {
             const d = (cur.decisions || []).find((x) => x.aspect === p.aspect);
             text = p.op === "set" ? setValueText(cur, d, p.value) : p.op === "exclude" ? "Excluded" : "Acknowledged";
@@ -1436,29 +1464,42 @@ function render({ model, el }) {
         const what = a.mode === "review" ? `to review ${a.value_label ? `\u201c${esc(a.value_label)}\u201d` : "a choice"}` : "to decide";
         return `<div class="gl-askband" data-testid="wl-waiting">${ava(a.to)}<div class="tx"><div><b>Waiting on ${esc(a.to)}</b> <span class="slls-p2f-muted">\u00b7 asked ${esc(ago(a.at))}${a.by_me ? "" : ` by ${esc(a.by)}`} ${what}</span></div>${note}</div>${a.by_me ? `<button class="slls-p2f-link" data-ask-withdraw="${esc(a.id)}" ${busyAttr()}>Withdraw</button>` : ""}</div>`;
     }
-    const askBtn = (r) => r.done ? "" : `<button class="slls-p2f-btn gl-ghost" data-wl-ask aria-expanded="${s.askFor === r.id}" data-testid="wl-ask">${I.users}<span>Ask someone\u2026</span></button>`;
-    function askFormHtml(r) {
-        if (s.askFor !== r.id) return "";
+    const askBtn = (r) => r.type === "review" ? "" : `<button class="slls-p2f-btn gl-ghost" data-wl-ask aria-expanded="${s.askFor === r.id}" data-testid="wl-ask">${I.users}<span>Ask someone\u2026</span></button>`;
+    // One form for every way of asking: a Worklist card, a destination already chosen
+    // (Where it goes) or one operation (its details). Decided work can only be reviewed.
+    function askFormBody(target) {
         const a = s.ask || {};
         const people = (model.get("tasks") || {}).people || [];
-        const choice = wlChoiceNow(r);
-        const mode = a.mode === "review" && choice ? "review" : "decide";
+        const choice = target.choice;
+        const mode = !target.decide || (a.mode === "review" && choice) ? "review" : "decide";
         const pnote = (p) => p.type === "Group" ? "group" : p.type && p.type !== "User" ? String(p.type).toLowerCase() : !p.can_update_state ? `${p.role || "no role"}: can read, cannot save` : p.role || "";
-        const n = r.type === "defer" ? 0 : (r.ops || r.count || 0);
+        const n = target.n || 0;
+        const modes = target.decide ? `<div class="gl-seg" role="radiogroup" aria-label="What to ask"><button role="radio" aria-checked="${mode === "decide"}" class="${mode === "decide" ? "on" : ""}" data-ask-mode="decide">Decide it</button><button role="radio" aria-checked="${mode === "review"}" class="${mode === "review" ? "on" : ""}" data-ask-mode="review" ${choice ? "" : 'disabled title="Choose an answer on the card first"'}>Review my choice</button></div>`
+            : `<div class="slls-p2f-muted">Already decided, so they are asked to review it.</div>`;
         return `<div class="gl-askform" data-testid="wl-ask-form" role="group" aria-label="Ask someone about this decision">
-            <div class="gl-askform-h">${I.users}<b>Ask someone about this decision</b></div>
+            <div class="gl-askform-h">${I.users}<b>${esc(target.title || "Ask someone about this decision")}</b></div>
             <label class="gl-field"><span>Who</span><input class="slls-p2f-input" data-ask-field="person" list="slls-p2f-ask-people" placeholder="A name or email from the migration workspace" aria-label="Who to ask" autocomplete="off" value="${esc(a.person || "")}"></label><datalist id="slls-p2f-ask-people">${people.map((p) => `<option value="${esc(p.value)}" label="${esc(pnote(p))}">`).join("")}</datalist>
-            <div class="gl-seg" role="radiogroup" aria-label="What to ask"><button role="radio" aria-checked="${mode === "decide"}" class="${mode === "decide" ? "on" : ""}" data-ask-mode="decide">Decide it</button><button role="radio" aria-checked="${mode === "review"}" class="${mode === "review" ? "on" : ""}" data-ask-mode="review" ${choice ? "" : 'disabled title="Choose an answer on the card first"'}>Review my choice</button></div>
-            ${mode === "review" ? `<div class="gl-askchoice" data-testid="wl-ask-choice">Your choice: <b>${esc(choice.label)}</b></div>` : ""}
+            ${modes}
+            ${mode === "review" && choice ? `<div class="gl-askchoice" data-testid="wl-ask-choice">${target.decide ? "Your choice" : "Decided"}: <b>${esc(choice.label)}</b></div>` : ""}
             <label class="gl-field"><span>Note (optional)</span><textarea class="slls-p2f-input" data-ask-field="note" rows="2" placeholder="For example: please confirm the Supply Chain lakehouse with your team" aria-label="Note">${esc(a.note || "")}</textarea></label>
             <div class="slls-p2f-muted">${n ? `Its ${esc(num(n))} operation(s) are assigned to them. ` : ""}Their answer is recorded under their name. Asking grants no access and is no approval.${(model.get("tasks") || {}).people_problem ? ` ${esc(model.get("tasks").people_problem)}` : ""}</div>
             <div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-ask-send ${busyAttr()}>Send</button><button class="slls-p2f-btn" data-ask-cancel>Cancel</button></div></div>`;
+    }
+    const cardAskTarget = (r) => ({ row: r.id, n: r.type === "defer" ? 0 : (r.ops || r.count || 0), choice: wlChoiceNow(r), decide: !r.done, label: wlHeading(r) });
+    function askFormHtml(r) {
+        return s.askFor === r.id && !s.askTarget ? askFormBody(cardAskTarget(r)) : "";
+    }
+    function askModalHtml() {
+        const tg = s.askTarget;
+        if (!tg) return "";
+        return `<div class="gl-scrim" data-ask-scrim><div class="gl-askmodal" role="dialog" aria-modal="true" aria-label="${esc(tg.title)}">${askFormBody(tg)}</div></div>`;
     }
     function wlRail(rows, at) {
         const w = wlData();
         const names = {};
         (w.tiers || []).forEach(([tier, name, note]) => { names[tier] = [name, note]; });
         names.mine = ["Assigned to me", "asked of you"];
+        names.waiting = ["Waiting on others", "asked for review"];
         let tier = null, html = "";
         rows.forEach((r, i) => {
             const grp = r.mine ? "mine" : r.tier;
@@ -1469,7 +1510,7 @@ function render({ model, el }) {
                 html += `<div role="group" aria-label="${esc(name)}" data-testid="${tier === "mine" ? "wl-assigned-tier" : `wl-tier-${esc(tier)}`}"><div class="slls-p2f-wl-stage gl-rhead"><span class="gl-dot t-${esc(tier)}"></span><span>${esc(name)}</span>${note ? `<span class="note">\u00b7 ${esc(note)}</span>` : ""}</div>`;
             }
             const f = r.from || {}, to = r.to || {};
-            const n = r.done ? "\u2713" : r.type === "defer" ? "Defer" : num(r.count);
+            const n = r.type === "review" ? "Review" : r.done ? "\u2713" : r.type === "defer" ? "Defer" : num(r.count);
             html += `<button class="slls-p2f-wl-row gl-rrow ${r.done ? "done" : ""}" data-wl-pick="${esc(r.id)}" data-i="${i}" aria-current="${i === at}" ${i === at ? "" : 'tabindex="-1"'} title="${esc(r.label)}"${r.title && r.type === "group" && !String(r.label).endsWith(r.title) ? ` data-object="${esc(r.title)}"` : ""}><span class="t">${esc(r.title || r.label)}${r.request && !r.request.mine ? `<span class="gl-ava sm" title="Waiting on ${esc(r.request.to)}" data-testid="wl-waiting-chip">${esc(r.request.initials)}</span>` : ""}</span><span class="n">${esc(n)}</span><span class="m">${K.mini(gi(f.i), f.name, gi(to.i), to.short || to.name, ARROW)}</span></button>`;
         });
         const more = (w.rows_total || rows.length) > rows.length ? `<div class="slls-p2f-muted" style="padding:8px">The first ${esc(num(rows.length))} of ${esc(num(w.rows_total))} decisions are listed; the rest are in All items.</div>` : "";
@@ -1570,6 +1611,7 @@ function render({ model, el }) {
     function wlHeading(r) {
         if (r.type === "dest") return `Where it lands: ${r.title || r.label}`;
         if (r.type === "defer") return r.title;
+        if (r.type === "review") return `Review: ${r.title}`;
         if (r.guided) return `Land by hand: ${r.title || r.label}`;
         if ((r.decisions || []).some((d) => d.aspect === "connection")) return `Connection for ${r.title || r.label}`;
         if (/domain/.test(r.kind || "")) return `${r.title || r.label} domain`;
@@ -1590,6 +1632,14 @@ function render({ model, el }) {
             + `<div class="slls-p2f-wl-actions">${btn}<button class="slls-p2f-btn ${apply ? "" : "primary"}" data-dest-choose="${esc(r.gid)}" data-label="${esc(r.label)}" data-family="${esc(r.family)}" data-wl-keep>${has || r.entry ? "Change\u2026" : "Choose\u2026"}</button><button class="slls-p2f-btn gl-ghost" data-wl-later>Decide later</button>${askBtn(r)}</div>`
             + whyHtml(r, [reason, apply ? "" : hint].filter(Boolean).join(". "));
     }
+    // A request about something already decided or applied.
+    function wlReviewCard(r) {
+        const a = r.request || {};
+        const change = r.gid ? `<button class="slls-p2f-btn" data-dest-choose="${esc(r.gid)}" data-label="${esc(String(r.title).replace(/^Where it lands: /, ""))}" data-family="shortcut" data-wl-keep>Change it\u2026</button>`
+            : r.op_id ? `<button class="slls-p2f-btn" data-detail="${esc(r.op_id)}">Open its details</button>` : "";
+        return `<div class="gl-note" data-testid="wl-review">${G.check}<span>Already decided${a.value_label ? `: <b>${esc(a.value_label)}</b>` : ""}. ${a.mine ? "Confirm it, or change it; either answers the request." : "Nothing is decided again unless it is changed."}</span></div>
+            <div class="slls-p2f-wl-actions">${change}<button class="slls-p2f-btn gl-ghost" data-wl-skip>Later</button></div>`;
+    }
     function wlDeferCard(r) {
         const tile = (c) => `<div class="gl-concept"><b>${gi(r.from.i)}<span>${esc(c.name)}</span></b>${c.definition ? `<div class="def">${esc(c.definition)}</div>` : ""}<div class="cfg">${[c.status ? `Status: ${c.status}` : "", ...(c.owners || []), ...(c.extra || [])].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("")}</div></div>`;
         // A glossary is a governance concept with its own terms: one section per glossary.
@@ -1602,7 +1652,7 @@ function render({ model, el }) {
         const onAssets = r.assets ? `<button class="slls-p2f-btn" data-obj-curation="${esc(code)}">See them on assets</button>` : "";
         const note = `<div class="gl-note" data-testid="wl-defer-note">${gi("sparkles")}<span><b>Recommended: keep for later \u2014 ${esc(r.missing.replace(/^Fabric/, "Fabric"))}.</b> They are kept with their Purview IDs and configuration, ready to migrate later. Each asset shows its ${esc(lower)} in its details.</span></div>`;
         const action = r.done
-            ? `<div class="gl-doneband" data-testid="wl-deferred-band">${gi("later")}<span>Deferred \u2014 coming later. Nothing is written to Fabric.</span><span class="sp"></span><button class="slls-p2f-link" data-wl-defer-undo="${esc(r.kind)}" ${busyAttr()}>Undo</button></div><div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-wl-next>Next decision</button>${onAssets}</div>`
+            ? `<div class="gl-doneband" data-testid="wl-deferred-band">${gi("later")}<span>Deferred \u2014 coming later. Nothing is written to Fabric.</span><span class="sp"></span><button class="slls-p2f-link" data-wl-defer-undo="${esc(r.kind)}" ${busyAttr()}>Undo</button></div><div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-wl-next>Next decision</button>${onAssets}${askBtn(r)}</div>`
             : `<div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-wl-defer="${esc(r.kind)}" data-testid="wl-defer" ${busyAttr()}>${gi("later")}<span>Defer ${esc(num(r.concepts_total))} ${esc(lower)}</span></button>${onAssets}<button class="slls-p2f-btn gl-ghost" data-wl-skip>Decide later</button>${askBtn(r)}</div>`;
         return wlMapping(r) + note + (r.sections ? `<div data-testid="wl-concepts">${tiles}</div>` : `<div class="gl-concepts" data-testid="wl-concepts">${tiles}</div>`) + more + action + whyHtml(r, r.why);
     }
@@ -1675,7 +1725,7 @@ function render({ model, el }) {
         const confirm = s.confirm ? banner("", I.alert, `${esc(s.confirm.text)} <button class="slls-p2f-btn primary" data-confirm ${busyAttr()}>Confirm</button> <button class="slls-p2f-btn" data-confirm-cancel>Cancel</button>`) : "";
         const tierName = ((w.tiers || []).find((x) => x[0] === row.tier) || [0, TIER_TEXT[row.tier] || ""])[1];
         const eyebrow = `<div class="slls-p2f-wl-eyebrow gl-eyebrow"><span class="gl-dot t-${esc(row.tier)}"></span><span>${esc(tierName)} \u00b7 decision ${esc(num(at + 1))} of ${esc(num(w.rows_total || rows.length))}${s.wlSkip && s.wlSkip[row.id] ? " \u00b7 postponed" : ""}</span>${row.done ? '<span class="gl-pill o-later">Deferred</span>' : tierPill(row.conf)}</div>`;
-        const body = row.type === "dest" ? wlDestCard(row) : row.type === "defer" ? wlDeferCard(row) : wlGroupCard(row);
+        const body = row.type === "dest" ? wlDestCard(row) : row.type === "defer" ? wlDeferCard(row) : row.type === "review" ? wlReviewCard(row) : wlGroupCard(row);
         const side = s.side ? (detailHtml() || `<aside class="slls-p2f-detail slls-p2f-detail-empty" aria-label="Operation details">${K.empty("inbox", "Details", "Open an item to see its details, its curation, comments and agent suggestions here.")}</aside>`) : "";
         return `<div class="slls-p2f-wl gl-wl ${side ? "with-side" : ""}">${wlRail(rows, at)}<div class="slls-p2f-card slls-p2f-wl-card gl-card" data-testid="wl-card">${confirm}${eyebrow}<h2>${esc(wlHeading(row))}</h2>${askBandHtml(row)}${body}${askFormHtml(row)}</div>${side}</div>${pickerHtml()}`;
     }
@@ -1747,6 +1797,10 @@ function render({ model, el }) {
     }
     function wlAdvance() { s.wlConfirm = null; s.wlExcl = false; }
     function drawDecide() {
+        drawDecideMain();
+        if (s.askTarget) pane("decide").insertAdjacentHTML("beforeend", askModalHtml());
+    }
+    function drawDecideMain() {
         const box = pane("decide");
         if (needPlan(box)) return;
         const dv = decideView();
@@ -1823,7 +1877,7 @@ function render({ model, el }) {
         const sv = view("suggestions"), sp = sv.params || {};
         const reviews = (sg.review_requests || []).map((r) => banner("", I.info, `<strong>Review requested</strong> by ${who(r)}: ${esc(r.text)} <span class="slls-p2f-muted">${esc(r.created_at)}</span> <button class="slls-p2f-btn" data-review-seen="${esc(r.comment_id)}" ${busyAttr()}>Mark as seen</button>`)).join("");
         const props = (sg.proposals || []).map((p) => `<tr><td><strong>${esc(p.title || "Suggested changes")}</strong><div class="slls-p2f-muted">${esc(p.rationale)}</div>${p.evidence ? `<div class="slls-p2f-muted">Evidence: ${esc(p.evidence)}</div>` : ""}</td><td>${who(p)}</td><td class="num">${esc(num(p.open))}</td><td>${esc(p.created_at)}</td>
-            <td><div class="slls-p2f-row"><button class="slls-p2f-btn" data-proposal-accept="${esc(p.proposal_id)}" data-digest="${esc(p.open_digest)}" ${busyAttr()}>${I.check}<span>Accept ${esc(num(p.open))}</span></button><button class="slls-p2f-btn" data-proposal-reject="${esc(p.proposal_id)}" data-digest="${esc(p.open_digest)}" ${busyAttr()}>Reject ${esc(num(p.open))}</button><button class="slls-p2f-btn" data-proposal-filter="${esc(p.proposal_id)}">Show</button></div></td></tr>`);
+            <td><div class="slls-p2f-row"><button class="slls-p2f-btn" data-proposal-accept="${esc(p.proposal_id)}" data-digest="${esc(p.open_digest)}" ${busyAttr()}>${I.check}<span>${p.covers ? `Accept for ${esc(p.covers)}` : `Accept ${esc(num(p.open))}`}</span></button><button class="slls-p2f-btn" data-proposal-reject="${esc(p.proposal_id)}" data-digest="${esc(p.open_digest)}" ${busyAttr()}>Reject ${esc(num(p.open))}</button><button class="slls-p2f-btn" data-proposal-filter="${esc(p.proposal_id)}">Show</button></div></td></tr>`);
         const rows = (sv.rows || []).map((c) => {
             const key = `${c.proposal_id}|${c.change_id}`;
             const notes = [
@@ -1837,7 +1891,7 @@ function render({ model, el }) {
                 <td>${esc(INTENT_LABEL[c.intent] || c.intent)}${c.aspect && c.aspect !== c.intent ? ` <span class="slls-p2f-muted">(${esc(label(c.aspect))})</span>` : ""}</td>
                 <td><span class="slls-p2f-muted">${esc(fmt(c.current))}</span> \u2192 <strong>${esc(fmt(c.proposed))}</strong>${notes}</td>
                 <td>${esc(c.rationale)}</td><td>${who(c)}</td>
-                <td><div class="slls-p2f-row"><button class="slls-p2f-btn" data-sug-accept="${esc(key)}" ${c.problem ? "disabled" : busyAttr()}>Accept</button><button class="slls-p2f-btn" data-sug-reject="${esc(key)}" ${busyAttr()}>Reject</button></div></td></tr>`;
+                <td><div class="slls-p2f-row"><button class="slls-p2f-btn" data-sug-accept="${esc(key)}" ${c.problem ? "disabled" : busyAttr()}>${esc(acceptText(c.covers))}</button><button class="slls-p2f-btn" data-sug-reject="${esc(key)}" ${busyAttr()}>Reject</button></div></td></tr>`;
         });
         const selected = Object.keys(s.sugSelect).filter((k) => s.sugSelect[k]);
         const dis = selected.length ? busyAttr() : "disabled";
@@ -2390,24 +2444,46 @@ function render({ model, el }) {
             const cur = wlCurrent().row;
             if (!cur) return;
             s.askFor = s.askFor === cur.id ? null : cur.id;
-            s.ask = s.askFor ? Object.assign({ mode: "decide" }, s.ask && s.ask.row === cur.id ? s.ask : {}, { row: cur.id }) : null;
+            s.askTarget = null;
+            s.ask = s.askFor ? Object.assign({ mode: cur.done ? "review" : "decide" }, s.ask && s.ask.row === cur.id ? s.ask : {}, { row: cur.id }) : null;
             drawDecide();
             const i = root.querySelector('[data-ask-field="person"]');
             if (i) i.focus();
             return;
         }
-        if (event.target.closest("[data-ask-cancel]")) { s.askFor = null; s.ask = null; drawDecide(); return; }
+        if (event.target.closest("[data-ask-cancel]") || event.target.matches("[data-ask-scrim]")) { s.askFor = null; s.ask = null; s.askTarget = null; drawDecide(); return; }
+        const askDest = event.target.closest("[data-ask-dest]");
+        if (askDest) {
+            const d = askDest.dataset;
+            s.askFor = null; s.ask = { mode: "review" };
+            s.askTarget = { gid: d.askDest, n: Number(d.n || 0), decide: false, choice: { value: { kind: "current" }, label: d.valueLabel || "" }, label: `Where it lands: ${d.label}`, title: `Ask someone to review where ${d.label} lands` };
+            drawDecide(); const i = root.querySelector('[data-ask-field="person"]'); if (i) i.focus();
+            return;
+        }
+        const askOp = event.target.closest("[data-ask-op]");
+        if (askOp) {
+            const op = (model.get("detail") || {}).operation || {};
+            const open = op.status === "needs_decision";
+            s.askFor = null; s.ask = { mode: open ? "decide" : "review" };
+            s.askTarget = { op_id: askOp.dataset.askOp, n: 1, decide: open, choice: open ? null : { value: { kind: "current" }, label: op.destination_label || op.title || "" }, label: op.title || "An operation", title: `Ask someone about \u201c${op.title || "this operation"}\u201d` };
+            drawDecide(); const i = root.querySelector('[data-ask-field="person"]'); if (i) i.focus();
+            return;
+        }
         const askMode = event.target.closest("[data-ask-mode]");
         if (askMode) { s.ask = Object.assign(s.ask || {}, { mode: askMode.dataset.askMode }); drawDecide(); return; }
         if (event.target.closest("[data-ask-send]")) {
-            const cur = wlCurrent().row;
             const a = s.ask || {};
-            if (!cur) return;
+            const cur = wlCurrent().row;
+            const tg = s.askTarget || (cur ? cardAskTarget(cur) : null);
+            if (!tg) return;
             if (!String(a.person || "").trim()) { K.toast("Choose who to ask."); return; }
-            const choice = a.mode === "review" ? wlChoiceNow(cur) : null;
-            if (a.mode === "review" && !choice) { K.toast("Choose your answer on the card first."); return; }
-            dispatch("ask", { row: cur.id, person: String(a.person).trim(), note: String(a.note || "").trim(), mode: a.mode === "review" ? "review" : "decide", label: wlHeading(cur), value: choice ? choice.value : null, value_label: choice ? choice.label : null });
-            s.askFor = null; s.ask = null;
+            const review = a.mode === "review" || !tg.decide;
+            const choice = review ? tg.choice : null;
+            if (review && !choice) { K.toast("Choose your answer on the card first."); return; }
+            dispatch("ask", Object.assign({ person: String(a.person).trim(), note: String(a.note || "").trim(), mode: review ? "review" : "decide", label: tg.label, value: choice ? choice.value : null, value_label: choice ? choice.label : null },
+                tg.gid ? { gid: tg.gid } : tg.op_id ? { op_id: tg.op_id } : { row: tg.row }));
+            s.askFor = null; s.ask = null; s.askTarget = null;
+            drawDecide();
             return;
         }
         const askWithdraw = event.target.closest("[data-ask-withdraw]");
@@ -2418,7 +2494,8 @@ function render({ model, el }) {
             const v = a && a.value;
             if (!v) return;
             const tag = { ask_id: a.id, ask_action: "confirmed", ask_label: a.value_label || "" };
-            if (v.kind === "dest") dispatch("dest_set", Object.assign({ gid: v.gid, value: v.value }, tag));
+            if (v.kind === "current" || cur.done || cur.type === "review") dispatch("ask_answer", tag);
+            else if (v.kind === "dest") dispatch("dest_set", Object.assign({ gid: v.gid, value: v.value }, tag));
             else if (v.kind === "defer") dispatch("concept_defer", Object.assign({ kind: v.concept, value: true }, tag));
             else dispatch("bulk", Object.assign(bulkPayload("set", allSel({ wl: true, group: cur.group, sub: cur.sub, count: cur.ops, digest: cur.digest }), { intent: v.intent, aspect: v.aspect, value: v.value }), tag));
             K.toast(`Confirmed ${a.by}'s choice: ${a.value_label || ""}`);
@@ -3028,6 +3105,18 @@ def _actor_label(event: Dict[str, Any]) -> Optional[str]:
     return event.get("actor")
 
 
+def _covers_text(rows: List[Dict[str, Any]]) -> Optional[str]:
+    """What accepting these suggested changes decides, in words."""
+
+    covers = [r.get("covers") for r in rows]
+    if not covers or any(c is None for c in covers):
+        return None
+    if len(covers) == 1:
+        return covers[0]["text"]
+    total = sum(c["count"] for c in covers)
+    return f"{total:,} operation{'' if total == 1 else 's'}"
+
+
 def _event_rows(state: contract.MigrationState) -> List[Dict[str, Any]]:
     events = sorted(
         state.records("events"), key=lambda e: e.get("at") or "", reverse=True
@@ -3267,6 +3356,7 @@ _LIGHT_ACTIONS = frozenset(
         "dest_accept_preview",
         "wl_card",
         "objects",
+        "home_summary",
     }
 )
 # Seconds an action may run before it is stopped with an error (see _watchdog.py).
@@ -3673,6 +3763,7 @@ class MigrationController(DestinationsMixin):
                     "via": provenance.get("via"),
                     "open": len(open_rows),
                     "open_digest": proposal_digest(open_rows),
+                    "covers": _covers_text(open_rows),
                 }
             )
         reviews = open_review_requests(state)
@@ -3897,6 +3988,17 @@ class MigrationController(DestinationsMixin):
             self._status("Choose who to ask.", "error")
             return
         ops = (getattr(self, "_wl_ops", None) or {}).get(row_id)
+        if data.get("gid"):
+            # A destination already chosen: its operations, reviewed after the fact.
+            gid = str(data["gid"])
+            group = next((g for g in self._dest_groups() if g["gid"] == gid), None)
+            ops = [m["op_id"] for m in (group or {}).get("_members") or []] or None
+            row_id = f"dest.{gid}"
+        elif data.get("op_id"):
+            # One operation from its details, decided or applied.
+            op_id = str(data["op_id"])
+            ops = [op_id] if any(r["op_id"] == op_id for r in self.rows) else None
+            row_id = f"op.{op_id}"
         if ops is None and not row_id.startswith("defer."):
             self._publish_view("groups")
             self._status(
@@ -3953,6 +4055,24 @@ class MigrationController(DestinationsMixin):
             + ". It grants no access and is no approval."
             + note,
             "success",
+        )
+
+    def ask_answer(self, data: Dict[str, Any]) -> None:
+        """Confirm a choice that is already recorded (or applied): the request is
+        answered and nothing is decided again."""
+
+        from sempy_labs.migration._purview_to_fabric._proposals import resolve_ask
+
+        resolve_ask(
+            self._require_session(),
+            str(data.get("ask_id") or ""),
+            "confirmed",
+            str(data.get("ask_label") or "") or None,
+        )
+        self._annotate()
+        self._publish_asks()
+        self._status(
+            "Confirmed. Nothing was decided again and nothing changed.", "success"
         )
 
     def ask_withdraw(self, data: Dict[str, Any]) -> None:
@@ -4565,16 +4685,16 @@ class MigrationController(DestinationsMixin):
         self._asset_change_cache = ((before, after), result)
         return result
 
-    def _since_last_visit(self) -> Dict[str, Any]:
+    def _since_last_visit(self, ctx: Any = None, rows: Any = None) -> Dict[str, Any]:
         """What changed since this person marked the migration as seen (by tenant and
         object ID, so it follows the person, not the name)."""
 
         session = self.session
         state = session.state
+        ctx = ctx if ctx is not None else self._ctx
+        rows = rows if rows is not None else self.rows
         subject = self._visit_subject()
-        marker = (
-            self._ctx.decisions.get(subject, "visit") if subject and self._ctx else None
-        )
+        marker = ctx.decisions.get(subject, "visit") if subject and ctx else None
         latest = state.latest_snapshot(completed_only=True)
         if not isinstance(marker, dict):
             return {"tracked": bool(subject), "first": True}
@@ -4602,7 +4722,7 @@ class MigrationController(DestinationsMixin):
         changed = self._source_changes(
             marker.get("snapshot_id"), (latest or {}).get("snapshot_id")
         )
-        ops = self._ctx.ops if self._ctx is not None else {}
+        ops = ctx.ops if ctx is not None else {}
         return {
             "tracked": True,
             "first": False,
@@ -4618,7 +4738,7 @@ class MigrationController(DestinationsMixin):
             "decisions_by_others": len(decided),
             "resurfaced": sum(
                 1
-                for r in self.rows
+                for r in rows
                 if r.get("resurfaced")
                 and any(
                     k in changed
@@ -4650,12 +4770,15 @@ class MigrationController(DestinationsMixin):
         self._source_change_cache = ((before, after), result)
         return result
 
-    def _publish_home(self) -> None:
+    def _publish_home(
+        self, rows: Any = None, ctx: Any = None, saved: Optional[Dict[str, Any]] = None
+    ) -> None:
         session = self.session
         if session is None or session.state is None:
             return
         snapshot = session.state.latest_snapshot()
-        rows = self.rows
+        ctx = ctx if ctx is not None else self._ctx
+        rows = rows if rows is not None else self.rows
         counts = queues.queue_counts(rows, 0, 0) if rows else {}
         stats = plan_stats(rows) if rows else {}
         blockers: Dict[Any, Dict[str, Any]] = {}
@@ -4698,10 +4821,58 @@ class MigrationController(DestinationsMixin):
                 ),
                 key=lambda p: -p["total"],
             )[:15],
-            "since": self._since_last_visit() if self._ctx is not None else {},
+            "since": self._since_last_visit(ctx, rows) if ctx is not None else {},
             "suggestions": len(self._lists.get("suggestions") or []),
             "asks": self._home_asks(),
+            # Shown from the saved plan revision before the plan is loaded (light).
+            "saved": saved,
         }
+
+    def home_summary(self, data: Dict[str, Any]) -> None:
+        """Home on open: the funnel, requests and what changed since the last visit,
+        read from the saved plan revision. Light: nothing is planned and Fabric is not
+        read; when no current saved plan exists, only requests are shown."""
+
+        session = self.session
+        if session is None or session.state is None or self._ctx is not None:
+            return
+        from sempy_labs.migration._purview_to_fabric._proposals import (
+            PlanContext,
+            refresh_reviews,
+        )
+
+        try:
+            refresh_reviews(session)
+        except Exception:
+            pass
+        try:
+            plan = session.saved_plan()
+        except Exception:
+            plan = None
+        latest = session.latest_plan()
+        if plan is None:
+            self.widget.home = {
+                "partial": True,
+                "plan_state": "stale" if latest else "none",
+                "asks": self._home_asks(),
+                "snapshot_status": (session.state.latest_snapshot() or {}).get(
+                    "status"
+                ),
+            }
+            return
+        operations = _operation_rows(
+            plan["operations"],
+            plan.get("tasks") or {},
+            plan.get("approved") or {},
+            plan.get("approved_now") or {},
+        )
+        ctx = PlanContext(session, plan)
+        queues.enrich(operations, ctx.ops, ctx.decisions, self._asset_index(), {})
+        self._publish_home(
+            rows=operations,
+            ctx=ctx,
+            saved={"revision": plan.get("revision"), "at": plan.get("created_at")},
+        )
 
     def _home_asks(self) -> Dict[str, Any]:
         """Decisions others asked of this person, and answers to their own requests."""
@@ -4714,9 +4885,7 @@ class MigrationController(DestinationsMixin):
         me = session._actor_identity()
         views = [self._ask_view(c, me) for c in proposals.asks(session.state)]
         for_me = [v for v in views if v["open"] and v["mine"]]
-        answered = (
-            ((self.widget.decide or {}).get("worklist") or {}).get("asks") or {}
-        ).get("answered") or []
+        answered = self._answered_asks(me)
         return {
             "for_me": len(for_me),
             "from": sorted({v["by"] for v in for_me})[:3],
@@ -4747,8 +4916,12 @@ class MigrationController(DestinationsMixin):
             ],
             replan=False,
         )
-        self._ctx._decisions = None
-        self._publish_home()
+        if self._ctx is None:
+            # Home shows the saved plan's summary (the plan is not loaded yet).
+            self.home_summary({})
+        else:
+            self._ctx._decisions = None
+            self._publish_home()
         self._status(
             "Marked as seen; the next visit shows what changed from now on.", "success"
         )
@@ -5125,6 +5298,7 @@ class MigrationController(DestinationsMixin):
             "dest_accept": self.dest_accept,
             "concept_defer": self.concept_defer,
             "ask": self.ask,
+            "ask_answer": self.ask_answer,
             "ask_withdraw": self.ask_withdraw,
         }
         handler = handlers.get(action)
@@ -5142,6 +5316,7 @@ class MigrationController(DestinationsMixin):
                     "dest_accept_preview": self.dest_accept_preview,
                     "wl_card": self.wl_card,
                     "objects": self.objects_view,
+                    "home_summary": self.home_summary,
                 }[action](data)
             except Exception as exc:
                 self._status(
@@ -5280,9 +5455,14 @@ class MigrationController(DestinationsMixin):
                 "Purview again, choose how to sign in to Purview on the Connect tab."
             )
             return
+        snapshot = self.session.state.latest_snapshot() if self.session.state else None
         self._status(
-            f"Connected to '{connection['purview_account']}'. Review the preflight, then run "
-            "the inventory.",
+            f"Connected to '{connection['purview_account']}'. "
+            + (
+                "The saved inventory and plan are shown; open Decide to continue."
+                if snapshot
+                else "Review the preflight, then run the inventory."
+            ),
             "success",
         )
 
