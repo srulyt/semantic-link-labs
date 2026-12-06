@@ -1384,3 +1384,92 @@ def test_fabric_explains_a_refused_call_in_its_own_words():
         "ShortcutNameValidationError: The shortcut name is invalid. (Shortcut name "
         "cannot contain the following character(s): . %)"
     )
+
+
+def test_files_land_as_one_shortcut_to_their_folder(monkeypatch):
+    # Seen live: Fabric refuses a shortcut whose target is a file ('Shortcut creation
+    # currently is not allowed when the target is file').
+    lake = "https://contosofin.dfs.core.windows.net/finance"
+    entities = {
+        "g-inv": fakes._entity(
+            "g-inv",
+            "azure_datalake_gen2_path",
+            "invoices.csv",
+            f"{lake}/invoices/invoices.csv",
+        ),
+        "g-pay": fakes._entity(
+            "g-pay",
+            "azure_datalake_gen2_path",
+            "invoice_payments.csv",
+            f"{lake}/invoices/invoice_payments.csv",
+        ),
+        "g-budgets": fakes._entity(
+            "g-budgets", "azure_datalake_gen2_path", "budgets", f"{lake}/budgets"
+        ),
+    }
+    entities["g-budgets"]["attributes"]["isFile"] = False
+    session = _session_with(monkeypatch, entities)
+    ops = _plan_ops(session)
+    assert "shortcut|data_map:asset:g-inv" not in ops
+    folder = ops["shortcut|data_map:asset:g-pay"]  # the first file keeps its decisions
+    assert folder["title"].startswith("Shortcut to folder 'invoices'")
+    assert set(folder["source_keys"]) == {
+        "data_map:asset:g-inv",
+        "data_map:asset:g-pay",
+    }
+    assert folder["destination"]["name"] == "invoices"
+    assert next(iter(folder["destination"]["target"].values()))["subpath"] == (
+        "/finance/invoices"
+    )
+    assert any(
+        "cannot create a shortcut to a single file" in w
+        and "invoice_payments.csv, invoices.csv" in w
+        for w in folder["warnings"]
+    )
+    budgets = ops["shortcut|data_map:asset:g-budgets"]
+    assert next(iter(budgets["destination"]["target"].values()))["subpath"] == (
+        "/finance/budgets"
+    )
+
+
+def test_what_counts_as_a_single_file():
+    from sempy_labs.migration._purview_to_fabric._landing import is_storage_file
+
+    def asset(name, is_file=None, kind="azure_datalake_gen2_path"):
+        attributes = {} if is_file is None else {"isFile": is_file}
+        return {
+            "qualified_name": f"https://a.dfs.core.windows.net/c/{name}",
+            "source_type": kind,
+            "payload": {"attributes": attributes},
+        }
+
+    assert is_storage_file(asset("x/invoices.csv"))
+    assert not is_storage_file(asset("x/invoices.csv", is_file=False))
+    assert is_storage_file(asset("x/README", is_file=True))
+    assert not is_storage_file(asset("x/budgets"))
+    assert not is_storage_file(
+        asset("x/{N}.parquet", kind="azure_datalake_gen2_resource_set")
+    )
+
+
+def test_a_file_whose_folder_holds_other_shortcuts_is_blocked_not_widened(monkeypatch):
+    lake = "https://contosofin.dfs.core.windows.net/finance"
+    session = _session_with(
+        monkeypatch,
+        {
+            "g-readme": fakes._entity(
+                "g-readme",
+                "azure_datalake_gen2_path",
+                "readme.txt",
+                f"{lake}/readme.txt",
+            ),
+            "g-budgets": fakes._entity(
+                "g-budgets", "azure_datalake_gen2_path", "budgets", f"{lake}/budgets"
+            ),
+        },
+    )
+    ops = _plan_ops(session)
+    readme = ops["shortcut|data_map:asset:g-readme"]
+    assert readme["status"] == "blocked"
+    assert any("would expose that data twice" in b for b in readme["blockers"])
+    assert "shortcut|data_map:asset:g-budgets" in ops

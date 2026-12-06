@@ -370,6 +370,24 @@ def _path_key(asset: Dict[str, Any]) -> Optional[Tuple[str, ...]]:
     return (parsed[1], *fixed)
 
 
+_FILE_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,10}$")
+
+
+def is_storage_file(asset: Dict[str, Any]) -> bool:
+    """A single file (not a folder or a file pattern): Purview's ``isFile``, else a
+    path whose last segment has a file extension."""
+
+    attributes = (asset.get("payload") or {}).get("attributes") or {}
+    flag = attributes.get("isFile")
+    if isinstance(flag, bool):
+        return flag
+    qualified = str(asset.get("qualified_name") or "")
+    if "{" in qualified or "resource_set" in str(asset.get("source_type") or ""):
+        return False
+    parsed = split_qualified_name(qualified)
+    return bool(parsed and len(parsed[2]) > 1 and _FILE_EXTENSION.search(parsed[2][-1]))
+
+
 def _storage_targets(
     storage: List[Tuple[str, Dict[str, Any]]],
     leaves: List[Tuple[str, Dict[str, Any]]],
@@ -379,7 +397,10 @@ def _storage_targets(
     A folder with an inventoried ``_delta_log`` is a Delta table: one shortcut to the
     table folder (a verified table path) replaces shortcuts to its log, partitions and
     files. Resource sets in one folder share that folder's shortcut, and a path under
-    another proposed target is already exposed by it.
+    another proposed target is already exposed by it. Fabric refuses a shortcut to a
+    single file (seen live: 'Shortcut creation currently is not allowed when the target
+    is file'), so files share one shortcut to their folder; it keeps the first file's
+    operation, so decisions about it still apply.
     """
 
     folders: Dict[Tuple[str, ...], Tuple[str, Dict[str, Any]]] = {}
@@ -402,18 +423,46 @@ def _storage_targets(
         return key
 
     grouped: Dict[Tuple[str, ...], List[Tuple[str, Dict[str, Any]]]] = {}
+    files: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
     for source, asset in leaves:
         key = _path_key(asset)
+        if key is not None and len(key) > 2 and is_storage_file(asset):
+            key = key[:-1]
+            files.setdefault(root_of(key), []).append(asset)
         if key is not None and len(key) > 1:
             grouped.setdefault(root_of(key), []).append((source, asset))
-    targets = set(grouped)
+    folder_of_files = {
+        k for k in grouped if files.get(k) and len(files[k]) == len(grouped[k])
+    }
+    # Only a real target covers what is below it: a folder holding files never
+    # widens over other proposed targets.
+    targets = set(grouped) - folder_of_files
     result = []
     for key in sorted(grouped):
         if any(key[:size] in targets for size in range(2, len(key))):
             continue
-        source, asset = folders.get(key) or min(
-            grouped[key], key=lambda entry: str(entry[1].get("qualified_name"))
-        )
+        in_folder = files.get(key)
+        if in_folder and len(in_folder) == len(grouped[key]):
+            source, asset = min(
+                grouped[key], key=lambda entry: str(entry[1].get("qualified_name"))
+            )
+            asset = {
+                **asset,
+                "_file_folder": True,
+                "_files": sorted(str(f.get("name") or "") for f in in_folder),
+                "_covers": [f["object_key"] for f in in_folder],
+                "_hashes": [
+                    f["payload_hash"] for f in in_folder if f.get("payload_hash")
+                ],
+                # The folder also holds data with shortcuts of its own.
+                "_file_overlap": any(
+                    k != key and k[: len(key)] == key for k in grouped
+                ),
+            }
+        else:
+            source, asset = folders.get(key) or min(
+                grouped[key], key=lambda entry: str(entry[1].get("qualified_name"))
+            )
         if key in delta_roots:
             asset = {**asset, "_delta_root": True}
         result.append((source, asset))
@@ -1468,14 +1517,27 @@ class LandingPlanner:
             "Tables" if verified_table else "Files"
         )
         raw_name = str(asset.get("name") or "shortcut")
+        folder_parts = (
+            split_qualified_name(asset.get("qualified_name")) or ("", "", [])
+        )[2]
+        if asset.get("_file_folder") and len(folder_parts) > 1:
+            raw_name = folder_parts[-2]
         default_name = shortcut_name(raw_name, representation == "Tables")
         name = self.p.decisions.get(op_id, "value") or default_name
         op = self._new_op(
             op_id,
             "create_shortcut",
-            f"Shortcut to '{asset.get('name')}' ({source})",
-            source_keys=[asset["object_key"]],
-            source_hashes=[asset["payload_hash"]] if asset.get("payload_hash") else [],
+            (
+                f"Shortcut to folder '{raw_name}' ({source})"
+                if asset.get("_file_folder")
+                else f"Shortcut to '{asset.get('name')}' ({source})"
+            ),
+            source_keys=list(asset.get("_covers") or [asset["object_key"]]),
+            source_hashes=(
+                list(asset["_hashes"])
+                if asset.get("_file_folder")
+                else [asset["payload_hash"]] if asset.get("payload_hash") else []
+            ),
             source_label=str(asset.get("qualified_name") or asset.get("name")),
             requires="Contributor on the target lakehouse and permission to use the connection",
             editable=True,
@@ -1722,6 +1784,22 @@ class LandingPlanner:
                 f"fixed folder '/{'/'.join(fixed)}', which may also hold other files."
             )
             segments = fixed
+        if asset.get("_file_folder") and len(segments) > 1:
+            names = asset.get("_files") or []
+            segments = segments[:-1]
+            op["warnings"].append(
+                "Fabric cannot create a shortcut to a single file, so this one "
+                f"references the folder '/{'/'.join(segments)}' that holds "
+                f"{', '.join(names[:5])}{' and more' if len(names) > 5 else ''}; "
+                "other files in that folder are visible through it too."
+            )
+        if asset.get("_file_overlap"):
+            return None, (
+                f"Fabric cannot create a shortcut to a single file, and its folder "
+                f"'/{'/'.join(segments)}' also holds data that gets shortcuts of its own, "
+                "so a shortcut to the folder would expose that data twice. Move the "
+                "file into a folder of its own, or land it by hand."
+            )
         if not segments and target_type in ("adlsGen2", "azureBlobStorage", "amazonS3"):
             return None, "A shortcut needs a container or folder, not a whole account."
         subpath = "/" + "/".join(segments)

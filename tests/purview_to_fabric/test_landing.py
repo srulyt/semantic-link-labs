@@ -434,6 +434,8 @@ def test_storage_shortcuts_target_delta_tables_and_folders_once():
     ]
     assert chosen["/delta/orders/"].get("_delta_root") is True
     assert not chosen["/csv/rates/"].get("_delta_root")
+    # A file in the container's root: its folder holds the rest, so it is not widened.
+    assert chosen["/readme.txt"]["_file_overlap"] is True
 
 
 def test_an_existing_shortcut_with_another_target_needs_an_explicit_overwrite():

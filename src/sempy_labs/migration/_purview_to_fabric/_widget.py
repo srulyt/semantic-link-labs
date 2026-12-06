@@ -4318,7 +4318,15 @@ class MigrationController(DestinationsMixin):
             if ask.get("mode") != "run" or c.get("resolved_by"):
                 continue
             by_id = {r["op_id"]: r for r in self.rows}
-            op_ids = ask.get("op_ids") or []
+            # Work that left the plan (for example merged into another operation) is
+            # not counted, unless it was applied.
+            op_ids = [
+                o
+                for o in ask.get("op_ids") or []
+                if o in by_id
+                or (session.state.get("tasks", o) or {}).get("status")
+                == contract.APPLIED
+            ]
             tasks = {o: session.state.get("tasks", o) for o in op_ids}
             if not any(tasks.values()):
                 continue
