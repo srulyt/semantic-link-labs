@@ -628,3 +628,83 @@ def ren_arrives():
     """Ren opens the migration on Home: the plan is not loaded yet."""
 
     return ren_controller(plan=False)
+
+
+# -- Adi decides, Ren runs: Adi cannot write to the Sales workspace -----------------------
+SALES_SHORTCUTS = ("h-customers", "h-orders", "h-products", "h-returns")
+
+
+def adi_cannot_write():
+    """Adi (Viewer on 'Sales') has decided where Sales lands and which connection reads
+    it; its four shortcuts are ready, but only for someone who can write to 'Sales'."""
+
+    fabric = HappyFabric()
+    sales = next(w["id"] for w in fabric.list_workspaces() if w["name"] == "Sales")
+    every = {w["id"]: "write" for w in fabric.list_workspaces()}
+    fabric.roles = {
+        "adi@contoso.com": dict(every, **{sales: "read"}),
+        "ren@contoso.com": dict(every),
+    }
+    fabric.principals[sales] = [
+        {
+            "object_id": "oid-ren",
+            "type": "User",
+            "name": "Ren",
+            "upn": "ren@contoso.com",
+            "role": "Contributor",
+        },
+        {
+            "object_id": "oid-adi",
+            "type": "User",
+            "name": "Adi",
+            "upn": "adi@contoso.com",
+            "role": "Viewer",
+        },
+    ]
+    ctl, widget, fabric = controller(fabric=fabric, plan=False)
+    ctl.handle({"action": "inventory"})
+    ctl.handle({"action": "plan"})
+    row = next(
+        r
+        for r in widget.decide["worklist"]["rows"]
+        if r["type"] == "dest" and r["label"] == "Sales"
+    )
+    rec = row["rec"]
+    ctl.handle(
+        {
+            "action": "dest_set",
+            "gid": row["gid"],
+            "value": {
+                "workspace": {"id": rec["workspace"]["id"], "name": "Sales"},
+                "lakehouse": {"id": rec["lakehouse"]["id"], "name": "lh_sales"},
+            },
+        }
+    )
+    lake = next(
+        k
+        for k, c in fabric.connections.items()
+        if c.get("displayName") == "contososales lake"
+    )
+    plan = ctl.session.decide_many(
+        [(f"shortcut|data_map:asset:{g}", "connection", lake) for g in SALES_SHORTCUTS]
+    )
+    ctl._publish_plan(plan)
+    return ctl, widget, fabric
+
+
+def ren_asked_to_run():
+    """Adi asks Ren to approve and run the Sales shortcuts; Ren opens the migration."""
+
+    adi, widget, fabric = adi_cannot_write()
+    group = widget.tasks["handoff"]["blocked"][0]
+    adi.handle(
+        {
+            "action": "ask",
+            "mode": "run",
+            "run_ws": group["workspace_id"],
+            "person": "Ren (ren@contoso.com)",
+            "note": "You can write to Sales; please run these.",
+            "label": f"{group['count']} operations in Sales",
+        }
+    )
+    return controller(store=adi.session.store, fabric=fabric, actor="ren@contoso.com")

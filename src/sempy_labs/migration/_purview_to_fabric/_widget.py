@@ -200,6 +200,8 @@ _GLANCE_CSS = """
 .slls-p2f .gl-askband.mine .slls-p2f-muted { color:var(--ui-text); }
 .slls-p2f .gl-askband.mine { background:var(--ui-accent-soft); border-color:var(--ui-accent); }
 .slls-p2f .gl-askband .tx { flex:1; min-width:0; } .slls-p2f .gl-asknote { margin:6px 0 0; padding:4px 10px; border-left:3px solid var(--ui-border-strong); color:var(--ui-text); font-style:italic; }
+.slls-p2f .gl-runblock { display:flex; gap:12px; align-items:center; padding:10px 12px; border:1px solid var(--ui-border); border-radius:8px; margin-top:8px; }
+.slls-p2f .gl-runblock > .tx { flex:1; min-width:0; } .slls-p2f .gl-runblock .gl-askband { margin:0; flex:1; }
 .slls-p2f .gl-askmodal { width:min(560px, 92vw); margin:12vh auto 0; background:var(--ui-bg-solid, var(--ui-bg)); border-radius:12px; box-shadow:var(--ui-shadow-lg); }
 .slls-p2f .gl-askmodal .gl-askform { margin:0; }
 .slls-p2f .gl-askform { margin-top:12px; padding:12px; border:1px solid var(--ui-border); border-radius:8px; background:var(--ui-bg); display:grid; gap:10px; }
@@ -986,7 +988,7 @@ function render({ model, el }) {
             box.innerHTML = `<div data-testid="home-loading">${card(I.history, "Loading the saved plan\u2026", K.skeleton(4))}</div>`;
             return;
         }
-        const askLinesOf = (ak) => (ak.for_me ? `<div class="gl-homeask" data-testid="home-asked">${I.users}<span><b>${esc(num(ak.for_me))} decision${ak.for_me === 1 ? " was" : "s were"} assigned to you</b> by ${esc((ak.from || []).join(", ") || "a colleague")}.</span><button class="slls-p2f-btn primary" data-home-go="decide" data-ask-open>Open them</button></div>` : "")
+        const askLinesOf = (ak) => (ak.run_for_me ? `<div class="gl-homeask" data-testid="home-run-asked">${I.play}<span><b>${esc(num(ak.run_for_me))} operation${ak.run_for_me === 1 ? " is" : "s are"} ready for you to approve and run</b> (asked by ${esc((ak.run_from || []).join(", ") || "a colleague")}).</span><button class="slls-p2f-btn primary" data-home-go="execute">Open Run</button></div>` : "") + (ak.for_me ? `<div class="gl-homeask" data-testid="home-asked">${I.users}<span><b>${esc(num(ak.for_me))} decision${ak.for_me === 1 ? " was" : "s were"} assigned to you</b> by ${esc((ak.from || []).join(", ") || "a colleague")}.</span><button class="slls-p2f-btn primary" data-home-go="decide" data-ask-open>Open them</button></div>` : "")
             + (ak.answered || []).map((a) => `<div class="gl-homeask" data-testid="home-answered">${ava(a.answer.by, "sm")}<span>${esc(answerText(a))} <span class="slls-p2f-muted">\u00b7 ${esc(ago(a.answer.at))}</span></span></div>`).join("")
             + (ak.waiting || []).map((a) => `<div class="gl-homeask">${ava(a.to, "sm")}<span>Waiting on ${esc(a.to)}: \u201c${esc(a.label || "a decision")}\u201d <span class="slls-p2f-muted">\u00b7 asked ${esc(ago(a.at))}</span></span></div>`).join("");
         if (ok && h.partial) {
@@ -1032,7 +1034,7 @@ function render({ model, el }) {
     function homeTour(h) {
         if (s.toured) return;
         s.toured = true;
-        if (!((h.asks || {}).for_me)) startTour(false);
+        if (!((h.asks || {}).for_me) && !((h.asks || {}).run_for_me)) startTour(false);
     }
     // ---------------------------------------------------------------- Explore: drill down by source and account
     function exploreHtml() {
@@ -1207,7 +1209,7 @@ function render({ model, el }) {
             ${sec("Decide or edit", opControls(op) + landingControls(op))}
             ${sec("Agent suggestions", sugg)}
             ${sec("Review status", review)}
-            ${sec("Ask someone", `<button class="slls-p2f-btn" data-ask-op="${esc(op.op_id)}" data-testid="detail-ask">${I.users}<span>${op.status === "needs_decision" ? "Ask someone\u2026" : "Ask someone to review\u2026"}</span></button>`)}
+            ${sec("Ask someone", `<button class="slls-p2f-btn" data-ask-op="${esc(op.op_id)}" data-testid="detail-ask">${I.users}<span>${op.status === "needs_decision" ? "Ask someone\u2026" : "Ask someone to review\u2026"}</span></button>${op.run_blocked && op.run_blocked.ready && op.status === "blocked" ? ` <button class="slls-p2f-btn" data-ask-run-op="${esc(op.op_id)}" data-testid="detail-ask-run">${I.play}<span>Ask someone to run\u2026</span></button>` : ""}`)}
             ${sec("Organize", `<div class="slls-p2f-row"><input class="slls-p2f-input" data-detail-wave placeholder="Wave" aria-label="Wave" value="${esc(op.wave || "")}"><button class="slls-p2f-btn" data-detail-set="wave" ${busyAttr()}>Set wave</button></div><div class="slls-p2f-row" style="margin-top:6px"><select class="slls-p2f-input" data-detail-level aria-label="Priority">${option("", "No priority", op.priority || "")}${["critical", "high", "medium", "low"].map((l) => option(l, l, op.priority || "")).join("")}</select><button class="slls-p2f-btn" data-detail-set="priority" ${busyAttr()}>Set priority</button></div><div class="slls-p2f-row" style="margin-top:6px"><input class="slls-p2f-input" data-detail-assignee list="slls-p2f-people" placeholder="Assignee: name or email" aria-label="Assignee" value="${esc(op.assigned_actor || "")}"><button class="slls-p2f-btn" data-detail-assign="${esc(op.op_id)}" ${busyAttr()}>Assign</button></div>`)}
             ${sec("Source objects", objs)}${sec("Waits for", deps)}${sec("History", hist || '<div class="slls-p2f-muted">No decisions yet.</div>')}
             <div class="slls-p2f-dsec"><h4>Comments</h4>${commentsBlock(Object.assign({}, op, { comments: d.comments, comments_total: (d.comments || []).length }))}</div></aside>`;
@@ -1405,8 +1407,9 @@ function render({ model, el }) {
     };
     const initials = (name) => (String(name || "").split(" (")[0].replace(/^([^\s@]+)@\S+$/, "$1").replace(/[@._-]/g, " ").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("") || "?").toUpperCase();
     const ava = (name, cls) => `<span class="gl-ava ${cls || ""}" aria-hidden="true">${esc(initials(name))}</span>`;
-    const ASK_DONE = { confirmed: "confirmed", decided: "decided", withdrawn: "withdrew" };
-    const answerText = (a) => `${a.answer.by} ${ASK_DONE[a.answer.action] || a.answer.action} \u201c${a.label || "a decision"}\u201d${a.answer.value_label ? ` \u2192 ${a.answer.value_label}` : ""}`;
+    const ASK_DONE = { confirmed: "confirmed", decided: "decided", withdrawn: "withdrew", ran: "ran" };
+    const answerText = (a) => a.answer.action === "ran" ? `${a.answer.by} ran ${a.label || "the operations"}: ${a.answer.value_label || "done"}`
+        : `${a.answer.by} ${ASK_DONE[a.answer.action] || a.answer.action} \u201c${a.label || "a decision"}\u201d${a.answer.value_label ? ` \u2192 ${a.answer.value_label}` : ""}`;
     function destLabel(v) {
         const part = (x) => x ? (x.name || (x.new || {}).name || "") : "";
         return [part((v || {}).workspace), part((v || {}).lakehouse)].filter(Boolean).join(" \u203a ");
@@ -1472,15 +1475,16 @@ function render({ model, el }) {
         const people = (model.get("tasks") || {}).people || [];
         const choice = target.choice;
         const mode = !target.decide || (a.mode === "review" && choice) ? "review" : "decide";
-        const pnote = (p) => p.type === "Group" ? "group" : p.type && p.type !== "User" ? String(p.type).toLowerCase() : !p.can_update_state ? `${p.role || "no role"}: can read, cannot save` : p.role || "";
+        const writes = (p) => target.writers == null ? "" : target.writers.includes(p.value) ? ` \u00b7 can write on ${target.ws}` : ` \u00b7 no write on ${target.ws}`;
+        const pnote = (p) => (p.type === "Group" ? "group" : p.type && p.type !== "User" ? String(p.type).toLowerCase() : !p.can_update_state ? `${p.role || "no role"}: can read, cannot save` : p.role || "") + writes(p);
         const n = target.n || 0;
-        const modes = target.decide ? `<div class="gl-seg" role="radiogroup" aria-label="What to ask"><button role="radio" aria-checked="${mode === "decide"}" class="${mode === "decide" ? "on" : ""}" data-ask-mode="decide">Decide it</button><button role="radio" aria-checked="${mode === "review"}" class="${mode === "review" ? "on" : ""}" data-ask-mode="review" ${choice ? "" : 'disabled title="Choose an answer on the card first"'}>Review my choice</button></div>`
+        const modes = target.run ? `<div class="slls-p2f-muted" data-testid="ask-run-mode">They approve and run ${esc(num(n))} operation(s) under their own identity${target.ws ? `, in ${esc(target.ws)}` : ""}.${target.writers && target.writers.length ? ` Can write there: ${esc(target.writers.slice(0, 4).join(", "))}.` : ""}</div>` : target.decide ? `<div class="gl-seg" role="radiogroup" aria-label="What to ask"><button role="radio" aria-checked="${mode === "decide"}" class="${mode === "decide" ? "on" : ""}" data-ask-mode="decide">Decide it</button><button role="radio" aria-checked="${mode === "review"}" class="${mode === "review" ? "on" : ""}" data-ask-mode="review" ${choice ? "" : 'disabled title="Choose an answer on the card first"'}>Review my choice</button></div>`
             : `<div class="slls-p2f-muted">Already decided, so they are asked to review it.</div>`;
         return `<div class="gl-askform" data-testid="wl-ask-form" role="group" aria-label="Ask someone about this decision">
             <div class="gl-askform-h">${I.users}<b>${esc(target.title || "Ask someone about this decision")}</b></div>
             <label class="gl-field"><span>Who</span><input class="slls-p2f-input" data-ask-field="person" list="slls-p2f-ask-people" placeholder="A name or email from the migration workspace" aria-label="Who to ask" autocomplete="off" value="${esc(a.person || "")}"></label><datalist id="slls-p2f-ask-people">${people.map((p) => `<option value="${esc(p.value)}" label="${esc(pnote(p))}">`).join("")}</datalist>
             ${modes}
-            ${mode === "review" && choice ? `<div class="gl-askchoice" data-testid="wl-ask-choice">${target.decide ? "Your choice" : "Decided"}: <b>${esc(choice.label)}</b></div>` : ""}
+            ${mode === "review" && choice && !target.run ? `<div class="gl-askchoice" data-testid="wl-ask-choice">${target.decide ? "Your choice" : "Decided"}: <b>${esc(choice.label)}</b></div>` : ""}
             <label class="gl-field"><span>Note (optional)</span><textarea class="slls-p2f-input" data-ask-field="note" rows="2" placeholder="For example: please confirm the Supply Chain lakehouse with your team" aria-label="Note">${esc(a.note || "")}</textarea></label>
             <div class="slls-p2f-muted">${n ? `Its ${esc(num(n))} operation(s) are assigned to them. ` : ""}Their answer is recorded under their name. Asking grants no access and is no approval.${(model.get("tasks") || {}).people_problem ? ` ${esc(model.get("tasks").people_problem)}` : ""}</div>
             <div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-ask-send ${busyAttr()}>Send</button><button class="slls-p2f-btn" data-ask-cancel>Cancel</button></div></div>`;
@@ -1798,7 +1802,7 @@ function render({ model, el }) {
     function wlAdvance() { s.wlConfirm = null; s.wlExcl = false; }
     function drawDecide() {
         drawDecideMain();
-        if (s.askTarget) pane("decide").insertAdjacentHTML("beforeend", askModalHtml());
+        if (s.askTarget && s.tab !== "execute") pane("decide").insertAdjacentHTML("beforeend", askModalHtml());
     }
     function drawDecideMain() {
         const box = pane("decide");
@@ -1841,7 +1845,7 @@ function render({ model, el }) {
         const readyRows = viewRows("ready").map((o) => `<tr><td>${objLine(o)}<div class="slls-p2f-muted">${esc(KIND_LABEL[o.kind] || label(o.kind))}</div></td><td>${esc(o.destination_label)}</td><td><span class="slls-p2f-muted">${esc(fmt(o.before))}</span> \u2192 ${esc(fmt(o.after))}</td><td>${esc(o.requires || "No write")}</td><td>${o.wave ? esc(o.wave) : '<span class="slls-p2f-muted">&ndash;</span>'}</td><td>${approvalPill(o)}</td></tr>`);
         const progress = approved + done ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * done / (approved + done))}%"></div></div><div class="slls-p2f-progress-label">${esc(num(done))} applied, ${esc(num(approved))} approved and waiting${running ? " \u2013 running" : ""}</div></div>` : "";
         const cards = [["Ready to approve", ready], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Changed in Fabric", st.drifted || 0], ["Need attention", st.attention || 0]];
-        box.innerHTML = card(I.play, "Review, approve and execute",
+        box.innerHTML = handoffHtml() + (s.askTarget && s.tab === "execute" ? askModalHtml() : "") + card(I.play, "Review, approve and execute",
             `<p class="slls-p2f-hint">Only operations you approve run, in dependency order. Any later change to an operation's source, destination or plan entry voids its approval. Permission denials leave work pending without trying another identity, and unconfirmed writes are checked in Fabric before any retry.</p>` +
             (earlier ? banner("", I.info, `${esc(num(earlier))} operation(s) were approved in an earlier session. A saved approval authorizes nothing by itself: review them and approve again in this session.`) : "") +
             `<div class="slls-p2f-cards">${cards.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(num(v))}</div></div>`).join("")}</div>` + progress +
@@ -1853,6 +1857,27 @@ function render({ model, el }) {
                 pager("ready", true, "Search ready operations") + table(["Operation", "Destination", "Before \u2192 after", "Requires", "Wave", "Approval"], readyRows, "No ready operations match the search.")) : "") +
             card(I.history, "Outcomes", (st.outcomes ? pager("outcomes", true, "Search outcomes") : "") + table(["Operation", "Outcome", "Detail", "Actor", "When"], outcomes, "Nothing has been executed yet.")) +
             landingReadinessCard();
+    }
+    // Work handed to someone who can run it (FR-30, FR-44): what was asked of this person,
+    // and what this person cannot run, by workspace, with who can.
+    function handoffHtml() {
+        const hf = (model.get("tasks") || {}).handoff || {};
+        const mine = (hf.for_me || []).map((a) => {
+            const todo = a.ready - a.approved;
+            const approveBtn = a.ready ? `<button class="slls-p2f-btn primary" data-ask-approve="${esc(a.id)}" data-digest="${esc(a.digest)}" ${todo > 0 ? busyAttr() : "disabled"}>${I.check}<span>${todo > 0 ? `Approve these ${esc(num(a.ready))}` : `${esc(num(a.approved))} approved`}</span></button>` : "";
+            const note = a.note ? `<blockquote class="gl-asknote">${esc(a.note)}</blockquote>` : "";
+            const notReady = a.total - a.ready - a.applied;
+            return `<div class="gl-askband mine" data-testid="run-asked">${ava(a.by)}<div class="tx"><div><b>${esc(a.by)} asked you to approve and run ${a.label ? esc(a.label) : `${esc(num(a.total))} operation${a.total === 1 ? "" : "s"}`}</b> <span class="slls-p2f-muted">\u00b7 ${esc(ago(a.at))}</span></div>${note}<div class="slls-p2f-muted">${esc(num(a.ready))} ready for you${a.approved ? `, ${esc(num(a.approved))} approved` : ""}${a.applied ? `, ${esc(num(a.applied))} applied` : ""}${notReady > 0 ? `, ${esc(num(notReady))} not ready for you (see their details)` : ""}. Your approval is your own; Execute approved runs them.</div></div>${approveBtn}</div>`;
+        }).join("");
+        const groups = (hf.blocked || []).map((g) => {
+            const kinds = Object.entries(g.kinds || {}).map(([k, n]) => `${num(n)} ${(KIND_LABEL[k] || label(k)).toLowerCase()}`).join(", ");
+            const writers = g.writers == null ? "" : g.writers.length ? `Can write there: ${g.writers.slice(0, 4).join(", ")}${g.writers.length > 4 ? ` and ${num(g.writers.length - 4)} more` : ""}.` : "Nobody listed on it can write there.";
+            const ask = g.request ? `<div class="gl-askband" data-testid="run-waiting">${ava(g.request.to)}<div class="tx"><b>Waiting on ${esc(g.request.to)} to run</b> <span class="slls-p2f-muted">\u00b7 asked ${esc(ago(g.request.at))}</span>${g.request.note ? `<blockquote class="gl-asknote">${esc(g.request.note)}</blockquote>` : ""}</div>${g.request.by_me ? `<button class="slls-p2f-link" data-ask-withdraw="${esc(g.request.id)}" ${busyAttr()}>Withdraw</button>` : ""}</div>`
+                : `<button class="slls-p2f-btn primary" data-ask-run="${esc(g.workspace_id)}" data-ws="${esc(g.workspace)}" data-n="${esc(g.count)}" data-testid="run-ask">${I.users}<span>Ask someone\u2026</span></button>`;
+            return `<div class="gl-runblock" data-testid="run-blocked"><div class="tx"><b>${esc(num(g.count))} operation${g.count === 1 ? "" : "s"} need someone with write on ${esc(g.workspace)}</b><div class="slls-p2f-muted">You have ${esc(g.role)} there. ${esc(kinds)}. ${esc(writers)}</div></div>${ask}</div>`;
+        }).join("");
+        return (mine ? `<div data-testid="run-for-me">${card(I.users, "Asked of you", mine)}</div>` : "")
+            + (groups ? card(I.alert, "Needs someone who can write there", `<p class="slls-p2f-hint">These are ready but your identity cannot write to their workspace, so they are not in what you approve. Ask someone who can to approve and run them under their own identity.</p>${groups}`) : "");
     }
     function landingReadinessCard() {
         const landing = model.get("landing") || {};
@@ -2059,7 +2084,7 @@ function render({ model, el }) {
             `<span class="slls-p2f-muted">Undo plan revision ${esc(u.revision)}</span>`) : "";
         const timeline = (h.timeline || []).map((x) => `<tr><td>${esc(x.at)}</td><td>${esc(label(x.what))}</td><td>${esc(x.actor)}</td><td>${esc(x.detail)}</td></tr>`);
         const snaps = (model.get("snapshots") || []).map((x) => `<tr><td class="slls-p2f-mono">${esc(x.snapshot_id)}</td><td>${esc(x.started_at)}</td><td>${pill(label(x.status), x.status === "complete" ? "good" : "warn")}</td><td>${esc(x.actor)}</td><td class="num">${esc(x.objects)}</td></tr>`);
-        const asks = (h.asks || []).map((a) => `<tr><td>${esc(a.label || "")}</td><td>${esc(a.by)} \u2192 ${esc(a.to)}<div class="slls-p2f-muted">${esc(a.mode === "review" ? `review: ${a.value_label || ""}` : "decide")}</div></td><td>${a.answer ? `${esc(a.answer.by)} ${esc(ASK_DONE[a.answer.action] || a.answer.action)}${a.answer.value_label ? `: ${esc(a.answer.value_label)}` : ""}<div class="slls-p2f-muted">${esc(a.answer.at)}</div>` : pill("waiting", "warn")}</td><td>${esc(a.at)}</td></tr>`);
+        const asks = (h.asks || []).map((a) => `<tr><td>${esc(a.label || "")}</td><td>${esc(a.by)} \u2192 ${esc(a.to)}<div class="slls-p2f-muted">${esc(a.mode === "review" ? `review: ${a.value_label || ""}` : a.mode === "run" ? "approve and run" : "decide")}</div></td><td>${a.answer ? `${esc(a.answer.by)} ${esc(ASK_DONE[a.answer.action] || a.answer.action)}${a.answer.value_label ? `: ${esc(a.answer.value_label)}` : ""}<div class="slls-p2f-muted">${esc(a.answer.at)}</div>` : pill("waiting", "warn")}</td><td>${esc(a.at)}</td></tr>`);
         const asksCard = asks.length ? `<div data-testid="history-asks">${card(I.users, "Requests to decide or review", `<p class="slls-p2f-hint">Who asked whom to make a decision, and who answered it. Answers are recorded under the person's own name.</p>` + table(["Decision", "Asked", "Answer", "Asked at"], asks, ""))}</div>` : "";
         box.innerHTML = asksCard + reassessCard + opsCard + undoCard +
             card(I.history, "Timeline", table(["When", "What", "Actor", "Detail"], timeline, "No activity yet.")) +
@@ -2451,7 +2476,23 @@ function render({ model, el }) {
             if (i) i.focus();
             return;
         }
-        if (event.target.closest("[data-ask-cancel]") || event.target.matches("[data-ask-scrim]")) { s.askFor = null; s.ask = null; s.askTarget = null; drawDecide(); return; }
+        if (event.target.closest("[data-ask-cancel]") || event.target.matches("[data-ask-scrim]")) { s.askFor = null; s.ask = null; s.askTarget = null; draw(); return; }
+        const askRun = event.target.closest("[data-ask-run],[data-ask-run-op]");
+        if (askRun) {
+            const d = askRun.dataset;
+            const op = d.askRunOp ? ((model.get("detail") || {}).operation || {}) : null;
+            const ws = op ? (op.run_blocked || {}).workspace_name : d.ws;
+            const wsId = op ? (op.run_blocked || {}).workspace_id : d.askRun;
+            const g = ((model.get("tasks") || {}).handoff || {}).blocked || [];
+            const grp = g.find((x) => x.workspace_id === wsId) || {};
+            s.askFor = null; s.ask = { mode: "run" };
+            s.askTarget = { run: true, run_ws: wsId, op_id: op ? op.op_id : null, ws, writers: grp.writers == null ? null : grp.writers, n: op ? 1 : Number(d.n || 0), decide: false,
+                label: op ? (op.title || "An operation") : `${num(Number(d.n || 0))} operation(s) in ${ws}`, title: op ? `Ask someone to run \u201c${op.title || "this operation"}\u201d` : `Ask someone to approve and run the work in ${ws}` };
+            draw(); const i = root.querySelector('[data-ask-field="person"]'); if (i) i.focus();
+            return;
+        }
+        const askApprove = event.target.closest("[data-ask-approve]");
+        if (askApprove) { dispatch("ask_approve", { ask_id: askApprove.dataset.askApprove, digest: askApprove.dataset.digest }); return; }
         const askDest = event.target.closest("[data-ask-dest]");
         if (askDest) {
             const d = askDest.dataset;
@@ -2470,20 +2511,20 @@ function render({ model, el }) {
             return;
         }
         const askMode = event.target.closest("[data-ask-mode]");
-        if (askMode) { s.ask = Object.assign(s.ask || {}, { mode: askMode.dataset.askMode }); drawDecide(); return; }
+        if (askMode) { s.ask = Object.assign(s.ask || {}, { mode: askMode.dataset.askMode }); draw(); return; }
         if (event.target.closest("[data-ask-send]")) {
             const a = s.ask || {};
             const cur = wlCurrent().row;
             const tg = s.askTarget || (cur ? cardAskTarget(cur) : null);
             if (!tg) return;
             if (!String(a.person || "").trim()) { K.toast("Choose who to ask."); return; }
-            const review = a.mode === "review" || !tg.decide;
+            const review = !tg.run && (a.mode === "review" || !tg.decide);
             const choice = review ? tg.choice : null;
             if (review && !choice) { K.toast("Choose your answer on the card first."); return; }
-            dispatch("ask", Object.assign({ person: String(a.person).trim(), note: String(a.note || "").trim(), mode: review ? "review" : "decide", label: tg.label, value: choice ? choice.value : null, value_label: choice ? choice.label : null },
-                tg.gid ? { gid: tg.gid } : tg.op_id ? { op_id: tg.op_id } : { row: tg.row }));
+            dispatch("ask", Object.assign({ person: String(a.person).trim(), note: String(a.note || "").trim(), mode: tg.run ? "run" : review ? "review" : "decide", label: tg.label, value: choice ? choice.value : null, value_label: choice ? choice.label : null },
+                tg.run ? (tg.op_id ? { op_id: tg.op_id } : { run_ws: tg.run_ws }) : tg.gid ? { gid: tg.gid } : tg.op_id ? { op_id: tg.op_id } : { row: tg.row }));
             s.askFor = null; s.ask = null; s.askTarget = null;
-            drawDecide();
+            draw();
             return;
         }
         const askWithdraw = event.target.closest("[data-ask-withdraw]");
@@ -3155,6 +3196,7 @@ _OP_FIELDS = (
     "reverses",
     "note",
     "actor_permission",
+    "run_blocked",
     "checklist",
     "inputs",
     "disclosures",
@@ -3988,7 +4030,28 @@ class MigrationController(DestinationsMixin):
             self._status("Choose who to ask.", "error")
             return
         ops = (getattr(self, "_wl_ops", None) or {}).get(row_id)
-        if data.get("gid"):
+        if data.get("mode") == "run":
+            # Approve and run: work this person cannot run (no write on its workspace).
+            ws = str(data.get("run_ws") or "")
+            wanted = {str(data["op_id"])} if data.get("op_id") else None
+            ops = [
+                r["op_id"]
+                for r in self._run_blocked_rows()
+                if (
+                    wanted is None
+                    and (r["run_blocked"] or {}).get("workspace_id") == ws
+                )
+                or (wanted is not None and r["op_id"] in wanted)
+            ] or None
+            row_id = f"run.{data['op_id']}" if wanted else f"run.{ws}"
+            if ops is None:
+                self._publish_plan()
+                self._status(
+                    "Nothing here is waiting for someone who can run it any more.",
+                    "error",
+                )
+                return
+        elif data.get("gid"):
             # A destination already chosen: its operations, reviewed after the fact.
             gid = str(data["gid"])
             group = next((g for g in self._dest_groups() if g["gid"] == gid), None)
@@ -4007,7 +4070,7 @@ class MigrationController(DestinationsMixin):
                 "error",
             )
             return
-        mode = "review" if data.get("mode") == "review" else "decide"
+        mode = data.get("mode") if data.get("mode") in ("review", "run") else "decide"
         value = data.get("value") if mode == "review" else None
         if mode == "review" and value is None:
             self._status(
@@ -4050,12 +4113,181 @@ class MigrationController(DestinationsMixin):
                 "that person connects."
             )
         self._status(
-            f"Asked {who} to {'review your choice' if mode == 'review' else 'decide'}"
+            f"Asked {who} to "
+            + {
+                "review": "review your choice",
+                "run": "approve and run them under their own identity",
+            }.get(mode, "decide")
             + (f" ({len(ops)} operation(s) assigned to them)" if ops else "")
             + ". It grants no access and is no approval."
             + note,
             "success",
         )
+
+    def _run_blocked_rows(self) -> List[Dict[str, Any]]:
+        """Ready work this person cannot run: no write role on its workspace."""
+
+        return [
+            r
+            for r in self.rows
+            if (r.get("run_blocked") or {}).get("ready")
+            and r.get("status") == "blocked"
+        ]
+
+    def _writers(self, workspace_id: str) -> Optional[List[str]]:
+        """Who can write to a workspace (its role assignments), when they can be listed."""
+
+        cache = self.__dict__.setdefault("_writers_cache", {})
+        if workspace_id not in cache:
+            try:
+                rows = self.session.fabric.list_workspace_principals(workspace_id)
+                cache[workspace_id] = [
+                    principal_label(dict(p, tenant_id=None))
+                    for p in rows
+                    if p.get("role") in ("Admin", "Member", "Contributor")
+                ]
+            except Exception:
+                cache[workspace_id] = None
+        return cache[workspace_id]
+
+    def _handoff(self) -> Dict[str, Any]:
+        """Work handed to someone who can run it: what this person cannot run (by
+        workspace, with who can and any open request), and what others asked this
+        person to approve and run."""
+
+        from sempy_labs.migration._purview_to_fabric._proposals import asks
+
+        session = self.session
+        if session is None or session.state is None or self._ctx is None:
+            return {}
+        me = session._actor_identity()
+        records = [
+            c for c in asks(session.state) if (c.get("ask") or {}).get("mode") == "run"
+        ]
+        open_runs = [c for c in records if not c.get("resolved_by")]
+        groups: Dict[str, Dict[str, Any]] = {}
+        for row in self._run_blocked_rows():
+            rb = row["run_blocked"]
+            g = groups.setdefault(
+                rb["workspace_id"],
+                {
+                    "workspace_id": rb["workspace_id"],
+                    "workspace": rb["workspace_name"],
+                    "role": rb["role"],
+                    "count": 0,
+                    "kinds": {},
+                },
+            )
+            g["count"] += 1
+            g["kinds"][row["kind"]] = g["kinds"].get(row["kind"], 0) + 1
+        for ws, g in groups.items():
+            request = next(
+                (
+                    c
+                    for c in open_runs
+                    if str(c.get("subject") or "").endswith(f"|run.{ws}")
+                ),
+                None,
+            )
+            g["request"] = self._ask_view(request, me) if request else None
+            g["writers"] = self._writers(ws)
+        by_id = {r["op_id"]: r for r in self.rows}
+        for_me = []
+        for c in open_runs:
+            view = self._ask_view(c, me)
+            if not view["mine"]:
+                continue
+            op_ids = (c.get("ask") or {}).get("op_ids") or []
+            rows = [by_id[o] for o in op_ids if o in by_id]
+            ready = [r for r in rows if is_ready(r)]
+            for_me.append(
+                dict(
+                    view,
+                    total=len(op_ids),
+                    ready=len(ready),
+                    approved=sum(1 for r in rows if r.get("approval") == "approved"),
+                    applied=sum(1 for r in rows if r.get("outcome") == "applied"),
+                    digest=selection_digest(ready),
+                    titles=[r.get("title") for r in rows[:5]],
+                )
+            )
+        return {
+            "blocked": sorted(groups.values(), key=lambda g: -g["count"]),
+            "for_me": for_me,
+        }
+
+    def _publish_handoff(self) -> None:
+        tasks = dict(getattr(self.widget, "tasks", None) or {})
+        tasks["handoff"] = self._handoff()
+        self.widget.tasks = tasks
+
+    def ask_approve(self, data: Dict[str, Any]) -> None:
+        """Approve, as this person, the asked operations that are ready for them
+        (only what was shown: AC-11)."""
+
+        from sempy_labs.migration._purview_to_fabric._proposals import asks
+
+        session = self._require_session()
+        record = next(
+            (
+                c
+                for c in asks(session.state)
+                if c["comment_id"] == str(data.get("ask_id") or "")
+            ),
+            None,
+        )
+        if record is None:
+            self._status("That request no longer exists.", "error")
+            return
+        wanted = set((record.get("ask") or {}).get("op_ids") or [])
+        rows = [r for r in self.rows if r["op_id"] in wanted and is_ready(r)]
+        fingerprints = self._shown_fingerprints(rows, data.get("digest"))
+        if fingerprints is None or not rows:
+            self._publish_plan()
+            self._status(self._CHANGED_SINCE_SHOWN, "error")
+            return
+        approval = session.approve(fingerprints=fingerprints)
+        self._publish_plan()
+        self._status(
+            f"Approved {len(approval['operations'])} operation(s) as "
+            f"{approval['actor']}. Run them from here; nothing has been changed yet.",
+            "success",
+        )
+
+    def _answer_runs(self) -> None:
+        """A request to run is answered once every asked operation was run, with the
+        outcomes (whoever ran them)."""
+
+        from sempy_labs.migration._purview_to_fabric._proposals import (
+            asks,
+            resolve_ask,
+        )
+
+        session = self.session
+        answered = False
+        for c in asks(session.state):
+            ask = c.get("ask") or {}
+            if ask.get("mode") != "run" or c.get("resolved_by"):
+                continue
+            tasks = [session.state.get("tasks", o) for o in ask.get("op_ids") or []]
+            if not tasks or any(t is None for t in tasks):
+                continue
+            outcomes: Dict[str, int] = {}
+            for t in tasks:
+                outcomes[t.get("status") or "pending"] = (
+                    outcomes.get(t.get("status") or "pending", 0) + 1
+                )
+            if outcomes.get("pending"):
+                continue
+            text = ", ".join(
+                f"{n:,} {label}"
+                for label, n in sorted(outcomes.items(), key=lambda kv: -kv[1])
+            )
+            resolve_ask(session, c["comment_id"], "ran", text, outcomes=outcomes)
+            answered = True
+        if answered:
+            self._annotate()
+            self._publish_asks()
 
     def ask_answer(self, data: Dict[str, Any]) -> None:
         """Confirm a choice that is already recorded (or applied): the request is
@@ -4088,6 +4320,8 @@ class MigrationController(DestinationsMixin):
 
         ask_id = (data or {}).get("ask_id")
         status = getattr(self.widget, "status", None) or {}
+        if (data or {}).get("action") not in ("dest_set", "bulk", "concept_defer"):
+            return
         if not ask_id or (status is not before and status.get("kind") == "error"):
             return
         from sempy_labs.migration._purview_to_fabric._proposals import resolve_ask
@@ -4884,9 +5118,12 @@ class MigrationController(DestinationsMixin):
             return {}
         me = session._actor_identity()
         views = [self._ask_view(c, me) for c in proposals.asks(session.state)]
-        for_me = [v for v in views if v["open"] and v["mine"]]
+        runs = [v for v in views if v["open"] and v["mine"] and v["mode"] == "run"]
+        for_me = [v for v in views if v["open"] and v["mine"] and v["mode"] != "run"]
         answered = self._answered_asks(me)
         return {
+            "run_for_me": sum(v["ops"] for v in runs),
+            "run_from": sorted({v["by"] for v in runs})[:3],
             "for_me": len(for_me),
             "from": sorted({v["by"] for v in for_me})[:3],
             "waiting": [
@@ -5299,6 +5536,7 @@ class MigrationController(DestinationsMixin):
             "concept_defer": self.concept_defer,
             "ask": self.ask,
             "ask_answer": self.ask_answer,
+            "ask_approve": self.ask_approve,
             "ask_withdraw": self.ask_withdraw,
         }
         handler = handlers.get(action)
@@ -5729,6 +5967,7 @@ class MigrationController(DestinationsMixin):
         self.widget.operations = operation_summary(session.state)
         self.widget.events = _event_rows(session.state)
         self._publish_history()
+        self._publish_handoff()
 
     def _publish_history(self) -> None:
         session = self.session
@@ -5754,11 +5993,12 @@ class MigrationController(DestinationsMixin):
         ]
 
     def _publish_asks(self) -> None:
-        """Requests changed (here or in another session): the Worklist, Home and the
-        History list of requests; nothing is planned."""
+        """Requests changed (here or in another session): the Worklist, Home, Run and
+        the History list of requests; nothing is planned."""
 
         self._publish_view("groups")
         self._publish_home()
+        self._publish_handoff()
         if self.widget.history:
             self.widget.history = dict(self.widget.history, asks=self._history_asks())
         self._publish_view("history")
@@ -6101,6 +6341,8 @@ class MigrationController(DestinationsMixin):
         running = bool(summary.get("remaining")) and summary.get("stopped") is None
         self.widget.execution = dict(counts, running=running)
         self._publish_plan()
+        if not running:
+            self._answer_runs()
         if summary.get("stopped") == "persistence_failure":
             self._status(
                 summary.get("message") or "The migration state could not be saved.",

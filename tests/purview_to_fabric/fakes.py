@@ -156,6 +156,8 @@ class FakeFabric(FabricAdapter):
         self._actor = actor
         # The actor's Entra object ID; by default derived from the actor's name.
         self.object_id = None
+        # {actor: {workspace_id: "write" | "read"}}; None: roles are unknown.
+        self.roles = None
         # Workspace role assignments, as workspace_principal() rows.
         self.principals = {
             WORKSPACE_ID: [
@@ -312,6 +314,11 @@ class FakeFabric(FabricAdapter):
             "object_id": self.object_id or f"oid-{str(self._actor).split('@')[0]}",
             "name": self._actor,
         }
+
+    def workspace_roles(self):
+        if self.roles is None:
+            return None
+        return dict(self.roles.get(self._actor) or {})
 
     def list_workspace_principals(self, workspace_id):
         self._maybe_fail("list_workspace_principals")

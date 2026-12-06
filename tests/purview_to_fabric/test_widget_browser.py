@@ -85,3 +85,17 @@ def test_home_loads_what_was_asked_before_the_plan_in_the_real_widget():
         "ask_home.js",
         P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":ren_arrives",
     )
+
+
+def test_work_adi_cannot_write_is_handed_to_ren_in_the_real_widget():
+    _run(
+        "run_handoff.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":adi_cannot_write",
+    )
+
+
+def test_ren_approves_and_runs_what_was_asked_in_the_real_widget():
+    _run(
+        "run_assignee.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":ren_asked_to_run",
+    )

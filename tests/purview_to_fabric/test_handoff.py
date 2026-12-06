@@ -1,0 +1,167 @@
+"""Adi decides, Ren runs: work an actor cannot write is handed to someone who can
+(FR-30, FR-44, FR-45, FR-11)."""
+
+import pytest
+
+from sempy_labs.migration._purview_to_fabric import _proposals as proposals
+from sempy_labs.migration._purview_to_fabric._engine import MigrationBlockedError
+from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
+from tests.purview_to_fabric import fakes, happy_path
+from tests.purview_to_fabric.test_ask import ADI, REN, _person
+from tests.purview_to_fabric.test_incremental import _same_as_full
+
+DESC = f"item_description|{fakes.WS_SALES}/{fakes.ITEM_LH}"
+
+
+def _fabric():
+    fabric = fakes.FakeFabric(admin=True)
+    fabric.roles = {ADI: {fakes.WS_SALES: "read"}, REN: {fakes.WS_SALES: "write"}}
+    fabric.principals[fakes.WS_SALES] = [
+        {
+            "object_id": "oid-ren",
+            "type": "User",
+            "name": "Ren",
+            "upn": REN,
+            "role": "Contributor",
+        },
+        {
+            "object_id": "oid-adi",
+            "type": "User",
+            "name": "Adi",
+            "upn": ADI,
+            "role": "Viewer",
+        },
+    ]
+    return fabric
+
+
+def _ops(session):
+    return {o["op_id"]: o for o in session.plan()["operations"]}
+
+
+def test_ready_work_in_a_workspace_the_actor_cannot_write_is_blocked_for_them():
+    store, fabric = MemoryStateStore(), _fabric()
+    adi, _ = fakes.make_session(store=store, fabric=fabric, fabric_assets=True)
+    adi.connect()
+    adi.inventory()
+    op = _ops(adi)[DESC]
+    assert op["status"] == "blocked"
+    assert op["run_blocked"] == {
+        "workspace_id": fakes.WS_SALES,
+        "workspace_name": "Sales EMEA",
+        "role": "Viewer",
+        "ready": True,
+    }
+    assert "Needs Contributor on 'Sales EMEA'; you have Viewer" in op["blockers"][-1]
+    # Not approvable by Adi, alone or as part of "every ready operation".
+    with pytest.raises(MigrationBlockedError):
+        adi.approve([DESC])
+    assert DESC not in adi.approve()["operations"]
+    # Roles unknown: nothing is blocked before running (Fabric still refuses).
+    fabric.roles = None
+    adi.read_cache.invalidate()
+    assert _ops(adi)[DESC]["status"] == "ready"
+
+
+def test_open_work_there_can_still_be_decided_and_says_who_runs_it():
+    fabric = _fabric()
+    fabric.roles[ADI][fakes.WS_SALES] = None
+    adi, _ = fakes.make_session(
+        store=MemoryStateStore(), fabric=fabric, fabric_assets=True, landing_assets=True
+    )
+    adi.connect()
+    adi.inventory()
+    open_ = [
+        op
+        for op in adi.plan()["operations"]
+        if op.get("run_blocked") and op["status"] == "needs_decision"
+    ]
+    assert open_
+    for op in open_:
+        assert not op["run_blocked"]["ready"]
+        assert any("running it needs Contributor" in w for w in op["warnings"])
+
+
+def test_incremental_plans_still_equal_full_plans_with_roles():
+    store, fabric = MemoryStateStore(), _fabric()
+    adi, _ = fakes.make_session(store=store, fabric=fabric, fabric_assets=True)
+    adi.connect()
+    adi.inventory()
+    adi.plan()
+    _same_as_full(adi, adi.assign([DESC], actor=REN))
+
+
+def test_adi_asks_ren_to_run_ren_approves_and_runs_and_adi_sees_the_outcome():
+    store, fabric = MemoryStateStore(), _fabric()
+    adi, aw = _person(store, fabric, ADI, inventory=True)
+    (group,) = aw.tasks["handoff"]["blocked"]
+    assert group["workspace"] == "Sales EMEA" and group["role"] == "Viewer"
+    assert group["writers"] == ["Ren (ren@contoso.com)"] and group["request"] is None
+    adi.handle(
+        {
+            "action": "ask",
+            "mode": "run",
+            "run_ws": fakes.WS_SALES,
+            "person": "Ren (ren@contoso.com)",
+            "note": "You can write to Sales EMEA.",
+            "label": f"{group['count']} operations in Sales EMEA",
+        }
+    )
+    assert aw.status["kind"] == "success" and "approve and run" in aw.status["message"]
+    waiting = aw.tasks["handoff"]["blocked"][0]["request"]
+    assert waiting["to"] == "Ren" and waiting["mode"] == "run"
+    record = proposals.asks(adi.session.state)[0]
+    assert DESC in record["ask"]["op_ids"]
+
+    ren, rw = _person(store, fabric, REN)
+    (asked,) = rw.tasks["handoff"]["for_me"]
+    assert asked["by"] == ADI and asked["total"] == group["count"]
+    assert asked["ready"] == asked["total"]
+    assert rw.home["asks"]["run_for_me"] == group["count"]
+    assert rw.home["asks"]["for_me"] == 0  # no decision is asked of Ren
+    # AC-11: only what was shown is approved.
+    ren.handle({"action": "ask_approve", "ask_id": asked["id"], "digest": "stale"})
+    assert rw.status["kind"] == "error" and not ren.session.approved_operations()
+    ren.handle(
+        {"action": "ask_approve", "ask_id": asked["id"], "digest": asked["digest"]}
+    )
+    approved = ren.session.approved_operations(current_session=True)
+    assert set(approved) == set(record["ask"]["op_ids"])
+    for _ in range(10):
+        ren.handle({"action": "execute"})
+        if not rw.execution.get("running"):
+            break
+    assert any(w[0] == "set_item_description" for w in fabric.writes)
+    answer = rw.decide["worklist"]["asks"]["answered"][0]["answer"]
+    assert answer["action"] == "ran" and answer["by"] == REN
+    assert answer["outcomes"]["applied"] >= 1
+
+    fabric._actor = ADI
+    adi.handle({"action": "poll_reviews"})
+    seen = aw.decide["worklist"]["asks"]["answered"][0]
+    assert seen["answer"]["action"] == "ran" and seen["answer"]["by"] == REN
+    assert aw.home["asks"]["answered"][0]["answer"]["value_label"]
+    assert aw.history["asks"][0]["answer"]["action"] == "ran"
+    assert not aw.tasks["handoff"]["blocked"][0]["request"]
+
+
+def test_the_happy_path_handoff_runs_every_shortcut():
+    ren, rw, fabric = happy_path.ren_asked_to_run()
+    (asked,) = rw.tasks["handoff"]["for_me"]
+    assert asked["total"] == asked["ready"] == len(happy_path.SALES_SHORTCUTS)
+    ren.handle(
+        {"action": "ask_approve", "ask_id": asked["id"], "digest": asked["digest"]}
+    )
+    for _ in range(10):
+        ren.handle({"action": "execute"})
+        if not rw.execution.get("running"):
+            break
+    answer = rw.decide["worklist"]["asks"]["answered"][0]["answer"]
+    assert answer["value_label"] == f"{len(happy_path.SALES_SHORTCUTS)} applied"
+
+
+def test_a_run_request_needs_blocked_work():
+    store, fabric = MemoryStateStore(), _fabric()
+    adi, aw = _person(store, fabric, ADI, inventory=True)
+    adi.handle({"action": "ask", "mode": "run", "run_ws": "no-such-ws", "person": REN})
+    assert aw.status["kind"] == "error" and not proposals.asks(adi.session.state)

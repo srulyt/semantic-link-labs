@@ -1272,8 +1272,8 @@ def resolve_review_request(session: Any, comment_id: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Asking a person to decide, or to review a choice (FR-44)
 # ---------------------------------------------------------------------------
-ASK_MODES = ("decide", "review")
-ASK_ACTIONS = ("decided", "confirmed", "withdrawn")
+ASK_MODES = ("decide", "review", "run")
+ASK_ACTIONS = ("decided", "confirmed", "withdrawn", "ran")
 
 
 def ask_person(
@@ -1303,8 +1303,9 @@ def ask_person(
         ``{"actor": name}`` and/or ``{"principal": {"object_id", "tenant_id",
         "type", "name", "upn"}}`` from :meth:`MigrationSession.people`.
     mode : str, default="decide"
-        ``decide`` (the person decides) or ``review`` (they confirm or change
-        ``value``).
+        ``decide`` (the person decides), ``review`` (they confirm or change
+        ``value``) or ``run`` (they approve and run ``op_ids`` under their own
+        identity, for example where the asker cannot write).
     note : str, default=None
         A message for the person.
     op_ids : typing.Iterable[str], default=None
@@ -1330,6 +1331,8 @@ def ask_person(
     if mode == "review" and value is None:
         raise ValueError("A review needs the choice to review.")
     op_ids = [str(o) for o in op_ids or []]
+    if mode == "run" and not op_ids:
+        raise ValueError("Say which operations to run.")
     plan = None
     if op_ids:
         plan = session.assign(
@@ -1350,7 +1353,11 @@ def ask_person(
     text = (note or "").strip() or (
         f"Please review my choice: {value_label or value}."
         if mode == "review"
-        else "Please make this decision."
+        else (
+            "Please approve and run these operations."
+            if mode == "run"
+            else "Please make this decision."
+        )
     )
     record = add_comment(
         session,
@@ -1365,6 +1372,8 @@ def ask_person(
             "value": value,
             "value_label": value_label,
             "note": bool((note or "").strip()),
+            # What to run (the operations are only kept for a run).
+            **({"op_ids": op_ids} if mode == "run" else {}),
         },
         save=False,
     )
@@ -1409,9 +1418,11 @@ def resolve_ask(
     action: str = "decided",
     value_label: Optional[str] = None,
     save: bool = True,
+    outcomes: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     """Record that a delegated decision was answered: ``decided`` (a value was
-    applied), ``confirmed`` (the asker's choice was accepted) or ``withdrawn``."""
+    applied), ``confirmed`` (the asker's choice was accepted), ``ran`` (the asked
+    operations were run; ``outcomes`` counts them by outcome) or ``withdrawn``."""
 
     if action not in ASK_ACTIONS:
         raise ValueError(f"action must be one of {', '.join(ASK_ACTIONS)}.")
@@ -1437,6 +1448,7 @@ def resolve_ask(
             "value_label": value_label
             or (ask.get("value_label") if action == "confirmed" else None),
             "provenance": session.provenance,
+            **({"outcomes": outcomes} if outcomes else {}),
         },
     )
     session._event(

@@ -189,6 +189,7 @@ class FabricReadCache:
 CACHED_READS = frozenset(
     {
         "list_workspaces",
+        "workspace_roles",
         "get_item",
         "list_workspace_items",
         "find_items_by_name",
@@ -223,6 +224,7 @@ _TENANT_READS = frozenset(
         "list_domain_workspaces",
         "get_domain_default_label",
         "list_databricks_catalogs",
+        "workspace_roles",
     }
 )
 
@@ -388,6 +390,14 @@ class FabricAdapter:
 
     def update_domain_description(self, domain_id: str, description: str) -> None:
         raise NotImplementedError
+
+    def workspace_roles(self) -> Optional[Dict[str, str]]:
+        """``{workspace_id: "write" | "read"}`` for the identity's own workspaces
+        (``write``: Admin, Member or Contributor; ``read``: Viewer); a workspace not
+        listed has no role. None when it cannot be told (nothing is then blocked
+        before running; Fabric still refuses a write without access)."""
+
+        return None
 
     # -- Destination picker reads and creates (additive) -------------------------------
     def list_workspaces_detailed(self) -> List[Dict[str, Any]]:
@@ -839,6 +849,18 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             )
         )
         return [v for r in responses for v in r.get("value", [])]
+
+    def workspace_roles(self):
+        # Two cheap listings: every workspace the identity can open, and the ones it
+        # can write to (the roles filter); Viewer is the difference.
+        try:
+            visible = {w["id"] for w in self.list_workspaces()}
+            writable = {w["id"] for w in self.list_workspaces_detailed()}
+        except Exception:
+            return None
+        roles = {w: "read" for w in visible}
+        roles.update({w: "write" for w in writable})
+        return roles
 
     def list_workspaces_detailed(self):
         from sempy_labs._helper_functions import _base_api

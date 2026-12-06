@@ -86,6 +86,7 @@ class GlanceMixin:
                     "by": _first_name(resolution.get("by")),
                     "at": resolution.get("at"),
                     "value_label": resolution.get("value_label"),
+                    "outcomes": resolution.get("outcomes"),
                 }
                 if comment.get("resolved_by")
                 else None
@@ -153,6 +154,8 @@ class GlanceMixin:
         answered_by_row: Dict[str, Dict[str, Any]] = {}
         for c in records:
             view = self._ask_view(c, me)
+            if view["mode"] == "run":
+                continue  # shown on Run, not as a decision
             if not c.get("resolved_by"):
                 open_by_row.setdefault(view["row"], view)
             elif view["answer"]["action"] != "withdrawn" and not same_identity(

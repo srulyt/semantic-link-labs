@@ -80,6 +80,30 @@ from sempy_labs.migration._purview_to_fabric._undo import UndoPlanner, undo_cand
 
 # Operations only a Fabric administrator can perform; a denied administrator
 # preflight blocks them for the current actor (AC-30.3).
+# Operations that write into an existing workspace or one of its items: the actor
+# needs Contributor or higher there (AC-30.1). A workspace the plan creates is its
+# creator's (as Admin), so work in it is not checked here.
+WORKSPACE_WRITES = frozenset(
+    {
+        "create_shortcut",
+        "create_lakehouse",
+        "create_mirror",
+        "start_mirror",
+        "update_mirror_tables",
+        "set_item_description",
+        "set_item_label",
+        "apply_item_tags",
+        "assign_workspace_domain",
+        "delete_shortcut",
+        "delete_mirror",
+        "stop_mirror",
+        "restore_item_description",
+        "restore_workspace_domain",
+        "remove_item_tags",
+    }
+)
+_ROLE_TEXT = {"read": "Viewer", None: "no role"}
+
 _ADMIN_ONLY = {
     "create_domain",
     "set_item_label",
@@ -2425,6 +2449,7 @@ class MigrationSession:
                     f"Your identity cannot do this (needs {op.get('requires') or 'Fabric administrator'}); "
                     "it stays available for someone who can."
                 )
+        self._annotate_workspace_writes(operations)
         # Work that waits for something this actor cannot do is not ready either (AC-44.2).
         by_id = {op["op_id"]: op for op in operations}
         changed = True
@@ -2444,6 +2469,63 @@ class MigrationSession:
                         f"Waiting for its prerequisite '{waiting[0]['title']}' (blocked)."
                     )
                     changed = True
+
+    def _annotate_workspace_writes(self, operations: List[Dict[str, Any]]) -> None:
+        """Ready work in a workspace this actor cannot write to is blocked for them,
+        and stays for someone who can (AC-30.1); work still to decide only says so.
+
+        One cached read of the actor's workspace roles; when they cannot be read,
+        nothing is blocked here and Fabric refuses the write when it is run.
+        """
+
+        fabric = getattr(self, "_planning_fabric", None) or self.fabric
+        try:
+            roles = fabric.workspace_roles()
+        except Exception:
+            roles = None
+        if roles is None:
+            return
+        names: Dict[str, Optional[str]] = {}
+        for op in operations:
+            op.pop("run_blocked", None)
+            workspace = (op.get("destination") or {}).get("workspace_id")
+            if (
+                op["kind"] not in WORKSPACE_WRITES
+                or not isinstance(workspace, str)
+                or roles.get(workspace) == "write"
+                or op["status"] in (DONE, NOOP)
+                or not op.get("included", True)
+            ):
+                continue
+            if workspace not in names:
+                try:
+                    names[workspace] = fabric.workspace_name(workspace)
+                except Exception:
+                    names[workspace] = None
+            name = names[workspace] or workspace
+            role = roles.get(workspace)
+            op["run_blocked"] = {
+                "workspace_id": workspace,
+                "workspace_name": name,
+                "role": _ROLE_TEXT.get(role, role),
+                # Ready apart from this actor's access (as opposed to still open).
+                "ready": op["status"] == READY,
+            }
+            reason = (
+                f"Needs Contributor on '{name}'; you have {_ROLE_TEXT.get(role, role)}. "
+                "Ask someone who can to run it."
+            )
+            if op["status"] == READY:
+                op["status"] = BLOCKED
+                op["actor_permission"] = contract.DENIED_PERMISSION
+                op["blockers"].append(reason)
+            else:
+                warning = (
+                    f"You can decide it, but running it needs Contributor on '{name}' "
+                    f"(you have {_ROLE_TEXT.get(role, role)})."
+                )
+                if warning not in op["warnings"]:
+                    op["warnings"].append(warning)
 
     # ------------------------------------------------------------------
     # FR-31 Incremental reassessment
