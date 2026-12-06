@@ -7,6 +7,7 @@ safeguard needs (a created ID, a tag's scope, per-item label results), the
 same documented endpoint is called through ``_base_api``.
 """
 
+import json
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -65,7 +66,8 @@ def classify_fabric_error(exc: BaseException, write: bool) -> FabricOperationErr
     if isinstance(exc, FabricOperationError):
         return exc
     status = http_status_of(exc)
-    detail = safe_detail(str(exc), 300)
+    service = service_message(exc)
+    detail = safe_detail(service, 600) if service else safe_detail(str(exc), 300)
     if status in (401, 403):
         if "FeatureNotAvailable" in str(exc):
             # Seen live: Get/Update Item refuse some item types (e.g. Dashboard).
@@ -98,6 +100,41 @@ def classify_fabric_error(exc: BaseException, write: bool) -> FabricOperationErr
         return FabricOperationError("invalid", detail, status)
     # 5xx, timeouts and transport errors: a write may have been applied.
     return FabricOperationError("uncertain" if write else "failed", detail, status)
+
+
+def service_message(exc: BaseException) -> Optional[str]:
+    """Fabric's own explanation of a failed call: ``errorCode: message`` plus its
+    ``moreDetails`` (seen live: a 400 whose message was cut off mid-'errorCode' while
+    'Shortcut name cannot contain ...' sat in moreDetails). None when there is none."""
+
+    body: Any = None
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            body = response.json()
+        except Exception:
+            body = None
+    if not isinstance(body, dict):
+        text = str(exc)
+        start, end = text.find("{"), text.rfind("}")
+        if 0 <= start < end:
+            try:
+                body = json.loads(text[start : end + 1])  # noqa: E203
+            except ValueError:
+                body = None
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error") if isinstance(body.get("error"), dict) else body
+    code, message = error.get("errorCode") or error.get("code"), error.get("message")
+    if not (code or message):
+        return None
+    details = [
+        str(d.get("message"))
+        for d in error.get("moreDetails") or []
+        if isinstance(d, dict) and d.get("message") and d.get("message") != message
+    ]
+    text = ": ".join(str(x) for x in (code, message) if x)
+    return text + (f" ({'; '.join(details)})" if details else "")
 
 
 def http_status_of(exc: BaseException) -> Optional[int]:

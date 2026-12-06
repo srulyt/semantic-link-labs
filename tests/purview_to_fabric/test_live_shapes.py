@@ -1348,3 +1348,39 @@ def test_java_traces_are_left_out_of_operation_details():
         "Exclusive execution cannot be established (technical details are in the log)."
     )
     assert plain_detail("Applied.") == "Applied."
+
+
+def test_file_names_become_shortcut_names_fabric_accepts_and_say_so():
+    # Seen live: Fabric refused 'invoices.csv' (ShortcutNameValidationError: no '.').
+    from sempy_labs.migration._purview_to_fabric._landing import (
+        shortcut_name,
+        valid_shortcut_name,
+    )
+
+    assert shortcut_name("invoices.csv", tables=False) == "invoices_csv"
+    assert shortcut_name("a+b%c", tables=False) == "a_b_c"
+    assert valid_shortcut_name("invoices.csv", tables=False)
+    assert valid_shortcut_name("invoices_csv", tables=False) is None
+
+
+def test_fabric_explains_a_refused_call_in_its_own_words():
+    from sempy_labs.migration._purview_to_fabric._fabric import classify_fabric_error
+
+    class FabricHTTPException(Exception):
+        status_code = 400
+
+        def __str__(self):
+            return (
+                "400 Bad Request for url: https://api.fabric.microsoft.com/v1/workspaces/"
+                "w/items/l/shortcuts?shortcutConflictPolicy=Abort\nError: "
+                '{"requestId":"r","errorCode":"ShortcutNameValidationError","moreDetails"'
+                ':[{"errorCode":"InvalidInput","message":"Shortcut name cannot contain '
+                'the following character(s): . %"}],"message":"The shortcut name is '
+                'invalid.","isRetriable":false}'
+            )
+
+    error = classify_fabric_error(FabricHTTPException(), write=True)
+    assert error.kind == "invalid" and error.detail == (
+        "ShortcutNameValidationError: The shortcut name is invalid. (Shortcut name "
+        "cannot contain the following character(s): . %)"
+    )

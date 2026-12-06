@@ -203,6 +203,9 @@ _QUALIFIED = re.compile(
 )
 _TABLE_NAME = re.compile(r"^[A-Za-z0-9_]{1,256}$")
 _INVALID_NAME = re.compile(r'[\\/:*?"<>|#%]')
+# Fabric refuses these in shortcut names (ShortcutNameValidationError, seen live:
+# '" \\ / : | < > * ? . % +'); '#' is kept out too, as in OneLake paths.
+_INVALID_SHORTCUT = re.compile(r'[\\/:*?"<>|#%.+]')
 
 
 def split_qualified_name(
@@ -420,15 +423,24 @@ def _storage_targets(
 def valid_shortcut_name(name: str, tables: bool) -> Optional[str]:
     """None when valid, otherwise why (a name is never changed silently, AC-23.4)."""
 
-    if not name or name != name.strip() or name.endswith("."):
-        return "Shortcut names cannot be empty or start or end with a space or period."
+    if not name or name != name.strip():
+        return "Shortcut names cannot be empty or start or end with a space."
     if len(name) > 256:
         return "Shortcut names are limited to 256 characters."
     if tables and not _TABLE_NAME.match(name):
         return "Table shortcut names may use letters, digits and underscores only."
-    if _INVALID_NAME.search(name):
-        return 'Shortcut names cannot contain \\ / : * ? " < > | # %.'
+    if _INVALID_SHORTCUT.search(name):
+        return 'Fabric does not allow . + \\ / : * ? " < > | # % in shortcut names.'
     return None
+
+
+def shortcut_name(raw: str, tables: bool) -> str:
+    """A name Fabric accepts for a shortcut to ``raw``: characters it refuses become
+    '_' (``invoices.csv`` becomes ``invoices_csv``); the rename is shown, never silent.
+    """
+
+    pattern = r"[^A-Za-z0-9_]" if tables else _INVALID_SHORTCUT.pattern
+    return re.sub(pattern, "_", str(raw or "").strip())[:256] or "shortcut"
 
 
 def _target_entry(target: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
@@ -1456,11 +1468,7 @@ class LandingPlanner:
             "Tables" if verified_table else "Files"
         )
         raw_name = str(asset.get("name") or "shortcut")
-        default_name = (
-            re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
-            if representation == "Tables"
-            else raw_name
-        )
+        default_name = shortcut_name(raw_name, representation == "Tables")
         name = self.p.decisions.get(op_id, "value") or default_name
         op = self._new_op(
             op_id,
@@ -1551,6 +1559,12 @@ class LandingPlanner:
                 problem,
             )
         name_problem = valid_shortcut_name(name, representation == "Tables")
+        if name == default_name != raw_name.strip():
+            # AC-23.4: the rename is visible, and the name can be edited.
+            op["warnings"].append(
+                f"Named '{name}': Fabric does not allow some characters of "
+                f"'{raw_name}' in shortcut names. Edit the name to choose another."
+            )
         if name_problem:
             _block(
                 op, BLOCKED, name_problem + " Edit it; it is never renamed silently."
