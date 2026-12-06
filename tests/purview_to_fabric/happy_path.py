@@ -731,3 +731,75 @@ def ren_asked_to_run():
         }
     )
     return controller(store=adi.session.store, fabric=fabric, actor="ren@contoso.com")
+
+
+# -- The Fabric repro: Adi (Viewer on 'Finance Reporting') leaves the connection to Ren -----
+FINANCE_SHORTCUTS = ("h-budgets", "h-gl")
+FINANCE_MIRROR = "mirror|snowflake|contoso.snowflakecomputing.com|finance_dw"
+
+
+def adi_finance_view_only():
+    """Adi (Viewer on 'Finance Reporting') picks it for Finance (View only) and excludes
+    the Finance mirror; the shortcuts' connection is still open."""
+
+    fabric = HappyFabric()
+    finance = uid("Finance Reporting")
+    every = {w["id"]: "write" for w in fabric.list_workspaces()}
+    fabric.roles = {
+        "adi@contoso.com": dict(every, **{finance: "read"}),
+        "ren@contoso.com": dict(every),
+    }
+    fabric.principals[finance] = [
+        {
+            "object_id": "oid-ren",
+            "type": "User",
+            "name": "Ren",
+            "upn": "ren@contoso.com",
+            "role": "Contributor",
+        }
+    ]
+    ctl, widget, fabric = controller(fabric=fabric, plan=False)
+    ctl.handle({"action": "inventory"})
+    ctl.handle({"action": "plan"})
+    row = next(
+        r
+        for r in widget.decide["worklist"]["rows"]
+        if r["type"] == "dest" and r["label"] == "Finance"
+    )
+    lakehouse = uid("Finance Reporting/lh_finance_reporting")
+    ctl.handle(
+        {
+            "action": "dest_set",
+            "gid": row["gid"],
+            "value": {
+                "workspace": {"id": finance, "name": "Finance Reporting"},
+                "lakehouse": {"id": lakehouse, "name": "lh_finance_reporting"},
+            },
+        }
+    )
+    ctl._publish_plan(ctl.session.decide(FINANCE_MIRROR, "include", False))
+    return ctl, widget, fabric
+
+
+def ren_asked_to_decide_and_run(ren_reads_denied: bool = False):
+    """Adi asks Ren to decide the Finance connection and run it; Ren opens the migration
+    (with ``ren_reads_denied``, Ren's own read of the lakehouse's shortcuts fails too).
+    """
+
+    adi, widget, fabric = adi_finance_view_only()
+    group = widget.tasks["handoff"]["blocked"][0]
+    adi.handle(
+        {
+            "action": "ask",
+            "mode": "run",
+            "run_ws": group["workspace_id"],
+            "person": "Ren (ren@contoso.com)",
+            "note": "Please choose the Finance connection and run them.",
+            "label": f"{group['count']} operations in Finance Reporting",
+        }
+    )
+    if ren_reads_denied:
+        fabric.fail["list_shortcuts"] = [fakes.fabric_error("denied", 403)] * 20
+    return controller(
+        store=adi.session.store, fabric=fabric, actor="ren@contoso.com", plan=False
+    )

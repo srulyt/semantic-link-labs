@@ -69,6 +69,52 @@ def host_of(qualified_name: Optional[str]) -> Optional[str]:
     return qualified_name.split("/")[0][:60] or None
 
 
+def open_decisions(op: Dict[str, Any]) -> List[str]:
+    """What is still to decide on an operation: inputs without a value, by aspect,
+    and ``guided`` when guided-setup steps are not recorded as done."""
+
+    opened = [
+        str(i.get("aspect"))
+        for i in op.get("inputs") or []
+        if i.get("aspect") and i.get("value") in (None, "")
+    ]
+    if any(not c.get("done") for c in op.get("checklist") or []):
+        opened.append("guided")
+    return sorted(set(opened))
+
+
+# Blockers that are not a question to answer: this actor's access falls short, or the
+# operation waits for another one. Work with open decisions is still decided around
+# them (whoever can write there runs it).
+_NOT_A_QUESTION = (
+    "Needs Contributor on '",
+    "Existing shortcuts in the lakehouse cannot be read",
+    "The target lakehouse cannot be read",
+    "Waiting for its prerequisite",
+)
+
+
+# Blockers that ask a question (or wait for other work).
+DECISION_BLOCKERS = (
+    "Choose ",
+    "Provide ",
+    "Guided setup pending",
+    "Waiting for its prerequisite",
+)
+
+
+def decision_reason(row: Dict[str, Any]) -> str:
+    """The blocker a person answers: with decisions open, the first blocker that asks
+    for one; otherwise the first blocker."""
+
+    blockers = row.get("blockers") or [""]
+    if open_decisions(row):
+        for b in blockers:
+            if not str(b).startswith(_NOT_A_QUESTION):
+                return b
+    return blockers[0]
+
+
 def reason_key(text: Optional[str]) -> str:
     """Reasons that differ only in the names they quote, or in numbers, are one reason."""
 
@@ -159,7 +205,7 @@ def enrich(
         row["source_qn"] = (asset or {}).get("qualified_name")
         row["account"] = host_of((asset or {}).get("qualified_name"))
         row["suggested"] = open_by_op.get(row["op_id"], 0)
-        row["reason"] = reason_key((row.get("blockers") or [""])[0])
+        row["reason"] = reason_key(decision_reason(row))
         row["dependents"] = dependents.get(row["op_id"], 0)
         row["impact"] = PRIORITY_WEIGHT.get(row.get("priority"), 0) + row["dependents"]
         row["home_queue"] = home_queue(row)
@@ -382,7 +428,7 @@ def groups(rows: List[Dict[str, Any]], sort: str = "impact") -> List[Dict[str, A
             ),
         )
         first = members[0]
-        reason_text = (first.get("blockers") or [""])[0]
+        reason_text = decision_reason(first)
         result.append(
             {
                 "key": key,
@@ -456,10 +502,24 @@ def item_key(row: Dict[str, Any]) -> str:
     return row.get("source_qn") or row.get("source_label") or row["op_id"]
 
 
-def _is_open(row: Dict[str, Any]) -> bool:
-    """Waiting on a person: a missing answer, or guided landing work to acknowledge."""
+def is_open_decision(row: Dict[str, Any]) -> bool:
+    """Waiting on a person: a missing answer, or guided landing work to acknowledge.
 
-    return row["queue"] == "needs" and row.get("status") in ("needs_decision", "guided")
+    Work that is also blocked (for example for someone who can write there, or by a
+    read this identity cannot make) is still a decision while its answers are open:
+    whoever decides it is not always whoever runs it."""
+
+    if row["queue"] == "needs":
+        return row.get("status") in ("needs_decision", "guided")
+    return (
+        row["queue"] == "blocked"
+        and row.get("status") == "blocked"
+        and bool(open_decisions(row))
+        and all(
+            str(b).startswith(_NOT_A_QUESTION + DECISION_BLOCKERS)
+            for b in row.get("blockers") or []
+        )
+    )
 
 
 def worklist(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -469,12 +529,12 @@ def worklist(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     units: Dict[Any, List[Dict[str, Any]]] = {}
     for row in rows:
-        if _is_open(row):
+        if is_open_decision(row):
             units.setdefault((group_key(row), sub_key(row)), []).append(row)
     result = []
     for (gk, sk), members in units.items():
         first = members[0]
-        reason_text = (first.get("blockers") or [""])[0]
+        reason_text = decision_reason(first)
         result.append(
             {
                 "id": f"{gk}.{sk}",
@@ -520,7 +580,7 @@ def progress(rows: List[Dict[str, Any]]) -> Dict[str, int]:
         if row["queue"] == "hidden":
             continue
         key = item_key(row)
-        open_ = _is_open(row)
+        open_ = is_open_decision(row)
         items[key] = items.get(key, False) or open_
     return {
         "items": len(items),

@@ -302,3 +302,85 @@ def test_ren_decides_what_is_left_and_runs_it_and_adi_sees_the_progress():
     assert aw.home["asks"]["answered"][0]["answer"]["value_label"].startswith(
         "4 applied"
     )
+
+
+def _finance_lake(fabric):
+    return next(
+        k
+        for k, c in fabric.connections.items()
+        if c.get("displayName") == "contosofin finance lake"
+    )
+
+
+def _ren_opens(ren):
+    ren.handle({"action": "home_summary"})
+    ren.handle({"action": "plan"})  # what Run and Decide send on first open
+
+
+def test_ren_decides_the_connection_adi_left_from_his_worklist_then_runs_it():
+    # The Fabric repro: Adi (Viewer) picked Finance as View only, excluded the mirror
+    # and asked Ren to decide the connection and run the shortcuts.
+    ren, rw, fabric = happy_path.ren_asked_to_decide_and_run()
+    _ren_opens(ren)
+    (asked,) = rw.tasks["handoff"]["for_me"]
+    assert (asked["total"], asked["ready"], asked["decide"]) == (2, 0, 2)
+    assert asked["open"] == ["connection"] and asked["held"] is None
+    # Ren can write there: for him they are plain open decisions, not handed on.
+    assert not rw.tasks["handoff"]["blocked"]
+    ops = [o for o in ren.session.plan()["operations"] if o["op_id"] in asked_ops(ren)]
+    assert {o["status"] for o in ops} == {"needs_decision"}
+    assert not any(o.get("run_blocked") for o in ops)
+    # 'Decide 2' lands on that decision: assigned to Ren, first in his Worklist.
+    worklist = rw.decide["worklist"]
+    card = worklist["rows"][0]
+    assert worklist["asks"]["mine"] >= 1 and card["mine"] and card["type"] == "group"
+    assert card["decisions"][0]["aspect"] == "connection" and card["count"] == 2
+    ren.handle(
+        {
+            "action": "bulk",
+            "op": "set",
+            "intent": "input",
+            "aspect": "connection",
+            "value": _finance_lake(fabric),
+            "selection": {
+                "all": {
+                    "wl": True,
+                    "group": card["group"],
+                    "sub": card["sub"],
+                    "count": card["ops"],
+                    "digest": card["digest"],
+                }
+            },
+        }
+    )
+    (asked,) = rw.tasks["handoff"]["for_me"]
+    assert (asked["ready"], asked["decide"]) == (2, 0), rw.status
+    ren.handle(
+        {"action": "ask_approve", "ask_id": asked["id"], "digest": asked["digest"]}
+    )
+    for _ in range(10):
+        ren.handle({"action": "execute"})
+        if not rw.execution.get("running"):
+            break
+    assert sum(1 for w in fabric.writes if w[0] == "create_shortcut") == 2
+    answer = rw.decide["worklist"]["asks"]["answered"][0]["answer"]
+    assert answer["action"] == "ran" and answer["value_label"] == "2 applied"
+
+
+def asked_ops(ctl):
+    from sempy_labs.migration._purview_to_fabric._proposals import asks
+
+    return set(asks(ctl.session.state)[0]["ask"]["op_ids"])
+
+
+def test_asked_decisions_stay_on_the_worklist_when_something_else_holds_them():
+    # Whatever else blocks them on the asked person's side (here their own read of the
+    # lakehouse fails), the decisions they were asked for stay decidable, and Run says
+    # what else holds the work back.
+    ren, rw, fabric = happy_path.ren_asked_to_decide_and_run(ren_reads_denied=True)
+    _ren_opens(ren)
+    (asked,) = rw.tasks["handoff"]["for_me"]
+    assert asked["decide"] == 2
+    assert asked["held"] == "Existing shortcuts in the lakehouse cannot be read."
+    card = rw.decide["worklist"]["rows"][0]
+    assert card["mine"] and card["decisions"][0]["aspect"] == "connection"

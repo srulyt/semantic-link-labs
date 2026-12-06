@@ -1874,7 +1874,7 @@ function render({ model, el }) {
             const note = a.note ? `<blockquote class="gl-asknote">${esc(a.note)}</blockquote>` : "";
             const notReady = a.total - a.ready - a.applied - (a.decide || 0);
             const decideBtn = a.decide ? `<button class="slls-p2f-btn" data-home-go="decide" data-ask-open data-testid="run-asked-decide">${I.users}<span>Decide ${esc(num(a.decide))}</span></button>` : "";
-            return `<div class="gl-askband mine" data-testid="run-asked">${ava(a.by)}<div class="tx"><div><b>${esc(a.by)} asked you to ${a.decide ? "decide what is left, then approve and run" : "approve and run"} ${a.label ? esc(a.label) : `${esc(num(a.total))} operation${a.total === 1 ? "" : "s"}`}</b> <span class="slls-p2f-muted">\u00b7 ${esc(ago(a.at))}</span></div>${note}<div class="slls-p2f-muted">${esc(num(a.ready))} ready for you${a.approved ? `, ${esc(num(a.approved))} approved` : ""}${a.applied ? `, ${esc(num(a.applied))} applied` : ""}${a.decide ? `, ${esc(num(a.decide))} still need${a.decide === 1 ? "s" : ""} your decision (${esc((a.open || []).map((k) => OPEN_TEXT[k] || label(k).toLowerCase()).join(", "))}; under Assigned to you in Decide)` : ""}${notReady > 0 ? `, ${esc(num(notReady))} not ready for you yet (see their details)` : ""}. Your approval is your own; Execute approved runs them.</div></div>${decideBtn}${approveBtn}</div>`;
+            return `<div class="gl-askband mine" data-testid="run-asked">${ava(a.by)}<div class="tx"><div><b>${esc(a.by)} asked you to ${a.decide ? "decide what is left, then approve and run" : "approve and run"} ${a.label ? esc(a.label) : `${esc(num(a.total))} operation${a.total === 1 ? "" : "s"}`}</b> <span class="slls-p2f-muted">\u00b7 ${esc(ago(a.at))}</span></div>${note}<div class="slls-p2f-muted">${esc(num(a.ready))} ready for you${a.approved ? `, ${esc(num(a.approved))} approved` : ""}${a.applied ? `, ${esc(num(a.applied))} applied` : ""}${a.decide ? `, ${esc(num(a.decide))} still need${a.decide === 1 ? "s" : ""} your decision (${esc((a.open || []).map((k) => OPEN_TEXT[k] || label(k).toLowerCase()).join(", "))}; under Assigned to you in Decide)` : ""}${a.held ? `. Also held back: ${esc(a.held)}` : ""}${notReady > 0 ? `, ${esc(num(notReady))} not ready for you yet (see their details)` : ""}. Your approval is your own; Execute approved runs them.</div></div>${decideBtn}${approveBtn}</div>`;
         }).join("");
         const groups = (hf.blocked || []).map((g) => {
             const kinds = Object.entries(g.kinds || {}).map(([k, n]) => `${num(n)} ${(KIND_LABEL[k] || label(k)).toLowerCase()}`).join(", ");
@@ -4228,6 +4228,17 @@ class MigrationController(DestinationsMixin):
             rows = [by_id[o] for o in op_ids if o in by_id]
             ready = [r for r in rows if is_ready(r)]
             to_decide = [r for r in rows if open_decisions(r)]
+            # What else holds asked work back for this person (not a decision).
+            held = next(
+                (
+                    b
+                    for r in rows
+                    if r.get("status") == "blocked"
+                    for b in r.get("blockers") or []
+                    if not str(b).startswith(queues.DECISION_BLOCKERS)
+                ),
+                None,
+            )
             for_me.append(
                 dict(
                     view,
@@ -4235,6 +4246,7 @@ class MigrationController(DestinationsMixin):
                     ready=len(ready),
                     decide=len(to_decide),
                     open=sorted({a for r in to_decide for a in open_decisions(r)}),
+                    held=held,
                     approved=sum(1 for r in rows if r.get("approval") == "approved"),
                     applied=sum(1 for r in rows if r.get("outcome") == "applied"),
                     digest=selection_digest(ready),
@@ -4520,7 +4532,7 @@ class MigrationController(DestinationsMixin):
                     for r in queues.in_group(
                         self.rows, scope.get("group") or None, scope.get("sub") or None
                     )
-                    if r["queue"] == "needs" and r.get("status") == "needs_decision"
+                    if queues.is_open_decision(r)
                 ]
             else:
                 rows = queues.in_group(

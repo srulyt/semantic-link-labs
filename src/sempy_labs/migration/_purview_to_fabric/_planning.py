@@ -30,6 +30,9 @@ from sempy_labs.migration._purview_to_fabric._fabric import (
     Unverifiable,
 )
 from sempy_labs.migration._purview_to_fabric._matching import MATCHED
+from sempy_labs.migration._purview_to_fabric._queues import (  # noqa: F401
+    open_decisions,
+)
 
 # Plan-time statuses of an operation.
 READY = "ready"
@@ -185,20 +188,6 @@ def _block(op: Dict[str, Any], status: str, reason: str) -> None:
     if order.get(status, 0) >= order.get(op["status"], 0):
         op["status"] = status
     op["blockers"].append(reason)
-
-
-def open_decisions(op: Dict[str, Any]) -> List[str]:
-    """What is still to decide on an operation: inputs without a value, by aspect,
-    and ``guided`` when guided-setup steps are not recorded as done."""
-
-    opened = [
-        str(i.get("aspect"))
-        for i in op.get("inputs") or []
-        if i.get("aspect") and i.get("value") in (None, "")
-    ]
-    if any(not c.get("done") for c in op.get("checklist") or []):
-        opened.append("guided")
-    return sorted(set(opened))
 
 
 def _tag_key(name: str) -> str:
