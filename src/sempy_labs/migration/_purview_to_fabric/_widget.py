@@ -51,6 +51,7 @@ from sempy_labs.migration._purview_to_fabric._delegation import (
     readiness_markdown as render_readiness,
     wave_summaries,
 )
+from sempy_labs.migration._purview_to_fabric._planning import open_decisions
 from sempy_labs.migration._purview_to_fabric._redaction import safe_detail
 from sempy_labs.migration._purview_to_fabric._report import (
     export_diagnostics,
@@ -988,7 +989,7 @@ function render({ model, el }) {
             box.innerHTML = `<div data-testid="home-loading">${card(I.history, "Loading the saved plan\u2026", K.skeleton(4))}</div>`;
             return;
         }
-        const askLinesOf = (ak) => (ak.run_for_me ? `<div class="gl-homeask" data-testid="home-run-asked">${I.play}<span><b>${esc(num(ak.run_for_me))} operation${ak.run_for_me === 1 ? " is" : "s are"} ready for you to approve and run</b> (asked by ${esc((ak.run_from || []).join(", ") || "a colleague")}).</span><button class="slls-p2f-btn primary" data-home-go="execute">Open Run</button></div>` : "") + (ak.for_me ? `<div class="gl-homeask" data-testid="home-asked">${I.users}<span><b>${esc(num(ak.for_me))} decision${ak.for_me === 1 ? " was" : "s were"} assigned to you</b> by ${esc((ak.from || []).join(", ") || "a colleague")}.</span><button class="slls-p2f-btn primary" data-home-go="decide" data-ask-open>Open them</button></div>` : "")
+        const askLinesOf = (ak) => (ak.run_for_me ? `<div class="gl-homeask" data-testid="home-run-asked">${I.play}<span><b>${esc(num(ak.run_for_me))} operation${ak.run_for_me === 1 ? " was" : "s were"} handed to you to run</b> (asked by ${esc((ak.run_from || []).join(", ") || "a colleague")}).</span><button class="slls-p2f-btn primary" data-home-go="execute">Open Run</button></div>` : "") + (ak.for_me ? `<div class="gl-homeask" data-testid="home-asked">${I.users}<span><b>${esc(num(ak.for_me))} decision${ak.for_me === 1 ? " was" : "s were"} assigned to you</b> by ${esc((ak.from || []).join(", ") || "a colleague")}.</span><button class="slls-p2f-btn primary" data-home-go="decide" data-ask-open>Open them</button></div>` : "")
             + (ak.answered || []).map((a) => `<div class="gl-homeask" data-testid="home-answered">${ava(a.answer.by, "sm")}<span>${esc(answerText(a))} <span class="slls-p2f-muted">\u00b7 ${esc(ago(a.answer.at))}</span></span></div>`).join("")
             + (ak.waiting || []).map((a) => `<div class="gl-homeask">${ava(a.to, "sm")}<span>Waiting on ${esc(a.to)}: \u201c${esc(a.label || "a decision")}\u201d <span class="slls-p2f-muted">\u00b7 asked ${esc(ago(a.at))}</span></span></div>`).join("");
         if (ok && h.partial) {
@@ -1209,7 +1210,7 @@ function render({ model, el }) {
             ${sec("Decide or edit", opControls(op) + landingControls(op))}
             ${sec("Agent suggestions", sugg)}
             ${sec("Review status", review)}
-            ${sec("Ask someone", `<button class="slls-p2f-btn" data-ask-op="${esc(op.op_id)}" data-testid="detail-ask">${I.users}<span>${op.status === "needs_decision" ? "Ask someone\u2026" : "Ask someone to review\u2026"}</span></button>${op.run_blocked && op.run_blocked.ready && op.status === "blocked" ? ` <button class="slls-p2f-btn" data-ask-run-op="${esc(op.op_id)}" data-testid="detail-ask-run">${I.play}<span>Ask someone to run\u2026</span></button>` : ""}`)}
+            ${sec("Ask someone", `<button class="slls-p2f-btn" data-ask-op="${esc(op.op_id)}" data-testid="detail-ask">${I.users}<span>${op.status === "needs_decision" ? "Ask someone\u2026" : "Ask someone to review\u2026"}</span></button>${op.run_blocked && ["run", "decide", "waits"].includes(op.run_blocked.need) && ["blocked", "needs_decision"].includes(op.status) ? ` <button class="slls-p2f-btn" data-ask-run-op="${esc(op.op_id)}" data-testid="detail-ask-run">${I.play}<span>Ask someone to run\u2026</span></button>` : ""}`)}
             ${sec("Organize", `<div class="slls-p2f-row"><input class="slls-p2f-input" data-detail-wave placeholder="Wave" aria-label="Wave" value="${esc(op.wave || "")}"><button class="slls-p2f-btn" data-detail-set="wave" ${busyAttr()}>Set wave</button></div><div class="slls-p2f-row" style="margin-top:6px"><select class="slls-p2f-input" data-detail-level aria-label="Priority">${option("", "No priority", op.priority || "")}${["critical", "high", "medium", "low"].map((l) => option(l, l, op.priority || "")).join("")}</select><button class="slls-p2f-btn" data-detail-set="priority" ${busyAttr()}>Set priority</button></div><div class="slls-p2f-row" style="margin-top:6px"><input class="slls-p2f-input" data-detail-assignee list="slls-p2f-people" placeholder="Assignee: name or email" aria-label="Assignee" value="${esc(op.assigned_actor || "")}"><button class="slls-p2f-btn" data-detail-assign="${esc(op.op_id)}" ${busyAttr()}>Assign</button></div>`)}
             ${sec("Source objects", objs)}${sec("Waits for", deps)}${sec("History", hist || '<div class="slls-p2f-muted">No decisions yet.</div>')}
             <div class="slls-p2f-dsec"><h4>Comments</h4>${commentsBlock(Object.assign({}, op, { comments: d.comments, comments_total: (d.comments || []).length }))}</div></aside>`;
@@ -1408,7 +1409,8 @@ function render({ model, el }) {
     const initials = (name) => (String(name || "").split(" (")[0].replace(/^([^\s@]+)@\S+$/, "$1").replace(/[@._-]/g, " ").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("") || "?").toUpperCase();
     const ava = (name, cls) => `<span class="gl-ava ${cls || ""}" aria-hidden="true">${esc(initials(name))}</span>`;
     const ASK_DONE = { confirmed: "confirmed", decided: "decided", withdrawn: "withdrew", ran: "ran" };
-    const answerText = (a) => a.answer.action === "ran" ? `${a.answer.by} ran ${a.label || "the operations"}: ${a.answer.value_label || "done"}`
+    const ranCount = (a) => Object.entries(a.answer.outcomes || {}).reduce((n, [k, v]) => n + (k === "still open" ? 0 : v), 0);
+    const answerText = (a) => a.answer.action === "ran" ? `${a.answer.by} ran ${num(ranCount(a))} operation${ranCount(a) === 1 ? "" : "s"}${((a.label || "").match(/ in .+$/) || [""])[0]}: ${a.answer.value_label || "done"}`
         : `${a.answer.by} ${ASK_DONE[a.answer.action] || a.answer.action} \u201c${a.label || "a decision"}\u201d${a.answer.value_label ? ` \u2192 ${a.answer.value_label}` : ""}`;
     function destLabel(v) {
         const part = (x) => x ? (x.name || (x.new || {}).name || "") : "";
@@ -1478,7 +1480,7 @@ function render({ model, el }) {
         const writes = (p) => target.writers == null ? "" : target.writers.includes(p.value) ? ` \u00b7 can write on ${target.ws}` : ` \u00b7 no write on ${target.ws}`;
         const pnote = (p) => (p.type === "Group" ? "group" : p.type && p.type !== "User" ? String(p.type).toLowerCase() : !p.can_update_state ? `${p.role || "no role"}: can read, cannot save` : p.role || "") + writes(p);
         const n = target.n || 0;
-        const modes = target.run ? `<div class="slls-p2f-muted" data-testid="ask-run-mode">They approve and run ${esc(num(n))} operation(s) under their own identity${target.ws ? `, in ${esc(target.ws)}` : ""}.${target.writers && target.writers.length ? ` Can write there: ${esc(target.writers.slice(0, 4).join(", "))}.` : ""}</div>` : target.decide ? `<div class="gl-seg" role="radiogroup" aria-label="What to ask"><button role="radio" aria-checked="${mode === "decide"}" class="${mode === "decide" ? "on" : ""}" data-ask-mode="decide">Decide it</button><button role="radio" aria-checked="${mode === "review"}" class="${mode === "review" ? "on" : ""}" data-ask-mode="review" ${choice ? "" : 'disabled title="Choose an answer on the card first"'}>Review my choice</button></div>`
+        const modes = target.run ? `<div class="slls-p2f-muted" data-testid="ask-run-mode">They ${target.left ? `decide what is still open (${esc(target.left)}), then ` : ""}approve and run ${esc(num(n))} operation(s) under their own identity${target.ws ? `, in ${esc(target.ws)}` : ""}.${target.writers && target.writers.length ? ` Can write there: ${esc(target.writers.slice(0, 4).join(", "))}.` : ""}</div>` : target.decide ? `<div class="gl-seg" role="radiogroup" aria-label="What to ask"><button role="radio" aria-checked="${mode === "decide"}" class="${mode === "decide" ? "on" : ""}" data-ask-mode="decide">Decide it</button><button role="radio" aria-checked="${mode === "review"}" class="${mode === "review" ? "on" : ""}" data-ask-mode="review" ${choice ? "" : 'disabled title="Choose an answer on the card first"'}>Review my choice</button></div>`
             : `<div class="slls-p2f-muted">Already decided, so they are asked to review it.</div>`;
         return `<div class="gl-askform" data-testid="wl-ask-form" role="group" aria-label="Ask someone about this decision">
             <div class="gl-askform-h">${I.users}<b>${esc(target.title || "Ask someone about this decision")}</b></div>
@@ -1860,24 +1862,30 @@ function render({ model, el }) {
     }
     // Work handed to someone who can run it (FR-30, FR-44): what was asked of this person,
     // and what this person cannot run, by workspace, with who can.
+    const OPEN_TEXT = { connection: "connection", guided: "guided setup", workspace_id: "workspace", lakehouse_id: "lakehouse", representation: "files or tables" };
+    function openText(open) {
+        return Object.keys(open || {}).map((k) => OPEN_TEXT[k] || label(k).toLowerCase()).join(", ");
+    }
     function handoffHtml() {
         const hf = (model.get("tasks") || {}).handoff || {};
         const mine = (hf.for_me || []).map((a) => {
             const todo = a.ready - a.approved;
             const approveBtn = a.ready ? `<button class="slls-p2f-btn primary" data-ask-approve="${esc(a.id)}" data-digest="${esc(a.digest)}" ${todo > 0 ? busyAttr() : "disabled"}>${I.check}<span>${todo > 0 ? `Approve these ${esc(num(a.ready))}` : `${esc(num(a.approved))} approved`}</span></button>` : "";
             const note = a.note ? `<blockquote class="gl-asknote">${esc(a.note)}</blockquote>` : "";
-            const notReady = a.total - a.ready - a.applied;
-            return `<div class="gl-askband mine" data-testid="run-asked">${ava(a.by)}<div class="tx"><div><b>${esc(a.by)} asked you to approve and run ${a.label ? esc(a.label) : `${esc(num(a.total))} operation${a.total === 1 ? "" : "s"}`}</b> <span class="slls-p2f-muted">\u00b7 ${esc(ago(a.at))}</span></div>${note}<div class="slls-p2f-muted">${esc(num(a.ready))} ready for you${a.approved ? `, ${esc(num(a.approved))} approved` : ""}${a.applied ? `, ${esc(num(a.applied))} applied` : ""}${notReady > 0 ? `, ${esc(num(notReady))} not ready for you (see their details)` : ""}. Your approval is your own; Execute approved runs them.</div></div>${approveBtn}</div>`;
+            const notReady = a.total - a.ready - a.applied - (a.decide || 0);
+            const decideBtn = a.decide ? `<button class="slls-p2f-btn" data-home-go="decide" data-ask-open data-testid="run-asked-decide">${I.users}<span>Decide ${esc(num(a.decide))}</span></button>` : "";
+            return `<div class="gl-askband mine" data-testid="run-asked">${ava(a.by)}<div class="tx"><div><b>${esc(a.by)} asked you to ${a.decide ? "decide what is left, then approve and run" : "approve and run"} ${a.label ? esc(a.label) : `${esc(num(a.total))} operation${a.total === 1 ? "" : "s"}`}</b> <span class="slls-p2f-muted">\u00b7 ${esc(ago(a.at))}</span></div>${note}<div class="slls-p2f-muted">${esc(num(a.ready))} ready for you${a.approved ? `, ${esc(num(a.approved))} approved` : ""}${a.applied ? `, ${esc(num(a.applied))} applied` : ""}${a.decide ? `, ${esc(num(a.decide))} still need${a.decide === 1 ? "s" : ""} your decision (${esc((a.open || []).map((k) => OPEN_TEXT[k] || label(k).toLowerCase()).join(", "))}; under Assigned to you in Decide)` : ""}${notReady > 0 ? `, ${esc(num(notReady))} not ready for you yet (see their details)` : ""}. Your approval is your own; Execute approved runs them.</div></div>${decideBtn}${approveBtn}</div>`;
         }).join("");
         const groups = (hf.blocked || []).map((g) => {
             const kinds = Object.entries(g.kinds || {}).map(([k, n]) => `${num(n)} ${(KIND_LABEL[k] || label(k)).toLowerCase()}`).join(", ");
             const writers = g.writers == null ? "" : g.writers.length ? `Can write there: ${g.writers.slice(0, 4).join(", ")}${g.writers.length > 4 ? ` and ${num(g.writers.length - 4)} more` : ""}.` : "Nobody listed on it can write there.";
-            const ask = g.request ? `<div class="gl-askband" data-testid="run-waiting">${ava(g.request.to)}<div class="tx"><b>Waiting on ${esc(g.request.to)} to run</b> <span class="slls-p2f-muted">\u00b7 asked ${esc(ago(g.request.at))}</span>${g.request.note ? `<blockquote class="gl-asknote">${esc(g.request.note)}</blockquote>` : ""}</div>${g.request.by_me ? `<button class="slls-p2f-link" data-ask-withdraw="${esc(g.request.id)}" ${busyAttr()}>Withdraw</button>` : ""}</div>`
+            const ask = g.request ? `<div class="gl-askband" data-testid="run-waiting">${ava(g.request.to)}<div class="tx"><b>Waiting on ${esc(g.request.to)} to run</b> <span class="slls-p2f-muted">\u00b7 asked ${esc(ago(g.request.at))}${g.request.ran ? ` \u00b7 ${esc(g.request.to)} ran ${esc(num(g.request.ran))} of ${esc(num(g.request.asked))} so far` : ""}</span>${g.request.note ? `<blockquote class="gl-asknote">${esc(g.request.note)}</blockquote>` : ""}</div>${g.request.by_me ? `<button class="slls-p2f-link" data-ask-withdraw="${esc(g.request.id)}" ${busyAttr()}>Withdraw</button>` : ""}</div>`
                 : `<button class="slls-p2f-btn primary" data-ask-run="${esc(g.workspace_id)}" data-ws="${esc(g.workspace)}" data-n="${esc(g.count)}" data-testid="run-ask">${I.users}<span>Ask someone\u2026</span></button>`;
-            return `<div class="gl-runblock" data-testid="run-blocked"><div class="tx"><b>${esc(num(g.count))} operation${g.count === 1 ? "" : "s"} need someone with write on ${esc(g.workspace)}</b><div class="slls-p2f-muted">You have ${esc(g.role)} there. ${esc(kinds)}. ${esc(writers)}</div></div>${ask}</div>`;
+            const left = [g.ready ? `${num(g.ready)} ready to run` : "", g.decide ? `${num(g.decide)} still need${g.decide === 1 ? "s" : ""} a decision (${openText(g.open)})` : "", g.waits ? `${num(g.waits)} wait${g.waits === 1 ? "s" : ""} for ${g.decide ? "those" : "other work"}` : ""].filter(Boolean);
+            return `<div class="gl-runblock" data-testid="run-blocked"><div class="tx"><b>${esc(num(g.count))} operation${g.count === 1 ? "" : "s"} in ${esc(g.workspace)} need someone with write</b>${left.length ? `<div data-testid="run-left">${left.map(esc).join(" \u00b7 ")}</div>` : ""}<div class="slls-p2f-muted">You have ${esc(g.role)} there. ${esc(kinds)}. ${esc(writers)}</div></div>${ask}</div>`;
         }).join("");
         return (mine ? `<div data-testid="run-for-me">${card(I.users, "Asked of you", mine)}</div>` : "")
-            + (groups ? card(I.alert, "Needs someone who can write there", `<p class="slls-p2f-hint">These are ready but your identity cannot write to their workspace, so they are not in what you approve. Ask someone who can to approve and run them under their own identity.</p>${groups}`) : "");
+            + (groups ? card(I.alert, "Needs someone who can write there", `<p class="slls-p2f-hint">Your identity cannot write to these workspaces, so their work is not in what you approve. Ask someone who can: they decide anything still open, then approve and run it under their own identity.</p>${groups}`) : "");
     }
     function landingReadinessCard() {
         const landing = model.get("landing") || {};
@@ -2487,7 +2495,8 @@ function render({ model, el }) {
             const grp = g.find((x) => x.workspace_id === wsId) || {};
             s.askFor = null; s.ask = { mode: "run" };
             s.askTarget = { run: true, run_ws: wsId, op_id: op ? op.op_id : null, ws, writers: grp.writers == null ? null : grp.writers, n: op ? 1 : Number(d.n || 0), decide: false,
-                label: op ? (op.title || "An operation") : `${num(Number(d.n || 0))} operation(s) in ${ws}`, title: op ? `Ask someone to run \u201c${op.title || "this operation"}\u201d` : `Ask someone to approve and run the work in ${ws}` };
+                left: op ? ((op.run_blocked || {}).open || []).map((k) => OPEN_TEXT[k] || label(k).toLowerCase()).join(", ") : openText(grp.open),
+                label: op ? (op.title || "An operation") : `${num(Number(d.n || 0))} operation(s) in ${ws}`, title: op ? `Ask someone to run \u201c${op.title || "this operation"}\u201d` : grp.decide ? `Ask someone to decide and run the work in ${ws}` : `Ask someone to approve and run the work in ${ws}` };
             draw(); const i = root.querySelector('[data-ask-field="person"]'); if (i) i.focus();
             return;
         }
@@ -4125,13 +4134,14 @@ class MigrationController(DestinationsMixin):
         )
 
     def _run_blocked_rows(self) -> List[Dict[str, Any]]:
-        """Ready work this person cannot run: no write role on its workspace."""
+        """Work this person cannot run (no write role on its workspace) that someone
+        who can write there can finish: run it, or decide what is open and run it."""
 
         return [
             r
             for r in self.rows
-            if (r.get("run_blocked") or {}).get("ready")
-            and r.get("status") == "blocked"
+            if (r.get("run_blocked") or {}).get("need") in ("run", "decide", "waits")
+            and r.get("status") in ("blocked", "needs_decision")
         ]
 
     def _writers(self, workspace_id: str) -> Optional[List[str]]:
@@ -4176,10 +4186,21 @@ class MigrationController(DestinationsMixin):
                     "role": rb["role"],
                     "count": 0,
                     "kinds": {},
+                    "ready": 0,
+                    "decide": 0,
+                    "waits": 0,
+                    "open": {},
                 },
             )
             g["count"] += 1
             g["kinds"][row["kind"]] = g["kinds"].get(row["kind"], 0) + 1
+            need = rb.get("need")
+            g["ready" if need == "run" else need] += 1
+            for aspect in rb.get("open") or []:
+                g["open"][aspect] = g["open"].get(aspect, 0) + 1
+        for ws, g in groups.items():
+            g["writers"] = self._writers(ws)
+        by_id = {r["op_id"]: r for r in self.rows}
         for ws, g in groups.items():
             request = next(
                 (
@@ -4190,8 +4211,14 @@ class MigrationController(DestinationsMixin):
                 None,
             )
             g["request"] = self._ask_view(request, me) if request else None
-            g["writers"] = self._writers(ws)
-        by_id = {r["op_id"]: r for r in self.rows}
+            if request:
+                asked = (request.get("ask") or {}).get("op_ids") or []
+                g["request"]["ran"] = sum(
+                    1
+                    for o in asked
+                    if (by_id.get(o) or {}).get("outcome") == contract.APPLIED
+                )
+                g["request"]["asked"] = len(asked)
         for_me = []
         for c in open_runs:
             view = self._ask_view(c, me)
@@ -4200,11 +4227,14 @@ class MigrationController(DestinationsMixin):
             op_ids = (c.get("ask") or {}).get("op_ids") or []
             rows = [by_id[o] for o in op_ids if o in by_id]
             ready = [r for r in rows if is_ready(r)]
+            to_decide = [r for r in rows if open_decisions(r)]
             for_me.append(
                 dict(
                     view,
                     total=len(op_ids),
                     ready=len(ready),
+                    decide=len(to_decide),
+                    open=sorted({a for r in to_decide for a in open_decisions(r)}),
                     approved=sum(1 for r in rows if r.get("approval") == "approved"),
                     applied=sum(1 for r in rows if r.get("outcome") == "applied"),
                     digest=selection_digest(ready),
@@ -4255,8 +4285,9 @@ class MigrationController(DestinationsMixin):
         )
 
     def _answer_runs(self) -> None:
-        """A request to run is answered once every asked operation was run, with the
-        outcomes (whoever ran them)."""
+        """A request to run is answered once everything asked that could run has run,
+        with the outcomes (whoever ran them); work still open (a decision, guided
+        setup) is counted as such and stays assigned."""
 
         from sempy_labs.migration._purview_to_fabric._proposals import (
             asks,
@@ -4269,19 +4300,33 @@ class MigrationController(DestinationsMixin):
             ask = c.get("ask") or {}
             if ask.get("mode") != "run" or c.get("resolved_by"):
                 continue
-            tasks = [session.state.get("tasks", o) for o in ask.get("op_ids") or []]
-            if not tasks or any(t is None for t in tasks):
+            by_id = {r["op_id"]: r for r in self.rows}
+            op_ids = ask.get("op_ids") or []
+            tasks = {o: session.state.get("tasks", o) for o in op_ids}
+            if not any(tasks.values()):
+                continue
+            # Nothing that could still run now (ready or approved) is left out.
+            if any(
+                tasks[o] is None
+                and (
+                    is_ready(by_id.get(o) or {})
+                    or (by_id.get(o) or {}).get("approval") == "approved"
+                )
+                for o in op_ids
+            ):
                 continue
             outcomes: Dict[str, int] = {}
-            for t in tasks:
-                outcomes[t.get("status") or "pending"] = (
-                    outcomes.get(t.get("status") or "pending", 0) + 1
-                )
+            for t in tasks.values():
+                key = (t or {}).get("status") or "still open"
+                outcomes[key] = outcomes.get(key, 0) + 1
             if outcomes.get("pending"):
                 continue
+            # What ran first, then what is still open.
             text = ", ".join(
                 f"{n:,} {label}"
-                for label, n in sorted(outcomes.items(), key=lambda kv: -kv[1])
+                for label, n in sorted(
+                    outcomes.items(), key=lambda kv: (kv[0] == "still open", -kv[1])
+                )
             )
             resolve_ask(session, c["comment_id"], "ran", text, outcomes=outcomes)
             answered = True

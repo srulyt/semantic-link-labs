@@ -58,6 +58,7 @@ from sempy_labs.migration._purview_to_fabric._matching import (
     match_assets,
 )
 from sempy_labs.migration._purview_to_fabric._planning import (
+    open_decisions,
     BLOCKED,
     DONE,
     NOOP,
@@ -107,6 +108,7 @@ _NEEDS_WRITE = "Needs Contributor on '"
 # Blockers that only say this actor's own access to the workspace falls short.
 _OWN_ACCESS = (_NEEDS_WRITE, SHORTCUTS_UNREADABLE, LAKEHOUSE_UNREADABLE)
 _WAITING = "Waiting for its prerequisite"
+
 
 # Operations only a Fabric administrator can perform; a denied administrator
 # preflight blocks them for the current actor (AC-30.3).
@@ -2513,26 +2515,43 @@ class MigrationSession:
         if not lacking:
             return
         by_id = {op["op_id"]: op for op in operations}
-        runnable = {i for i in lacking if by_id[i]["status"] == READY}
-        changed = True
-        while changed:
-            changed = False
-            for i in lacking:
-                op = by_id[i]
-                if i in runnable or op["status"] != BLOCKED:
-                    continue
-                own = all(
-                    b.startswith(_OWN_ACCESS) or b.startswith(_WAITING)
-                    for b in op["blockers"]
-                )
-                deps_ok = all(
-                    d in runnable or by_id[d]["status"] in (DONE, NOOP, READY)
-                    for d in op.get("depends_on") or []
-                    if d in by_id
-                )
-                if own and deps_ok:
-                    runnable.add(i)
-                    changed = True
+
+        def own_only(op):
+            return all(
+                b.startswith(_OWN_ACCESS) or b.startswith(_WAITING)
+                for b in op["blockers"]
+            )
+
+        def deps_in(op, group):
+            return all(
+                d in group or by_id[d]["status"] in (DONE, NOOP, READY)
+                for d in op.get("depends_on") or []
+                if d in by_id
+            )
+
+        def fixpoint(group, admits):
+            changed = True
+            while changed:
+                changed = False
+                for i in lacking:
+                    if i not in group and admits(by_id[i], group):
+                        group.add(i)
+                        changed = True
+            return group
+
+        # Ready for someone who can write there: nothing else is in the way.
+        runnable = fixpoint(
+            {i for i in lacking if by_id[i]["status"] == READY},
+            lambda op, g: op["status"] == BLOCKED
+            and not open_decisions(op)
+            and own_only(op)
+            and deps_in(op, g),
+        )
+        # What someone with write can finish: decide what is open, then run.
+        handable = fixpoint(
+            set(runnable) | {i for i in lacking if open_decisions(by_id[i])},
+            lambda op, g: own_only(op) and deps_in(op, g),
+        )
         names: Dict[str, Optional[str]] = {}
         for i, workspace in lacking.items():
             op = by_id[i]
@@ -2543,12 +2562,25 @@ class MigrationSession:
                     names[workspace] = None
             name = names[workspace] or workspace
             role = _ROLE_TEXT.get(roles.get(workspace), roles.get(workspace))
+            opened = open_decisions(op)
             op["run_blocked"] = {
                 "workspace_id": workspace,
                 "workspace_name": name,
                 "role": role,
                 # Ready for someone who can write there (as opposed to still open).
                 "ready": i in runnable,
+                # run: only write is missing; decide: decisions are open too (listed);
+                # waits: for work that is; other: blocked for another reason as well.
+                "need": (
+                    "run"
+                    if i in runnable
+                    else (
+                        "decide"
+                        if opened and i in handable
+                        else "waits" if i in handable else "other"
+                    )
+                ),
+                "open": opened,
             }
             if op["status"] in (READY, BLOCKED):
                 reason = (

@@ -99,3 +99,10 @@ def test_ren_approves_and_runs_what_was_asked_in_the_real_widget():
         "run_assignee.js",
         P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":ren_asked_to_run",
     )
+
+
+def test_work_with_open_decisions_is_handed_over_in_the_real_widget():
+    _run(
+        "run_handoff_open.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":adi_leaves_decisions",
+    )

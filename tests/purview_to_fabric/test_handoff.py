@@ -15,7 +15,10 @@ DESC = f"item_description|{fakes.WS_SALES}/{fakes.ITEM_LH}"
 
 def _fabric():
     fabric = fakes.FakeFabric(admin=True)
-    fabric.roles = {ADI: {fakes.WS_SALES: "read"}, REN: {fakes.WS_SALES: "write"}}
+    fabric.roles = {
+        ADI: {fakes.WORKSPACE_ID: "write", fakes.WS_SALES: "read"},
+        REN: {fakes.WORKSPACE_ID: "write", fakes.WS_SALES: "write"},
+    }
     fabric.principals[fakes.WS_SALES] = [
         {
             "object_id": "oid-ren",
@@ -51,6 +54,8 @@ def test_ready_work_in_a_workspace_the_actor_cannot_write_is_blocked_for_them():
         "workspace_name": "Sales EMEA",
         "role": "Viewer",
         "ready": True,
+        "need": "run",
+        "open": [],
     }
     assert "Needs Contributor on 'Sales EMEA'; you have Viewer" in op["blockers"][-1]
     # Not approvable by Adi, alone or as part of "every ready operation".
@@ -65,7 +70,7 @@ def test_ready_work_in_a_workspace_the_actor_cannot_write_is_blocked_for_them():
 
 def test_open_work_there_can_still_be_decided_and_says_who_runs_it():
     fabric = _fabric()
-    fabric.roles[ADI][fakes.WS_SALES] = None
+    fabric.roles[ADI] = {}  # no role in either workspace
     adi, _ = fakes.make_session(
         store=MemoryStateStore(), fabric=fabric, fabric_assets=True, landing_assets=True
     )
@@ -148,7 +153,8 @@ def test_adi_asks_ren_to_run_ren_approves_and_runs_and_adi_sees_the_outcome():
 def test_the_happy_path_handoff_runs_every_shortcut():
     ren, rw, fabric = happy_path.ren_asked_to_run()
     (asked,) = rw.tasks["handoff"]["for_me"]
-    assert asked["total"] == asked["ready"] == len(happy_path.SALES_SHORTCUTS)
+    # The Sales mirror is asked too; its connection and guided setup are still open.
+    assert asked["ready"] == len(happy_path.SALES_SHORTCUTS) and asked["total"] == 9
     ren.handle(
         {"action": "ask_approve", "ask_id": asked["id"], "digest": asked["digest"]}
     )
@@ -157,7 +163,7 @@ def test_the_happy_path_handoff_runs_every_shortcut():
         if not rw.execution.get("running"):
             break
     answer = rw.decide["worklist"]["asks"]["answered"][0]["answer"]
-    assert answer["value_label"] == f"{len(happy_path.SALES_SHORTCUTS)} applied"
+    assert answer["value_label"] == "4 applied, 5 still open"
 
 
 def test_a_run_request_needs_blocked_work():
@@ -179,7 +185,7 @@ def test_work_blocked_by_reads_a_viewer_cannot_make_is_still_handed_over():
         assert op["blockers"][0].startswith("Needs Contributor on 'Sales'")
         assert "Existing shortcuts in the lakehouse cannot be read." in op["blockers"]
     (group,) = aw.tasks["handoff"]["blocked"]
-    assert group["count"] == len(ops) and group["role"] == "Viewer"
+    assert group["ready"] == len(ops) and group["role"] == "Viewer"
     # Work blocked for another reason (an open decision) is not asked to be run.
     others = [o for o in plan if o.get("run_blocked") and o["status"] == "blocked"]
     others = [o for o in others if o["kind"] != "create_shortcut"]
@@ -205,3 +211,94 @@ def test_a_view_only_workspace_can_be_picked_and_ranks_below_writable_ones():
     assert names == ["lh_sales", "lh_sales_archive"]
     rec = aw.dest_pick["rec"]["workspace"]
     assert rec["name"] == "Sales" and rec["view_only"]
+
+
+def _ask_ren_to_run(adi, aw):
+    (group,) = aw.tasks["handoff"]["blocked"]
+    adi.handle(
+        {
+            "action": "ask",
+            "mode": "run",
+            "run_ws": group["workspace_id"],
+            "person": "Ren (ren@contoso.com)",
+            "note": "Please choose the connection and run them.",
+            "label": f"{group['count']} operations in Sales",
+        }
+    )
+    return group
+
+
+def test_work_with_decisions_still_open_is_handed_over_with_what_is_left():
+    # Seen in Fabric: the shortcuts also lacked their connection, and the mirror its
+    # connection and guided setup, so nothing was offered to someone who can write.
+    adi, aw, _ = happy_path.adi_leaves_decisions()
+    (group,) = aw.tasks["handoff"]["blocked"]
+    assert group["workspace"] == "Sales" and group["count"] == 9
+    assert (group["ready"], group["decide"], group["waits"]) == (0, 5, 4)
+    assert group["open"] == {"connection": 5, "guided": 1}
+    needs = {
+        o["kind"]: o["run_blocked"]["need"]
+        for o in adi.session.plan()["operations"]
+        if o.get("run_blocked")
+    }
+    assert needs["create_shortcut"] == "decide" and needs["start_mirror"] == "waits"
+
+
+def test_a_reopened_migration_shows_the_handoff_on_run():
+    adi, aw, fabric = happy_path.adi_leaves_decisions()
+    again, w2, _ = happy_path.controller(
+        store=adi.session.store, fabric=fabric, actor=ADI, plan=False
+    )
+    again.handle({"action": "plan"})
+    (group,) = w2.tasks["handoff"]["blocked"]
+    assert group["count"] == 9 and group["decide"] == 5
+
+
+def test_ren_decides_what_is_left_and_runs_it_and_adi_sees_the_progress():
+    adi, aw, fabric = happy_path.adi_leaves_decisions()
+    _ask_ren_to_run(adi, aw)
+    ren, rw, _ = happy_path.controller(
+        store=adi.session.store, fabric=fabric, actor=REN
+    )
+    (asked,) = rw.tasks["handoff"]["for_me"]
+    assert (asked["total"], asked["ready"], asked["decide"]) == (9, 0, 5)
+    assert asked["open"] == ["connection", "guided"]
+    # The decisions lead Ren's Worklist (they are assigned to him).
+    worklist = rw.decide["worklist"]
+    assert worklist["asks"]["mine"] >= 1 and worklist["rows"][0]["mine"]
+    lake = next(
+        k
+        for k, c in fabric.connections.items()
+        if c.get("displayName") == "contososales lake"
+    )
+    ren._publish_plan(
+        ren.session.decide_many(
+            [
+                (f"shortcut|data_map:asset:{g}", "connection", lake)
+                for g in happy_path.SALES_SHORTCUTS
+            ]
+        )
+    )
+    (asked,) = rw.tasks["handoff"]["for_me"]
+    assert asked["ready"] == len(happy_path.SALES_SHORTCUTS)
+    ren.handle(
+        {"action": "ask_approve", "ask_id": asked["id"], "digest": asked["digest"]}
+    )
+    for _ in range(10):
+        ren.handle({"action": "execute"})
+        if not rw.execution.get("running"):
+            break
+    assert sum(1 for w in fabric.writes if w[0] == "create_shortcut") == 4
+
+    # The run is answered with what ran; the mirror work stays open, assigned to Ren.
+    answer = rw.decide["worklist"]["asks"]["answered"][0]["answer"]
+    assert (
+        answer["action"] == "ran" and answer["value_label"] == "4 applied, 5 still open"
+    )
+    fabric._actor = ADI
+    adi.handle({"action": "plan"})
+    (group,) = aw.tasks["handoff"]["blocked"]
+    assert group["count"] == 5 and group["request"] is None
+    assert aw.home["asks"]["answered"][0]["answer"]["value_label"].startswith(
+        "4 applied"
+    )

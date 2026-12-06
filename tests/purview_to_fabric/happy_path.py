@@ -643,9 +643,12 @@ def ren_arrives():
 SALES_SHORTCUTS = ("h-customers", "h-orders", "h-products", "h-returns")
 
 
-def adi_cannot_write():
+def adi_cannot_write(decide_connection: bool = True):
     """Adi (Viewer on 'Sales') has decided where Sales lands and which connection reads
-    it; its four shortcuts are ready, but only for someone who can write to 'Sales'."""
+    it; its four shortcuts are ready, but only for someone who can write to 'Sales'.
+
+    Without ``decide_connection`` (as seen in Fabric) the connection is still open too:
+    someone with write decides it and runs them."""
 
     fabric = HappyFabric()
     sales = next(w["id"] for w in fabric.list_workspaces() if w["name"] == "Sales")
@@ -689,16 +692,27 @@ def adi_cannot_write():
             },
         }
     )
-    lake = next(
-        k
-        for k, c in fabric.connections.items()
-        if c.get("displayName") == "contososales lake"
-    )
-    plan = ctl.session.decide_many(
-        [(f"shortcut|data_map:asset:{g}", "connection", lake) for g in SALES_SHORTCUTS]
-    )
-    ctl._publish_plan(plan)
+    if decide_connection:
+        lake = next(
+            k
+            for k, c in fabric.connections.items()
+            if c.get("displayName") == "contososales lake"
+        )
+        plan = ctl.session.decide_many(
+            [
+                (f"shortcut|data_map:asset:{g}", "connection", lake)
+                for g in SALES_SHORTCUTS
+            ]
+        )
+        ctl._publish_plan(plan)
     return ctl, widget, fabric
+
+
+def adi_leaves_decisions():
+    """Adi (Viewer on 'Sales') chose where Sales lands but not which connection reads
+    it: the Sales work needs someone with write to decide what is left and run it."""
+
+    return adi_cannot_write(decide_connection=False)
 
 
 def ren_asked_to_run():
