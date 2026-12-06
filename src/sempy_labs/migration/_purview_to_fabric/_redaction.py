@@ -7,7 +7,7 @@ Secret values, on the other hand, are never persisted, logged or exported.
 
 import json
 import re
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 
 REDACTED = "<redacted>"
 
@@ -148,3 +148,22 @@ def safe_detail(body: Any, limit: int = 400) -> str:
         text = json.dumps(redacted, ensure_ascii=False, default=str)
     text, _ = redact_text(text)
     return text[:limit]
+
+
+_JAVA_MARKERS = re.compile(
+    r"(org\.apache\.|py4j|java\.lang\.|An error occurred while calling o\d+|"
+    r"\bTrace:|MetaException|HiveException)"
+)
+
+
+def plain_detail(text: Optional[str]) -> Optional[str]:
+    """An outcome detail without Java or Spark internals: the part before them, with a
+    note that technical details are left out (they stay in the log)."""
+
+    if not text:
+        return text
+    found = _JAVA_MARKERS.search(text)
+    if not found:
+        return text
+    head = text[: found.start()].rstrip(" :;,(-")
+    return (head or "A Spark error occurred") + " (technical details are in the log)."

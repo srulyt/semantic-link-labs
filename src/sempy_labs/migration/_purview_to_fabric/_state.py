@@ -17,9 +17,9 @@ import contextlib
 import copy
 import json
 import os
+import re
 import threading
 import time
-import uuid
 from typing import Any, Callable, Dict, List, Optional
 from uuid import UUID
 
@@ -37,7 +37,40 @@ from sempy_labs.migration._purview_to_fabric._quiet import quiet_output
 
 
 class LeaseUnavailableError(Exception):
-    """Exclusive execution of an operation cannot be established (AC-14.3)."""
+    """Exclusive execution of an operation cannot be established.
+
+    ``technical`` keeps the underlying error (for example a Spark or Java message)
+    for the log and the technical details; the message itself is plain text."""
+
+    def __init__(self, message: str, technical: Optional[str] = None):
+        super().__init__(message)
+        self.technical = technical
+
+
+_JAVA_FRAME = re.compile(r"^\s*(at |Trace:|py4j\.|\.\.\. \d+ more|Caused by:)")
+
+
+def exception_text(exc: BaseException, limit: int = 600) -> str:
+    """An exception's message, safe to call on any exception: a py4j error whose Java
+    side can no longer be read (seen in Fabric: 'An error occurred while calling
+    oNNNN.toString') gives its type name. Java stack frames are left out."""
+
+    try:
+        text = str(exc)
+    except Exception:
+        text = ""
+    if not text:
+        try:
+            java = getattr(exc, "java_exception", None)
+            text = str(java.getMessage()) if java is not None else ""
+        except Exception:
+            text = ""
+    lines = [
+        line.rstrip()
+        for line in (text or type(exc).__name__).splitlines()
+        if line.strip() and not _JAVA_FRAME.match(line)
+    ]
+    return " ".join(lines)[:limit] or type(exc).__name__
 
 
 class UnsupportedTableError(Exception):
@@ -837,6 +870,13 @@ _LEASE_SCHEMA = (
 )
 
 
+def _lease_error(exc: BaseException) -> LeaseUnavailableError:
+    return LeaseUnavailableError(
+        "The migration state could not be locked for this operation.",
+        technical=f"{type(exc).__name__}: {exception_text(exc)}",
+    )
+
+
 class LakehouseStateStore(StateStore):
     """Stores migration state as append-only Delta tables in a lakehouse.
 
@@ -1352,25 +1392,43 @@ class LakehouseStateStore(StateStore):
         holder is re-read afterwards and returned.
         """
 
-        spark = self._spark()
+        try:
+            spark = self._spark()
+        except LeaseUnavailableError:
+            raise
+        except Exception as exc:
+            raise _lease_error(exc) from exc
         path = self._path("leases")
         now = time.time()
         lease = _lease(migration_id, op_id, owner, actor, now, ttl_seconds)
-        view = f"p2f_lease_claim_{uuid.uuid4().hex}"
-        # Every value reaches Spark as data (a temp view or column literals), never
-        # as SQL text: operation IDs contain source names such as tag names.
-        spark.createDataFrame([lease]).createOrReplaceTempView(view)
+        # The Delta merge API on the table's path, not SQL: 'MERGE INTO delta.`path`'
+        # goes through the catalog, and for a second person in a notebook whose
+        # default lakehouse someone else attached the Hive metastore refuses it (seen
+        # in Fabric: 'Unable to fetch mwc token'). Values reach Spark as data.
         try:
-            spark.sql(f"""MERGE INTO delta.`{path}` AS t USING {view} AS s
-                ON t.migration_id = s.migration_id AND t.op_id = s.op_id
-                WHEN MATCHED AND (t.owner = s.owner OR t.expires_at <= s.acquired_at)
-                    THEN UPDATE SET *
-                WHEN NOT MATCHED THEN INSERT *""")
+            from delta.tables import DeltaTable
+            from pyspark.sql.functions import col
+
+            source = spark.createDataFrame([lease], _LEASE_SCHEMA)
+            (
+                DeltaTable.forPath(spark, path)
+                .alias("t")
+                .merge(
+                    source.alias("s"),
+                    (col("t.migration_id") == col("s.migration_id"))
+                    & (col("t.op_id") == col("s.op_id")),
+                )
+                .whenMatchedUpdateAll(
+                    condition=(col("t.owner") == col("s.owner"))
+                    | (col("t.expires_at") <= col("s.acquired_at"))
+                )
+                .whenNotMatchedInsertAll()
+                .execute()
+            )
         except Exception as exc:
-            if "Concurrent" not in type(exc).__name__ and "Concurrent" not in str(exc):
-                raise LeaseUnavailableError(str(exc)) from exc
-        finally:
-            spark.catalog.dropTempView(view)
+            text = exception_text(exc)
+            if "Concurrent" not in type(exc).__name__ and "Concurrent" not in text:
+                raise _lease_error(exc) from exc
         try:
             from pyspark.sql.functions import col, lit
 
@@ -1384,7 +1442,7 @@ class LakehouseStateStore(StateStore):
                 .collect()
             )
         except Exception as exc:
-            raise LeaseUnavailableError(str(exc)) from exc
+            raise _lease_error(exc) from exc
         if len(rows) != 1:
             raise LeaseUnavailableError(
                 f"The lease of operation {op_id} is not unique."
@@ -1395,8 +1453,11 @@ class LakehouseStateStore(StateStore):
         from delta.tables import DeltaTable
         from pyspark.sql.functions import col, lit
 
-        spark = self._spark()
-        table = DeltaTable.forPath(spark, self._path("leases"))
+        try:
+            spark = self._spark()
+            table = DeltaTable.forPath(spark, self._path("leases"))
+        except Exception:
+            return  # the lease simply expires after its time-to-live
         condition = (
             (col("migration_id") == lit(migration_id))
             & (col("op_id") == lit(op_id))
@@ -1407,9 +1468,8 @@ class LakehouseStateStore(StateStore):
                 table.update(condition=condition, set={"expires_at": lit(0.0)})
                 return
             except Exception as exc:
-                if "Concurrent" not in type(exc).__name__ and "Concurrent" not in str(
-                    exc
-                ):
+                text = exception_text(exc)
+                if "Concurrent" not in type(exc).__name__ and "Concurrent" not in text:
                     return  # the lease simply expires after its time-to-live
                 time.sleep(0.2)
 

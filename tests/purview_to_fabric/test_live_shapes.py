@@ -1202,3 +1202,149 @@ def test_workspace_role_assignments_become_assignable_people(monkeypatch):
         "Migration team (group)",
         "p2f-automation (service principal)",
     ]
+
+
+class _Expr:
+    def __init__(self, text):
+        self.text = text
+
+    def _op(self, other, sign):
+        return _Expr(f"({self.text} {sign} {getattr(other, 'text', repr(other))})")
+
+    def __eq__(self, other):  # noqa: D105
+        return self._op(other, "==")
+
+    def __le__(self, other):
+        return self._op(other, "<=")
+
+    def __and__(self, other):
+        return self._op(other, "&")
+
+    def __or__(self, other):
+        return self._op(other, "|")
+
+    __hash__ = None
+
+
+class _LeaseTable:
+    """A Delta lease table driven only through the path-based merge API."""
+
+    def __init__(self):
+        self.rows, self.conditions = [], []
+
+    def merge_one(self, lease, update_condition):
+        self.conditions.append(update_condition.text)
+        for row in self.rows:
+            if (row["migration_id"], row["op_id"]) == (
+                lease["migration_id"],
+                lease["op_id"],
+            ):
+                if row["owner"] == lease["owner"] or (
+                    row["expires_at"] <= lease["acquired_at"]
+                ):
+                    row.update(lease)
+                return
+        self.rows.append(dict(lease))
+
+
+def _merge_lease_store(monkeypatch, fail=None):
+    import sys
+    import types
+
+    store, spark, path = _lease_store(monkeypatch, existing=[])
+    table = _LeaseTable()
+
+    class _Merge:
+        def __init__(self, source):
+            self.source, self.update = source, None
+
+        def whenMatchedUpdateAll(self, condition):
+            self.update = condition
+            return self
+
+        def whenNotMatchedInsertAll(self):
+            return self
+
+        def execute(self):
+            if fail is not None:
+                raise fail
+            table.merge_one(self.source.lease, self.update)
+
+    class _Delta:
+        def alias(self, name):
+            return self
+
+        def merge(self, source, on):
+            return _Merge(source)
+
+    delta = sys.modules["delta.tables"]
+    delta.DeltaTable = SimpleNamespace(
+        isDeltaTable=lambda s, p: True, forPath=lambda s, p: _Delta()
+    )
+
+    spark.createDataFrame = lambda rows, schema=None: SimpleNamespace(
+        lease=rows[0], alias=lambda name: SimpleNamespace(lease=rows[0])
+    )
+
+    def matching(cond):
+        return [
+            SimpleNamespace(asDict=lambda r=r: dict(r))
+            for r in table.rows
+            if repr(r["op_id"]) in cond.text and repr(r["migration_id"]) in cond.text
+        ]
+
+    frame = SimpleNamespace(
+        filter=lambda cond: SimpleNamespace(collect=lambda: matching(cond))
+    )
+    spark.read = SimpleNamespace(format=lambda f: SimpleNamespace(load=lambda p: frame))
+    functions = types.ModuleType("pyspark.sql.functions")
+    functions.col = _Expr
+    functions.lit = lambda v: _Expr(repr(v))
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions)
+    return store, spark, table
+
+
+def test_a_second_person_claims_leases_without_spark_sql_or_the_metastore(monkeypatch):
+    # Seen in Fabric: 'MERGE INTO delta.`<path>`' failed for a second person running the
+    # same notebook (HiveException: Unable to fetch mwc token). Leases use the Delta
+    # merge API on the table's path, with no SQL and no catalog.
+    store, spark, table = _merge_lease_store(monkeypatch)
+    assert store.claim("m", "op|1", "adi-session", "adi")["owner"] == "adi-session"
+    assert store.claim("m", "op|1", "ren-session", "ren")["owner"] == "adi-session"
+    taken = store.claim("m", "op|2", "ren-session", "ren")
+    assert taken["owner"] == "ren-session" and taken["actor"] == "ren"
+    assert spark.sql_statements == []
+    assert all("t.owner == s.owner" in c and "<=" in c for c in table.conditions)
+
+
+def test_a_lease_error_with_an_unreadable_java_side_is_plain_text(monkeypatch):
+    from sempy_labs.migration._purview_to_fabric._state import LeaseUnavailableError
+
+    class Py4JJavaError(Exception):
+        def __str__(self):
+            raise RuntimeError(
+                "An error occurred while calling o8609.toString. Trace: "
+                "java.lang.IllegalArgumentException: object is not an instance of "
+                "declaring class"
+            )
+
+    store, spark, table = _merge_lease_store(monkeypatch, fail=Py4JJavaError())
+    with pytest.raises(LeaseUnavailableError) as raised:
+        store.claim("m", "op|1", "ren-session", "ren")
+    assert str(raised.value) == (
+        "The migration state could not be locked for this operation."
+    )
+    assert raised.value.technical == "Py4JJavaError: Py4JJavaError"
+
+
+def test_java_traces_are_left_out_of_operation_details():
+    from sempy_labs.migration._purview_to_fabric._redaction import plain_detail
+
+    old = (
+        "Exclusive execution cannot be established: org.apache.hadoop.hive.ql."
+        "metadata.HiveException: MetaException(message:Unable to fetch mwc token)"
+    )
+    assert plain_detail(old) == (
+        "Exclusive execution cannot be established (technical details are in the log)."
+    )
+    assert plain_detail("Applied.") == "Applied."

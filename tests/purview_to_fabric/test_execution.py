@@ -445,14 +445,16 @@ def test_json_lease_takeover_has_a_single_winner(tmp_path):
         assert len(set(owners)) == 1 and owners[0] != "crashed"
 
 
-def test_execution_is_blocked_when_exclusive_claims_are_unavailable():
+def test_execution_stops_when_exclusive_claims_are_unavailable():
+    # Nothing is sent to Fabric; the work stays pending for the next run.
     class NoLeases(MemoryStateStore):
         def claim(self, *args, **kwargs):
             raise LeaseUnavailableError("no conditional writes")
 
     session, fabric = _approved(store=NoLeases())
     summary = session.execute()
-    assert summary["applied"] == [] and summary["blocked"]
+    assert summary["applied"] == [] and summary["blocked"] == []
+    assert len(summary["pending"]) == 1 and summary["stopped"] == "state_lock"
     assert fabric.writes == []
 
 

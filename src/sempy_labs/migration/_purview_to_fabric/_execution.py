@@ -16,6 +16,7 @@ Rules enforced here:
   failed with its cause; completed work is never repeated (FR-16, AC-03.3).
 """
 
+import logging
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -38,6 +39,7 @@ from sempy_labs.migration._purview_to_fabric._planning import (
 )
 from sempy_labs.migration._purview_to_fabric._state import (
     LeaseUnavailableError,
+    exception_text,
     StateStore,
 )
 
@@ -50,6 +52,9 @@ _LANDING_DISPATCH = (
     "create_shortcut",
     "reuse_shortcut",
 )
+
+
+_log = logging.getLogger(__name__)
 
 
 class PersistenceError(Exception):
@@ -624,13 +629,23 @@ class Executor:
                     self.migration_id, op_id, self.session_id, self.actor
                 )
             except LeaseUnavailableError as exc:
+                # Nothing was sent to Fabric: the operation stays pending, as it was,
+                # and runs when Execute is run again. The rest would fail the same way.
+                technical = getattr(exc, "technical", None)
+                if technical:
+                    _log.warning("Execution lease of %s: %s", op_id, technical)
                 self.record(
                     op,
-                    contract.BLOCKED,
-                    f"Exclusive execution cannot be established: {exc}",
+                    contract.PENDING,
+                    f"{exc_text(exc)} Nothing was changed in Fabric; run Execute again. "
+                    "If it repeats, check that you can write to the migration state's "
+                    "lakehouse.",
+                    **({"technical": technical[:2000]} if technical else {}),
                 )
-                summary["blocked"].append(op_id)
-                continue
+                summary["pending"].append(op_id)
+                summary["stopped"] = "state_lock"
+                summary["remaining"] = True
+                break
             if lease.get("owner") != self.session_id:
                 summary["other_session"].append(
                     {"op_id": op_id, "actor": lease.get("actor")}
@@ -953,6 +968,11 @@ class Executor:
         finally:
             for op in ops:
                 self.store.release(self.migration_id, op["op_id"], self.session_id)
+
+
+def exc_text(exc: BaseException) -> str:
+    text = exception_text(exc).strip()
+    return text if text.endswith(".") else text + "."
 
 
 class _Conflict(Exception):

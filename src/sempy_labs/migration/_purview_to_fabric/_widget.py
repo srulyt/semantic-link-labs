@@ -52,7 +52,10 @@ from sempy_labs.migration._purview_to_fabric._delegation import (
     wave_summaries,
 )
 from sempy_labs.migration._purview_to_fabric._planning import open_decisions
-from sempy_labs.migration._purview_to_fabric._redaction import safe_detail
+from sempy_labs.migration._purview_to_fabric._redaction import (
+    plain_detail,
+    safe_detail,
+)
 from sempy_labs.migration._purview_to_fabric._report import (
     export_diagnostics,
     render_markdown,
@@ -3272,7 +3275,7 @@ def _operation_rows(
                 )
                 or None,
                 "outcome": task.get("status"),
-                "outcome_detail": last.get("detail"),
+                "outcome_detail": plain_detail(last.get("detail")),
                 "outcome_at": last.get("at"),
                 "outcome_actor": last.get("actor"),
             }
@@ -3327,7 +3330,9 @@ def _history(state: contract.MigrationState, undoable: List[str]) -> Dict[str, A
                 "at": (applied or (outcomes[-1] if outcomes else {})).get("at"),
                 "prior": task.get("prior"),
                 "result_id": (task.get("result") or {}).get("id"),
-                "detail": (outcomes[-1] if outcomes else {}).get("detail"),
+                "detail": plain_detail(
+                    (outcomes[-1] if outcomes else {}).get("detail")
+                ),
                 "undoable": task["task_id"] in undoable
                 and task.get("status") == contract.APPLIED,
             }
@@ -3340,7 +3345,7 @@ def _history(state: contract.MigrationState, undoable: List[str]) -> Dict[str, A
                     "at": outcome.get("at"),
                     "what": f"{task.get('title') or task['task_id']}: {outcome.get('status')}",
                     "actor": outcome.get("actor"),
-                    "detail": outcome.get("detail"),
+                    "detail": plain_detail(outcome.get("detail")),
                 }
             )
     timeline.sort(key=lambda r: r.get("at") or "", reverse=True)
@@ -6407,6 +6412,14 @@ class MigrationController(DestinationsMixin):
             )
         elif running:
             self._status("Executing approved operations...")
+        elif summary.get("stopped") == "state_lock":
+            self._status(
+                "The migration state could not be locked for this run, so nothing was "
+                "changed in Fabric. The operations stay approved and pending: run "
+                "Execute again. If it repeats, check that you can write to the "
+                "migration state's lakehouse.",
+                "error",
+            )
         elif summary.get("stopped") == "throttled":
             self._status(
                 f"Fabric is throttling; resume after {summary.get('retry_after') or 0:.0f} s. "

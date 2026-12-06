@@ -424,3 +424,46 @@ def test_a_name_conflict_found_only_at_run_time_keeps_the_existing_shortcut():
     tasks = [ren.session.state.get("tasks", o) for o in asked_ops(ren)]
     assert {t["status"] for t in tasks} == {"blocked"}
     assert all("could not be read before" in t["outcomes"][-1]["detail"] for t in tasks)
+
+
+def test_a_run_that_cannot_lock_the_state_changes_nothing_and_can_simply_run_again():
+    # Seen in Fabric: Ren's run could not lock the migration state, every operation
+    # ended 'blocked' and Adi read "Ren ran 3 operations: 3 blocked".
+    from sempy_labs.migration._purview_to_fabric._state import LeaseUnavailableError
+
+    ren, rw, fabric = happy_path.ren_asked_to_decide_and_run()
+    _ren_opens(ren)
+    store = ren.session.store
+    claim = store.claim
+
+    def no_lock(*args, **kwargs):
+        raise LeaseUnavailableError(
+            "The migration state could not be locked for this operation.",
+            technical="Py4JJavaError: An error occurred while calling o8609.toString",
+        )
+
+    store.claim = no_lock
+    _ren_decides_and_runs(ren, rw, fabric)
+    assert not [w for w in fabric.writes if w[0] == "create_shortcut"]
+    assert rw.status["kind"] == "error" and "run Execute again" in rw.status["message"]
+    assert "Py4J" not in rw.status["message"]
+    tasks = [ren.session.state.get("tasks", o) for o in asked_ops(ren)]
+    pending = [t for t in tasks if t]
+    assert pending and {t["status"] for t in pending} == {"pending"}
+    last = pending[0]["outcomes"][-1]
+    assert (
+        "Nothing was changed in Fabric" in last["detail"]
+        and "o8609" in last["technical"]
+    )
+    # Not answered: nothing ran. Ren runs again and it is done.
+    assert not rw.decide["worklist"]["asks"]["answered"]
+    (asked,) = rw.tasks["handoff"]["for_me"]
+    assert asked["ready"] == 2
+    store.claim = claim
+    for _ in range(10):
+        ren.handle({"action": "execute"})
+        if not rw.execution.get("running"):
+            break
+    assert len([w for w in fabric.writes if w[0] == "create_shortcut"]) == 2
+    answer = rw.decide["worklist"]["asks"]["answered"][0]["answer"]
+    assert answer["value_label"] == "2 applied"

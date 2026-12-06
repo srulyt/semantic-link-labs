@@ -7,6 +7,7 @@ what, and an assignment, a wave or a filtered view never authorizes a write.
 
 from typing import Any, Dict, Iterable, List, Optional
 
+from sempy_labs.migration._purview_to_fabric._redaction import plain_detail
 from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric._planning import (
     BLOCKED,
@@ -235,7 +236,7 @@ def _task_summary(task: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     last = (task.get("outcomes") or [{}])[-1]
     return {
         "status": task.get("status"),
-        "detail": last.get("detail"),
+        "detail": plain_detail(last.get("detail")),
         "actor": last.get("actor"),
         "at": last.get("at"),
     }
