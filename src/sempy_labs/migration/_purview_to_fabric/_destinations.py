@@ -274,6 +274,29 @@ def writable(workspace: Dict[str, Any]) -> bool:
     return role is None or role in WRITER_ROLES
 
 
+VIEW_ONLY_NOTE = "View only: someone with write will need to run it"
+
+
+def prefer_writable(
+    matches: List[Dict[str, Any]], workspaces: List[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """The best match, a writable workspace first among equally good ones; a
+    View-only one is marked ``view_only`` with a note in its reason."""
+
+    if not matches:
+        return None
+    roles = {w.get("id"): w for w in workspaces}
+    top = matches[0]
+    for m in matches:
+        if m["score"] != top["score"]:
+            break
+        if writable(roles.get(m["id"]) or {}):
+            return m
+    top = dict(top, view_only=True)
+    top["reason"] = f"{top['reason']}; {VIEW_ONLY_NOTE.lower()}"
+    return top
+
+
 def recommend(
     hints: Iterable[str],
     domains: List[Dict[str, Any]],
@@ -284,15 +307,22 @@ def recommend(
     """A recommended domain, workspace and lakehouse for a source group, each with a
     confidence and a reason; ``None`` where nothing is credible (create new instead).
 
-    Workspaces: those in the recommended domain first; a Viewer workspace is never
-    recommended. A Low recommendation is shown but never pre-applied.
+    Workspaces: those in the recommended domain first, and of equally good matches
+    one the person can write to. A Viewer workspace that matches by name may be
+    recommended too (the person decides where data lands; someone with write runs
+    it), marked ``view_only``. A Low recommendation is shown but never pre-applied.
     """
 
     hints = list(hints)
     domain = next(iter(best_matches(hints, domains, 1, ignore)), None)
     pool = [w for w in workspaces if writable(w)]
     in_domain = [w for w in pool if domain and w.get("domainId") == domain["id"]]
-    workspace = next(iter(best_matches(hints, in_domain or pool, 1, ignore)), None)
+    seen_in_domain = [
+        w for w in workspaces if domain and w.get("domainId") == domain["id"]
+    ]
+    workspace = prefer_writable(
+        best_matches(hints, seen_in_domain or workspaces, 5, ignore), workspaces
+    )
     if workspace is None and in_domain and domain and domain["confidence"] == HIGH:
         # One workspace in the matching domain is a reasonable, if weaker, answer.
         only = in_domain[0] if len(in_domain) == 1 else None

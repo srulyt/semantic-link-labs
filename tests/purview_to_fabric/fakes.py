@@ -156,7 +156,9 @@ class FakeFabric(FabricAdapter):
         self._actor = actor
         # The actor's Entra object ID; by default derived from the actor's name.
         self.object_id = None
-        # {actor: {workspace_id: "write" | "read"}}; None: roles are unknown.
+        # {actor: {workspace_id: role}}: Admin, Member, Contributor or Viewer ("write"
+        # and "read" for short); a workspace not listed has no role, as in Fabric.
+        # None: roles are not modelled (unknown).
         self.roles = None
         # Workspace role assignments, as workspace_principal() rows.
         self.principals = {
@@ -315,10 +317,27 @@ class FakeFabric(FabricAdapter):
             "name": self._actor,
         }
 
+    def _actor_roles(self):
+        short = {"write": "Contributor", "read": "Viewer"}
+        return {
+            ws: short.get(role, role)
+            for ws, role in (self.roles.get(self._actor) or {}).items()
+            if role
+        }
+
     def workspace_roles(self):
+        # As the real adapter: from the workspaces listed with the actor's role.
         if self.roles is None:
             return None
-        return dict(self.roles.get(self._actor) or {})
+        return {
+            w["id"]: "read" if w["role"] == "Viewer" else "write"
+            for w in self.list_workspaces_detailed()
+        }
+
+    def _cannot_read_onelake(self, workspace_id):
+        # A Viewer (or no role) cannot read a lakehouse's OneLake shortcuts.
+        roles = self.workspace_roles()
+        return roles is not None and roles.get(workspace_id) != "write"
 
     def list_workspace_principals(self, workspace_id):
         self._maybe_fail("list_workspace_principals")
@@ -557,6 +576,19 @@ class FakeFabric(FabricAdapter):
         return [{"id": "cap-1", "displayName": "F64 shared", "sku": "F64"}]
 
     def list_workspaces_detailed(self):
+        if self.roles is not None:
+            # As Fabric: the workspaces the actor has a role in, Viewer included.
+            mine = self._actor_roles()
+            return [
+                {
+                    "id": w["id"],
+                    "name": w["name"],
+                    "domainId": self.workspace_domain.get(w["id"]),
+                    "role": mine[w["id"]],
+                }
+                for w in self.workspaces
+                if w["id"] in mine
+            ]
         if not getattr(self, "realistic_catalog", False):
             return super().list_workspaces_detailed()
         return [
@@ -578,6 +610,9 @@ class FakeFabric(FabricAdapter):
         }
         self.workspaces.append(ws)
         self.workspace_domain[ws["id"]] = None
+        if self.roles is not None:
+            # Whoever creates a workspace is its admin.
+            self.roles.setdefault(self._actor, {})[ws["id"]] = "Admin"
         return {"id": ws["id"], "displayName": name}
 
     def create_lakehouse(self, workspace_id, name):
@@ -835,6 +870,8 @@ class FakeFabric(FabricAdapter):
 
     def list_shortcuts(self, workspace_id, lakehouse_id):
         self._maybe_fail("list_shortcuts")
+        if self._cannot_read_onelake(workspace_id):
+            raise fabric_error("denied", 403)
         self.shortcut_listings = getattr(self, "shortcut_listings", 0) + 1
         return [
             json.loads(json.dumps(s))
@@ -844,6 +881,8 @@ class FakeFabric(FabricAdapter):
 
     def get_shortcut(self, workspace_id, lakehouse_id, path, name):
         self._maybe_fail("get_shortcut")
+        if self._cannot_read_onelake(workspace_id):
+            raise fabric_error("denied", 403)
         found = self.shortcuts.get((workspace_id, lakehouse_id, path, name))
         return json.loads(json.dumps(found)) if found else None
 

@@ -427,11 +427,12 @@ class HappyFabric(fakes.FakeFabric):
             for d in ("Sales", "Finance", "Manufacturing", "People")
         ]
         self.workspace_domain = {fakes.WORKSPACE_ID: None}
-        self.roles = {fakes.WORKSPACE_ID: "Admin"}
+        # The default identity's roles, when per-actor roles are not modelled.
+        self.ws_roles = {fakes.WORKSPACE_ID: "Admin"}
         self.items = {fakes.WORKSPACE_ID: list(self.items.get(fakes.WORKSPACE_ID, []))}
         for name, domain, role, lakehouses in self.SPACES:
             self.workspace_domain[uid(name)] = uid("domain/" + domain)
-            self.roles[uid(name)] = role
+            self.ws_roles[uid(name)] = role
             self.items[uid(name)] = [
                 {
                     "id": uid(f"{name}/{lh}"),
@@ -473,15 +474,23 @@ class HappyFabric(fakes.FakeFabric):
         }
 
     def list_workspaces_detailed(self):
+        if self.roles is not None:
+            return super().list_workspaces_detailed()
         return [
             {
                 "id": w["id"],
                 "name": w["name"],
                 "domainId": self.workspace_domain.get(w["id"]),
-                "role": self.roles.get(w["id"]),
+                "role": self.ws_roles.get(w["id"]) or "Admin",
             }
             for w in self.workspaces
         ]
+
+    def workspace_roles(self):
+        return {
+            w["id"]: "read" if w["role"] == "Viewer" else "write"
+            for w in self.list_workspaces_detailed()
+        }
 
     def list_capacities(self):
         return [{"id": "cap-contoso", "displayName": "Contoso F64", "sku": "F64"}]

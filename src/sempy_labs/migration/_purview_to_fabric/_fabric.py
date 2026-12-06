@@ -851,39 +851,42 @@ class SemanticLinkFabricAdapter(FabricAdapter):
         return [v for r in responses for v in r.get("value", [])]
 
     def workspace_roles(self):
-        # Two cheap listings: every workspace the identity can open, and the ones it
-        # can write to (the roles filter); Viewer is the difference.
         try:
-            visible = {w["id"] for w in self.list_workspaces()}
-            writable = {w["id"] for w in self.list_workspaces_detailed()}
+            workspaces = self.list_workspaces_detailed()
         except Exception:
             return None
-        roles = {w: "read" for w in visible}
-        roles.update({w: "write" for w in writable})
-        return roles
+        return {
+            w["id"]: "write" if w["role"] != "Viewer" else "read" for w in workspaces
+        }
 
     def list_workspaces_detailed(self):
         from sempy_labs._helper_functions import _base_api
 
-        responses = self._call(
-            lambda: _base_api(
-                request="/v1/workspaces?roles=Admin,Member,Contributor",
-                uses_pagination=True,
-                client="fabric_sp",
+        # Two listings: every workspace the identity has a role in (a Viewer sees its
+        # workspaces and their items too), and those the roles filter says it can write
+        # to; Viewer is the difference. A Viewer may still decide where data lands.
+        def listing(request):
+            responses = self._call(
+                lambda: _base_api(
+                    request=request, uses_pagination=True, client="fabric_sp"
+                )
             )
-        )
+            return [v for r in responses for v in r.get("value", []) if v.get("id")]
+
+        writable = {
+            str(v["id"])
+            for v in listing("/v1/workspaces?roles=Admin,Member,Contributor")
+        }
         return [
             {
                 "id": str(v["id"]),
                 "name": str(v.get("displayName") or ""),
                 "domainId": v.get("domainId"),
                 "capacityId": v.get("capacityId"),
-                # The roles filter returns only writable workspaces.
-                "role": "Contributor",
+                # Contributor or higher: the filter does not tell which.
+                "role": "Contributor" if str(v["id"]) in writable else "Viewer",
             }
-            for r in responses
-            for v in r.get("value", [])
-            if v.get("id")
+            for v in listing("/v1/workspaces")
         ]
 
     def list_visible_domains(self):

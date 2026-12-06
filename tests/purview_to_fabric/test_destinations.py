@@ -44,12 +44,28 @@ def test_exact_name_is_high_and_environment_mismatch_never_above_low():
     assert not mismatch or mismatch[0]["confidence"] == d.LOW
 
 
-def test_recommend_prefers_domain_workspace_and_never_viewer():
+def test_recommend_prefers_domain_workspace_and_a_writable_one():
     rec = d.recommend(["Finance", "fin-prod"], DOMAINS, WORKSPACES)
     assert rec["domain"]["id"] == "d-fin"
     assert rec["workspace"]["id"] == "w-fin-prod"
-    only_viewer = [w for w in WORKSPACES if w["id"] == "w-view"]
-    assert d.recommend(["Finance Viewer"], DOMAINS, only_viewer)["workspace"] is None
+    assert not rec["workspace"].get("view_only")
+    # Equally good names: the one the person can write to.
+    tied = [
+        {"id": "v", "name": "Finance", "domainId": None, "role": "Viewer"},
+        {"id": "w", "name": "finance", "domainId": None, "role": "Contributor"},
+    ]
+    assert d.recommend(["Finance"], [], tied)["workspace"]["id"] == "w"
+
+
+def test_a_view_only_workspace_that_matches_by_name_is_recommended_with_a_note():
+    # The person decides where data lands; someone with write runs it.
+    ws = [
+        {"id": "v", "name": "Contoso Finance", "domainId": "d-fin", "role": "Viewer"},
+        {"id": "w", "name": "P2F Demo", "domainId": None, "role": "Contributor"},
+    ]
+    rec = d.recommend(["Contoso Finance"], DOMAINS, ws)["workspace"]
+    assert rec["id"] == "v" and rec["view_only"]
+    assert "someone with write will need to run it" in rec["reason"]
 
 
 def test_low_is_never_bulk_accepted():

@@ -165,3 +165,43 @@ def test_a_run_request_needs_blocked_work():
     adi, aw = _person(store, fabric, ADI, inventory=True)
     adi.handle({"action": "ask", "mode": "run", "run_ws": "no-such-ws", "person": REN})
     assert aw.status["kind"] == "error" and not proposals.asks(adi.session.state)
+
+
+def test_work_blocked_by_reads_a_viewer_cannot_make_is_still_handed_over():
+    # Seen in Fabric: a Viewer cannot list the lakehouse's shortcuts, so the plan
+    # blocked them for that read; "needs write" leads and they can be asked.
+    adi, aw, _ = happy_path.adi_cannot_write()
+    plan = adi.session.plan()["operations"]
+    ops = [o for o in plan if o["kind"] == "create_shortcut" and o.get("run_blocked")]
+    assert len(ops) == len(happy_path.SALES_SHORTCUTS)
+    for op in ops:
+        assert op["status"] == "blocked" and op["run_blocked"]["ready"]
+        assert op["blockers"][0].startswith("Needs Contributor on 'Sales'")
+        assert "Existing shortcuts in the lakehouse cannot be read." in op["blockers"]
+    (group,) = aw.tasks["handoff"]["blocked"]
+    assert group["count"] == len(ops) and group["role"] == "Viewer"
+    # Work blocked for another reason (an open decision) is not asked to be run.
+    others = [o for o in plan if o.get("run_blocked") and o["status"] == "blocked"]
+    others = [o for o in others if o["kind"] != "create_shortcut"]
+    assert others and not any(o["run_blocked"]["ready"] for o in others)
+    assert all(o["blockers"][0].startswith("Needs Contributor") for o in others)
+
+
+def test_a_view_only_workspace_can_be_picked_and_ranks_below_writable_ones():
+    adi, aw, fabric = happy_path.adi_cannot_write()
+    gid = next(
+        g
+        for g in adi._dest_groups()
+        if g["label"] == "Sales" and g["family"] == "shortcut"
+    )["gid"]
+    adi.handle({"action": "dest_pick", "gid": gid, "start": True})
+    rows = aw.dest_pick["workspaces"]
+    sales = next(w for w in rows if w["name"] == "Sales")
+    assert sales["role"] == "Viewer" and not sales["writable"]
+    flags = [w["writable"] for w in rows]
+    assert flags == sorted(flags, reverse=True)
+    # Its lakehouses are listed: reading is enough to choose one.
+    names = [i["name"] for i in aw.dest_pick["items"]["rows"]]
+    assert names == ["lh_sales", "lh_sales_archive"]
+    rec = aw.dest_pick["rec"]["workspace"]
+    assert rec["name"] == "Sales" and rec["view_only"]

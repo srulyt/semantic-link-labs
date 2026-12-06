@@ -47,6 +47,8 @@ from sempy_labs.migration._purview_to_fabric._fabric import (
 )
 from sempy_labs.migration._purview_to_fabric._http import PurviewClient
 from sempy_labs.migration._purview_to_fabric._landing import (
+    LAKEHOUSE_UNREADABLE,
+    SHORTCUTS_UNREADABLE,
     mirror_readiness,
     shortcut_readiness,
 )
@@ -78,8 +80,6 @@ from sempy_labs.migration._purview_to_fabric._report import build_report
 from sempy_labs.migration._purview_to_fabric._state import StateStore
 from sempy_labs.migration._purview_to_fabric._undo import UndoPlanner, undo_candidates
 
-# Operations only a Fabric administrator can perform; a denied administrator
-# preflight blocks them for the current actor (AC-30.3).
 # Operations that write into an existing workspace or one of its items: the actor
 # needs Contributor or higher there (AC-30.1). A workspace the plan creates is its
 # creator's (as Admin), so work in it is not checked here.
@@ -103,6 +103,13 @@ WORKSPACE_WRITES = frozenset(
     }
 )
 _ROLE_TEXT = {"read": "Viewer", None: "no role"}
+_NEEDS_WRITE = "Needs Contributor on '"
+# Blockers that only say this actor's own access to the workspace falls short.
+_OWN_ACCESS = (_NEEDS_WRITE, SHORTCUTS_UNREADABLE, LAKEHOUSE_UNREADABLE)
+_WAITING = "Waiting for its prerequisite"
+
+# Operations only a Fabric administrator can perform; a denied administrator
+# preflight blocks them for the current actor (AC-30.3).
 
 _ADMIN_ONLY = {
     "create_domain",
@@ -2471,8 +2478,13 @@ class MigrationSession:
                     changed = True
 
     def _annotate_workspace_writes(self, operations: List[Dict[str, Any]]) -> None:
-        """Ready work in a workspace this actor cannot write to is blocked for them,
-        and stays for someone who can (AC-30.1); work still to decide only says so.
+        """Work in a workspace this actor cannot write to is blocked for them and stays
+        for someone who can (AC-30.1); work still to decide only says so.
+
+        "Needs write" leads the blockers, as it also explains reads that fail for this
+        actor there (a Viewer cannot list a lakehouse's shortcuts). Work blocked only
+        by such reads, or by prerequisites in the same situation, is ready for someone
+        who can write (``run_blocked.ready``), so it can be asked of them.
 
         One cached read of the actor's workspace roles; when they cannot be read,
         nothing is blocked here and Fabric refuses the write when it is run.
@@ -2483,46 +2495,75 @@ class MigrationSession:
             roles = fabric.workspace_roles()
         except Exception:
             roles = None
-        if roles is None:
-            return
-        names: Dict[str, Optional[str]] = {}
         for op in operations:
             op.pop("run_blocked", None)
+        if roles is None:
+            return
+        lacking: Dict[str, str] = {}
+        for op in operations:
             workspace = (op.get("destination") or {}).get("workspace_id")
             if (
-                op["kind"] not in WORKSPACE_WRITES
-                or not isinstance(workspace, str)
-                or roles.get(workspace) == "write"
-                or op["status"] in (DONE, NOOP)
-                or not op.get("included", True)
+                op["kind"] in WORKSPACE_WRITES
+                and isinstance(workspace, str)
+                and roles.get(workspace) != "write"
+                and op["status"] not in (DONE, NOOP)
+                and op.get("included", True)
             ):
-                continue
+                lacking[op["op_id"]] = workspace
+        if not lacking:
+            return
+        by_id = {op["op_id"]: op for op in operations}
+        runnable = {i for i in lacking if by_id[i]["status"] == READY}
+        changed = True
+        while changed:
+            changed = False
+            for i in lacking:
+                op = by_id[i]
+                if i in runnable or op["status"] != BLOCKED:
+                    continue
+                own = all(
+                    b.startswith(_OWN_ACCESS) or b.startswith(_WAITING)
+                    for b in op["blockers"]
+                )
+                deps_ok = all(
+                    d in runnable or by_id[d]["status"] in (DONE, NOOP, READY)
+                    for d in op.get("depends_on") or []
+                    if d in by_id
+                )
+                if own and deps_ok:
+                    runnable.add(i)
+                    changed = True
+        names: Dict[str, Optional[str]] = {}
+        for i, workspace in lacking.items():
+            op = by_id[i]
             if workspace not in names:
                 try:
                     names[workspace] = fabric.workspace_name(workspace)
                 except Exception:
                     names[workspace] = None
             name = names[workspace] or workspace
-            role = roles.get(workspace)
+            role = _ROLE_TEXT.get(roles.get(workspace), roles.get(workspace))
             op["run_blocked"] = {
                 "workspace_id": workspace,
                 "workspace_name": name,
-                "role": _ROLE_TEXT.get(role, role),
-                # Ready apart from this actor's access (as opposed to still open).
-                "ready": op["status"] == READY,
+                "role": role,
+                # Ready for someone who can write there (as opposed to still open).
+                "ready": i in runnable,
             }
-            reason = (
-                f"Needs Contributor on '{name}'; you have {_ROLE_TEXT.get(role, role)}. "
-                "Ask someone who can to run it."
-            )
-            if op["status"] == READY:
+            if op["status"] in (READY, BLOCKED):
+                reason = (
+                    f"{_NEEDS_WRITE}{name}'; you have {role}. "
+                    "Ask someone who can to run it."
+                )
                 op["status"] = BLOCKED
                 op["actor_permission"] = contract.DENIED_PERMISSION
-                op["blockers"].append(reason)
+                op["blockers"] = [reason] + [
+                    b for b in op["blockers"] if not b.startswith(_NEEDS_WRITE)
+                ]
             else:
                 warning = (
                     f"You can decide it, but running it needs Contributor on '{name}' "
-                    f"(you have {_ROLE_TEXT.get(role, role)})."
+                    f"(you have {role})."
                 )
                 if warning not in op["warnings"]:
                     op["warnings"].append(warning)

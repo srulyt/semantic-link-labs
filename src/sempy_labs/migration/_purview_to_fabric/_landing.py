@@ -39,6 +39,10 @@ from sempy_labs.migration._purview_to_fabric._planning import (
 )
 
 PHASE_DATA = "data"
+# Destination reads an identity without access to the workspace may fail (a Viewer
+# cannot list a lakehouse's shortcuts); someone who can write there reads them again.
+SHORTCUTS_UNREADABLE = "Existing shortcuts in the lakehouse cannot be read."
+LAKEHOUSE_UNREADABLE = "The target lakehouse cannot be read"
 # A path a person completes outside this tool; it is never executed (AC-22.4).
 GUIDED = "guided"
 RUNNING_STATES = ("Starting", "Running", "Paused")
@@ -1572,7 +1576,7 @@ class LandingPlanner:
             _block(
                 op,
                 BLOCKED,
-                f"The target lakehouse cannot be read ({lakehouse_error.kind})"
+                f"{LAKEHOUSE_UNREADABLE} ({lakehouse_error.kind})"
                 + (
                     f": {lakehouse_error.detail}"
                     if getattr(lakehouse_error, "detail", None)
@@ -1598,7 +1602,7 @@ class LandingPlanner:
             workspace_id, lakehouse_id, path, name
         )
         if error is not None:
-            _block(op, BLOCKED, "Existing shortcuts in the lakehouse cannot be read.")
+            _block(op, BLOCKED, SHORTCUTS_UNREADABLE)
         elif existing and same_target(existing.get("target"), target):
             op.update(
                 kind="reuse_shortcut", requires=None, disclosures=op["disclosures"][1:]

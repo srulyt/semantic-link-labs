@@ -109,6 +109,30 @@ def test_a_workspace_in_no_domain_is_read_as_having_none(monkeypatch):
         adapter.get_workspace_domain("unexpected")
 
 
+def test_a_viewer_sees_its_view_only_workspaces_and_cannot_write_them(monkeypatch):
+    # List Workspaces returns every workspace with a role (Viewer included); the
+    # roles filter returns those the identity can write to.
+    finance, demo = WS, "aaaaaaaa-1111-0000-0000-000000000003"
+    every = {
+        "value": [
+            {"id": finance, "displayName": "Contoso Finance", "type": "Workspace"},
+            {"id": demo, "displayName": "P2F Demo", "type": "Workspace"},
+        ]
+    }
+    adapter = _fabric_api(
+        monkeypatch,
+        {
+            "/v1/workspaces": every,
+            "/v1/workspaces?roles=Admin,Member,Contributor": {
+                "value": [{"id": demo, "displayName": "P2F Demo"}]
+            },
+        },
+    )
+    listed = {w["name"]: w["role"] for w in adapter.list_workspaces_detailed()}
+    assert listed == {"Contoso Finance": "Viewer", "P2F Demo": "Contributor"}
+    assert adapter.workspace_roles() == {finance: "read", demo: "write"}
+
+
 # Purview ------------------------------------------------------------------------------------
 def _inventoried(**options):
     session, http = fakes.make_session(

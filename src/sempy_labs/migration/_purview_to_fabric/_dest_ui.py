@@ -509,6 +509,7 @@ class DestinationsMixin(GlanceMixin):
             dict(
                 {k: x.get(k) for k in ("id", "name", "confidence", "reason")},
                 new=bool(x.get("new")),
+                view_only=bool(x.get("view_only")),
             )
             if x
             else None
@@ -620,14 +621,21 @@ class DestinationsMixin(GlanceMixin):
             if (domain_id is None or (w.get("domainId") or "") == domain_id)
             and (not query or query in str(w.get("name")).casefold())
         ]
-        pool.sort(key=lambda w: str(w.get("name")).casefold())
+        # Workspaces the person can write to first; View-only ones stay pickable (they
+        # decide where data lands; someone with write runs it).
+        pool.sort(
+            key=lambda w: (
+                not destinations.writable(w),
+                str(w.get("name")).casefold(),
+            )
+        )
         offset = max(0, int(data.get("offset") or 0))
         hints = [h for h in (data.get("hint"),) if h]
         recommended = {
             m["id"]: m
             for m in destinations.best_matches(
                 hints,
-                [w for w in pool if destinations.writable(w)],
+                pool,
                 5,
                 self._dest_noise() if self.session is not None else (),
             )
