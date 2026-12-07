@@ -217,8 +217,38 @@ def entities() -> Dict[str, Dict[str, Any]]:
             "manufacturing",
             "SAP material master.",
         ),
-    ]
+    ] + list(EXTRA_ENTITIES)
     return {e["guid"]: e for e in found}
+
+
+# Entities added for one scenario (cleared by the factory that adds them).
+EXTRA_ENTITIES: List[Dict[str, Any]] = []
+ARCHIVE = "https://contososales.dfs.core.windows.net/archive"
+
+
+def uncurated_entities(n: int = 3) -> List[Dict[str, Any]]:
+    """Folders in the Sales archive that nobody described, owns, labels or uses."""
+
+    return [
+        _entity(
+            f"h-old-{i}",
+            "azure_datalake_gen2_path",
+            f"export_{i}",
+            f"{ARCHIVE}/export_{i}",
+            "sales",
+        )
+        for i in range(n)
+    ]
+
+
+def with_uncurated(n: int = 3):
+    """The happy path with ``n`` uncurated folders in the Sales account (FR-89)."""
+
+    EXTRA_ENTITIES[:] = uncurated_entities(n)
+    try:
+        return controller()
+    finally:
+        EXTRA_ENTITIES.clear()
 
 
 def _uc(values):

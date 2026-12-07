@@ -139,6 +139,8 @@ _GLANCE_CSS = """
 .slls-p2f details.gl-why summary { cursor:pointer; color:var(--ui-text-secondary); font-size:12.5px; }
 .slls-p2f details.gl-why p { margin:8px 0 0; color:var(--ui-text-secondary); line-height:1.5; }
 .slls-p2f .gl-note { display:flex; gap:8px; align-items:flex-start; margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--ui-bg-secondary); color:var(--ui-text-secondary); font-size:12.5px; line-height:1.45; }
+.slls-p2f .gl-signals { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:10px; font-size:12px; } .slls-p2f .gl-signals .k { color:var(--ui-text-secondary); margin-right:2px; }
+.slls-p2f .gl-sig { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; background:var(--ui-bg-secondary); color:var(--ui-text-secondary); } .slls-p2f .gl-sig svg { width:11px; height:11px; }
 .slls-p2f .gl-note svg { width:15px; height:15px; color:var(--ui-accent); flex:none; margin-top:1px; } .slls-p2f .gl-note b { color:var(--ui-text); }
 .slls-p2f .gl-concepts { margin-top:12px; display:grid; grid-template-columns:repeat(auto-fill, minmax(200px, 1fr)); gap:8px; }
 .slls-p2f .gl-concept { border:1px solid var(--ui-border); border-radius:8px; padding:8px 10px; background:var(--ui-bg); min-width:0; }
@@ -1519,7 +1521,7 @@ function render({ model, el }) {
                 html += `<div role="group" aria-label="${esc(name)}" data-testid="${tier === "mine" ? "wl-assigned-tier" : `wl-tier-${esc(tier)}`}"><div class="slls-p2f-wl-stage gl-rhead"><span class="gl-dot t-${esc(tier)}"></span><span>${esc(name)}</span>${note ? `<span class="note">\u00b7 ${esc(note)}</span>` : ""}</div>`;
             }
             const f = r.from || {}, to = r.to || {};
-            const n = r.type === "review" ? "Review" : r.done ? "\u2713" : r.type === "defer" ? "Defer" : num(r.count);
+            const n = r.type === "review" ? "Review" : r.done ? "\u2713" : r.type === "defer" || r.type === "curate" ? "Defer" : num(r.count);
             html += `<button class="slls-p2f-wl-row gl-rrow ${r.done ? "done" : ""}" data-wl-pick="${esc(r.id)}" data-i="${i}" aria-current="${i === at}" ${i === at ? "" : 'tabindex="-1"'} title="${esc(r.label)}"${r.title && r.type === "group" && !String(r.label).endsWith(r.title) ? ` data-object="${esc(r.title)}"` : ""}><span class="t">${esc(r.title || r.label)}${r.request && !r.request.mine ? `<span class="gl-ava sm" title="Waiting on ${esc(r.request.to)}" data-testid="wl-waiting-chip">${esc(r.request.initials)}</span>` : ""}</span><span class="n">${esc(n)}</span><span class="m">${K.mini(gi(f.i), f.name, gi(to.i), to.short || to.name, ARROW)}</span></button>`;
         });
         const more = (w.rows_total || rows.length) > rows.length ? `<div class="slls-p2f-muted" style="padding:8px">The first ${esc(num(rows.length))} of ${esc(num(w.rows_total))} decisions are listed; the rest are in All items.</div>` : "";
@@ -1584,7 +1586,7 @@ function render({ model, el }) {
     }
     function whereBlock(r) {
         const parts = crumbParts(r.where);
-        if (r.type === "defer" || r.where_is === "none") return "";
+        if (r.type === "defer" || r.type === "curate" || r.where_is === "none") return "";
         if (!parts.length) return `<div class="gl-where">${K.crumb([], r.type === "group" && r.lands ? `${r.lands.label}: place not chosen yet` : "Place not chosen yet")}</div>`;
         const head = r.where_is === "recommended" ? "Recommended place" : "Lands in";
         return `<div class="gl-where"><div class="gl-where-k">${esc(head)}</div>${K.crumb(parts)}</div>`;
@@ -1613,13 +1615,13 @@ function render({ model, el }) {
         const rows = items.map((it) => `<button class="gl-irow" data-detail="${esc(it.o)}" title="Open ${esc(it.n)}"><span class="x">${gi(it.i)}<span>${esc(it.n)}</span></span><span class="arr">${ARROW}</span><span class="x">${gi(it.j)}<span>${esc(it.d)}</span></span><span class="cur">${(it.c || []).map(([c, o]) => curIcon(c, o)).join("")}</span></button>`).join("");
         const total = data.items_total || items.length;
         const scope = r.type === "dest" ? { coll: r.label } : { queue: "needs", sub: r.sub, sub_label: r.label };
-        const more = total > items.length ? `<div class="gl-more">and ${esc(num(total - items.length))} more \u00b7 <button class="slls-p2f-link" ${r.type === "dest" ? `data-obj-coll="${esc(r.label)}"` : `data-wl-items="${esc(JSON.stringify(scope))}"`}>see them all in All items</button></div>` : "";
+        const more = total > items.length && r.type === "curate" ? `<div class="gl-more">and ${esc(num(total - items.length))} more</div>` : total > items.length ? `<div class="gl-more">and ${esc(num(total - items.length))} more \u00b7 <button class="slls-p2f-link" ${r.type === "dest" ? `data-obj-coll="${esc(r.label)}"` : `data-wl-items="${esc(JSON.stringify(scope))}"`}>see them all in All items</button></div>` : "";
         return `<div class="gl-items" data-testid="wl-items">${rows}${more}</div>${travelHtml(data.travel)}`;
     }
     const whyHtml = (r, text) => text ? `<details class="gl-why" data-testid="wl-why"><summary>Why this is ${esc((TIER_TEXT[r.conf || r.tier] || "").replace(" confidence", "") || "the suggestion")}${r.conf && r.conf !== "guided" ? " confidence" : ""}</summary><p>${esc(text)}</p></details>` : "";
     function wlHeading(r) {
         if (r.type === "dest") return `Where it lands: ${r.title || r.label}`;
-        if (r.type === "defer") return r.title;
+        if (r.type === "defer" || r.type === "curate") return r.title;
         if (r.type === "review") return `Review: ${r.title}`;
         if (r.guided) return `Land by hand: ${r.title || r.label}`;
         if ((r.decisions || []).some((d) => d.aspect === "connection")) return `Connection for ${r.title || r.label}`;
@@ -1648,6 +1650,17 @@ function render({ model, el }) {
             : r.op_id ? `<button class="slls-p2f-btn" data-detail="${esc(r.op_id)}">Open its details</button>` : "";
         return `<div class="gl-note" data-testid="wl-review">${G.check}<span>Already decided${a.value_label ? `: <b>${esc(a.value_label)}</b>` : ""}. ${a.mine ? "Confirm it, or change it; either answers the request." : "Nothing is decided again unless it is changed."}</span></div>
             <div class="slls-p2f-wl-actions">${change}<button class="slls-p2f-btn gl-ghost" data-wl-skip>Later</button></div>`;
+    }
+    // Scope by curation (FR-89): what nobody owns, curates or uses is deferred.
+    function wlCurateCard(r) {
+        const big = r.ops > 500;
+        const signals = `<div class="gl-signals" data-testid="wl-curate-signals"><span class="k">Checked on each asset, none found:</span>${(r.signals || []).map(([k, text]) => `<span class="gl-sig">${G.close || ""}${esc(text)}</span>`).join("")}</div>`;
+        const note = `<div class="gl-note" data-testid="wl-curate-note">${gi("sparkles")}<span><b>Recommended: defer ${esc(num(r.count))} uncurated asset${r.count === 1 ? "" : "s"}</b> so the effort goes to curated work first. Nothing is excluded: they stay under Hidden, come back when their source changes, and Undo brings them back.${r.unverified ? ` ${esc(num(r.unverified))} more could not be fully checked, so they are not included.` : ""}</span></div>`;
+        const confirm = big && !r.done ? `<label class="slls-p2f-check"><input type="checkbox" data-wl-confirm ${s.wlConfirm === r.id ? "checked" : ""}><span>I understand this defers ${esc(num(r.ops))} operations at once</span></label>` : "";
+        const action = r.done
+            ? `<div class="gl-doneband" data-testid="wl-curate-done">${gi("later")}<span>Deferred \u2014 ${esc(num(r.deferred))} operation${r.deferred === 1 ? "" : "s"} not migrated now.</span><span class="sp"></span><button class="slls-p2f-link" data-wl-curate-undo="${esc(r.gid)}" ${busyAttr()}>Undo</button></div><div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-wl-next>Next decision</button></div>`
+            : `<div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-wl-curate="${esc(r.gid)}" data-digest="${esc(r.digest)}" data-testid="wl-curate" ${big && s.wlConfirm !== r.id ? "disabled" : busyAttr()}>${gi("later")}<span>Defer ${esc(num(r.count))} asset${r.count === 1 ? "" : "s"}</span></button><button class="slls-p2f-btn gl-ghost" data-wl-skip>Decide later</button>${askBtn(r)}</div>`;
+        return wlMapping(r) + signals + itemsHtml(r) + note + confirm + action + whyHtml(r, r.why);
     }
     function wlDeferCard(r) {
         const tile = (c) => `<div class="gl-concept"><b>${gi(r.from.i)}<span>${esc(c.name)}</span></b>${c.definition ? `<div class="def">${esc(c.definition)}</div>` : ""}<div class="cfg">${[c.status ? `Status: ${c.status}` : "", ...(c.owners || []), ...(c.extra || [])].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("")}</div></div>`;
@@ -1734,7 +1747,7 @@ function render({ model, el }) {
         const confirm = s.confirm ? banner("", I.alert, `${esc(s.confirm.text)} <button class="slls-p2f-btn primary" data-confirm ${busyAttr()}>Confirm</button> <button class="slls-p2f-btn" data-confirm-cancel>Cancel</button>`) : "";
         const tierName = ((w.tiers || []).find((x) => x[0] === row.tier) || [0, TIER_TEXT[row.tier] || ""])[1];
         const eyebrow = `<div class="slls-p2f-wl-eyebrow gl-eyebrow"><span class="gl-dot t-${esc(row.tier)}"></span><span>${esc(tierName)} \u00b7 decision ${esc(num(at + 1))} of ${esc(num(w.rows_total || rows.length))}${s.wlSkip && s.wlSkip[row.id] ? " \u00b7 postponed" : ""}</span>${row.done ? '<span class="gl-pill o-later">Deferred</span>' : tierPill(row.conf)}</div>`;
-        const body = row.type === "dest" ? wlDestCard(row) : row.type === "defer" ? wlDeferCard(row) : row.type === "review" ? wlReviewCard(row) : wlGroupCard(row);
+        const body = row.type === "dest" ? wlDestCard(row) : row.type === "defer" ? wlDeferCard(row) : row.type === "curate" ? wlCurateCard(row) : row.type === "review" ? wlReviewCard(row) : wlGroupCard(row);
         const side = s.side ? (detailHtml() || `<aside class="slls-p2f-detail slls-p2f-detail-empty" aria-label="Operation details">${K.empty("inbox", "Details", "Open an item to see its details, its curation, comments and agent suggestions here.")}</aside>`) : "";
         return `<div class="slls-p2f-wl gl-wl ${side ? "with-side" : ""}">${wlRail(rows, at)}<div class="slls-p2f-card slls-p2f-wl-card gl-card" data-testid="wl-card">${confirm}${eyebrow}<h2>${esc(wlHeading(row))}</h2>${askBandHtml(row)}${body}${askFormHtml(row)}</div>${side}</div>${pickerHtml()}`;
     }
@@ -2597,7 +2610,16 @@ function render({ model, el }) {
             }
             return;
         }
-        if (event.target.matches("[data-pick-scrim]")) { s.pickGid = null; s.createForm = null; drawDecide(); return; }        if (event.target.closest("[data-wl-later]")) {
+        if (event.target.matches("[data-pick-scrim]")) { s.pickGid = null; s.createForm = null; drawDecide(); return; }        const curate = event.target.closest("[data-wl-curate]");
+        if (curate) {
+            const cur = wlCurrent().row || {};
+            dispatch("curation_defer", { gid: curate.dataset.wlCurate, digest: curate.dataset.digest, confirm: s.wlConfirm === cur.id, undo_key: `u${Date.now().toString(36)}${++undoSeq}` });
+            wlAdvance();
+            return;
+        }
+        const curateUndo = event.target.closest("[data-wl-curate-undo]");
+        if (curateUndo) { dispatch("curation_undo", { gid: curateUndo.dataset.wlCurateUndo }); return; }
+        if (event.target.closest("[data-wl-later]")) {
             const cur = wlCurrent().row;
             if (!cur) return;
             if (cur.type === "dest") { s.wlSkip = s.wlSkip || {}; s.wlSkip[cur.id] = true; wlMove(1); return; }
@@ -5604,6 +5626,8 @@ class MigrationController(DestinationsMixin):
             "dest_set": self.dest_set,
             "dest_accept": self.dest_accept,
             "concept_defer": self.concept_defer,
+            "curation_defer": self.curation_defer,
+            "curation_undo": self.curation_undo,
             "ask": self.ask,
             "ask_answer": self.ask_answer,
             "ask_approve": self.ask_approve,

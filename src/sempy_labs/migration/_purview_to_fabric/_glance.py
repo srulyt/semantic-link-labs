@@ -399,7 +399,7 @@ TIERS = (
 TIER_ORDER = {t: i for i, (t, _, _) in enumerate(TIERS)}
 TIER_NAME = {t: name for t, name, _ in TIERS}
 # Within a tier: where things land first, then what they need, then deferrals.
-_KIND_RANK = {"dest": 0, "group": 1, "defer": 2}
+_KIND_RANK = {"dest": 0, "group": 1, "defer": 2, "curate": 2}
 
 
 def order_rows(rows: List[Dict[str, Any]]) -> None:

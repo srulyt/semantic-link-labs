@@ -365,6 +365,8 @@ class DestinationsMixin(GlanceMixin):
             keysets.append((row["count"], set(row.pop("item_keys", None) or [])))
             rows.append(row)
         rows.extend(self._defer_rows(index))
+        curation = self._curation_rows(index, by_gid, members)
+        rows.extend(curation["rows"])
         glance.order_rows(rows)
         asks = self._wl_asks(rows, members)
         self._attach_items(rows[:WORKLIST_CAP], members)
@@ -396,7 +398,168 @@ class DestinationsMixin(GlanceMixin):
             "rows": rows[:WORKLIST_CAP],
             "rows_total": len(rows),
             "asks": asks,
+            "curation": curation["summary"],
         }
+
+    def _curation_rows(
+        self,
+        index: Optional[Any],
+        by_gid: Dict[str, Dict[str, Any]],
+        members: Dict[str, List[Dict[str, Any]]],
+    ) -> Dict[str, Any]:
+        """One High-confidence Defer per source group for the landing work whose assets
+        nobody owns, curates or uses (FR-89), with how much it shrinks the plan."""
+
+        from sempy_labs.migration._purview_to_fabric import _curation as curation
+        from sempy_labs.migration._purview_to_fabric import _queues as queues
+
+        empty = {"rows": [], "summary": None}
+        if index is None or self.session is None or self.session.state is None:
+            return empty
+        state = self.session.state
+        snapshot = state.latest_snapshot()
+        if snapshot is None:
+            return empty
+        unverified = curation.unverified_signals(
+            state.records("extractions", snapshot_id=snapshot["snapshot_id"])
+        )
+        landing = [r for r in self.rows if r.get("kind") in curation.LANDING_KINDS]
+        verdicts = curation.classify(landing, index, unverified, self._op_sources)
+        by_group: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        for verdict in ("uncurated", "unverified"):
+            for row in verdicts[verdict]:
+                gid = row.get("destination_group") or "other"
+                by_group.setdefault(gid, {"uncurated": [], "unverified": []})[
+                    verdict
+                ].append(row)
+        rows = []
+        total_open = 0
+        for gid, found in sorted(by_group.items()):
+            mine = found["uncurated"]
+            if not mine:
+                continue
+            open_rows = [r for r in mine if r["queue"] != "hidden"]
+            deferred = [r for r in mine if curation.is_curation_deferral(r)]
+            if not open_rows and not deferred:
+                continue
+            g = by_gid.get(gid) or {}
+            label = g.get("label") or "Other sources"
+            items = len({queues.item_key(r) for r in mine})
+            total_open += len(open_rows)
+            row = {
+                "id": f"curate.{gid}",
+                "type": "curate",
+                "tier": "high",
+                "conf": "high",
+                "stage": "Scope",
+                "gid": gid,
+                "label": label,
+                "title": f"{label}: defer what nobody curates",
+                "count": items,
+                "ops": len(open_rows),
+                "digest": queues.digest(open_rows),
+                "done": not open_rows,
+                "deferred": len(deferred),
+                "unverified": len(found["unverified"]),
+                "signals": [[s, curation.SIGNAL_TEXT[s]] for s, _ in curation.SIGNALS],
+                "from": {
+                    "i": glance.source_icon(g.get("label")),
+                    "type": "Purview assets",
+                    "name": label,
+                    "sub": f"{items:,} asset{'' if items == 1 else 's'} with no curation",
+                },
+                "to": {
+                    "i": "later",
+                    "type": "Deferred",
+                    "name": "Not migrated now",
+                    "sub": "Comes back when its source changes, or with Undo",
+                    "tone": "later",
+                },
+                "where": [],
+                "why": (
+                    "All six signals were checked on each asset, its Unified Catalog "
+                    "twin and its columns, and none was found: "
+                    + ", ".join(curation.SIGNAL_TEXT[s] for s, _ in curation.SIGNALS)
+                    + ". Usage means part of a data product: lineage and query "
+                    "activity are not read. A signal that could not be verified is "
+                    "not counted as absent."
+                ),
+            }
+            members[row["id"]] = open_rows or deferred
+            rows.append(row)
+        landing_open = [r for r in landing if r["queue"] != "hidden"]
+        summary = {
+            "ops": total_open,
+            "of": len(landing_open),
+            "share": (
+                round(100 * total_open / len(landing_open)) if landing_open else 0
+            ),
+            "unverified": len(verdicts["unverified"]),
+        }
+        return {"rows": rows, "summary": summary}
+
+    def _op_sources(self, row: Dict[str, Any]) -> List[str]:
+        ops = getattr(self._ctx, "ops", None) or {}
+        return list((ops.get(row["op_id"]) or {}).get("source_keys") or [])
+
+    def _curation_ops(self, gid: str, deferred: bool = False) -> List[Dict[str, Any]]:
+        """The open (or, with ``deferred``, the curation-deferred) landing work of one
+        source group whose assets nobody curates."""
+
+        from sempy_labs.migration._purview_to_fabric import _curation as curation
+
+        index = self._glance_index()
+        state = self.session.state
+        snapshot = state.latest_snapshot()
+        unverified = curation.unverified_signals(
+            state.records("extractions", snapshot_id=snapshot["snapshot_id"])
+        )
+        rows = [
+            r
+            for r in curation.classify(self.rows, index, unverified, self._op_sources)[
+                "uncurated"
+            ]
+            if (r.get("destination_group") or "other") == gid
+        ]
+        if deferred:
+            return [r for r in rows if curation.is_curation_deferral(r)]
+        return [r for r in rows if r["queue"] != "hidden"]
+
+    def curation_defer(self, data: Dict[str, Any]) -> None:
+        """Accept a curation Defer: the shown operations get the review status deferred
+        (AC-89.3); refused when they changed since shown, or above 500 unconfirmed."""
+
+        from sempy_labs.migration._purview_to_fabric import _curation as curation
+        from sempy_labs.migration._purview_to_fabric import _queues as queues
+
+        gid = str(data.get("gid") or "")
+        rows = self._curation_ops(gid)
+        if not rows or queues.digest(rows) != data.get("digest"):
+            self._publish_plan()
+            self._status(
+                "These assets changed since they were shown, so nothing was deferred. "
+                "Check the card again.",
+                "error",
+            )
+            return
+        if len(rows) > 500 and not data.get("confirm"):
+            self._status(f"Confirm deferring {len(rows):,} operations first.", "error")
+            return
+        self.bulk(
+            {
+                "op": "defer",
+                "selection": {"op_ids": [r["op_id"] for r in rows]},
+                "reason": curation.REASON,
+                "undo_key": data.get("undo_key"),
+            }
+        )
+
+    def curation_undo(self, data: Dict[str, Any]) -> None:
+        rows = self._curation_ops(str(data.get("gid") or ""), deferred=True)
+        if not rows:
+            self._status("Nothing deferred here to bring back.", "error")
+            return
+        self.bulk({"op": "reopen", "selection": {"op_ids": [r["op_id"] for r in rows]}})
 
     def _publish_destinations(self) -> None:
         """Publish totals and one page of the destination map."""
