@@ -121,3 +121,10 @@ def test_uncurated_assets_are_deferred_from_one_card_in_the_real_widget():
         "curate.js",
         P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":with_uncurated",
     )
+
+
+def test_domain_settings_are_decisions_in_the_real_widget():
+    _run(
+        "domain_settings.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
+    )

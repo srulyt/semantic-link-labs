@@ -29,6 +29,7 @@ from sempy_labs.migration._purview_to_fabric._fabric import (
     LABEL_BATCH_LIMIT,
     FabricAdapter,
     FabricOperationError,
+    Unverifiable,
 )
 from sempy_labs.migration._purview_to_fabric._planning import (
     NOOP,
@@ -251,6 +252,33 @@ class Executor:
         if kind == "set_domain_description":
             self.fabric.update_domain_description(dest["domain"], op["after"])
             return {"id": dest["domain"]}
+        if kind == "assign_domain_role":
+            # Bulk assign adds the principals; existing role members are kept.
+            self.fabric.assign_domain_role(
+                dest["domain"], dest["role"], dest["principals"]
+            )
+            return {"id": dest["domain"], "principals": dest["principals"]}
+        if kind == "set_domain_default_label":
+            before = (op.get("before") or {}).get("label_id")
+            current = before
+            if op.get("before") is not None:
+                try:
+                    current = self.fabric.get_domain_default_label(dest["domain"])
+                except Unverifiable as exc:
+                    raise FabricOperationError(
+                        "failed",
+                        f"The domain's default label cannot be re-read ({exc}); "
+                        "nothing was changed.",
+                    ) from exc
+            if (current or None) != (before or None):
+                raise _Conflict(
+                    "The domain's default label was changed in Fabric after approval; "
+                    "it is kept."
+                )
+            self.fabric.set_domain_default_label(
+                dest["domain"], (op["after"] or {}).get("label_id")
+            )
+            return {"id": dest["domain"]}
         if kind == "assign_workspace_domain":
             # Final check right before the write: a domain set since planning is kept.
             before = (op.get("before") or {}).get("domain_id")
@@ -395,6 +423,23 @@ class Executor:
         """
 
         kind, before, after = op["kind"], op.get("before") or {}, op.get("after")
+        if kind == "remove_domain_role":
+            # Only the principals this migration added are removed.
+            self.fabric.unassign_domain_role(
+                dest["domain"], dest["role"], dest["principals"]
+            )
+            return {"id": dest["domain"]}
+        if kind == "restore_domain_default_label":
+            current = self.fabric.get_domain_default_label(dest["domain"])
+            if (current or None) != ((before or {}).get("label_id") or None):
+                raise _Conflict(
+                    "The domain's default label was changed after the migration set "
+                    "it; it is kept."
+                )
+            self.fabric.set_domain_default_label(
+                dest["domain"], (after or {}).get("label_id")
+            )
+            return {"id": dest["domain"]}
         if kind == "delete_domain":
             domain_id = dest["domain_id"]
             current = [d for d in self.fabric.list_domains() if d["id"] == domain_id]

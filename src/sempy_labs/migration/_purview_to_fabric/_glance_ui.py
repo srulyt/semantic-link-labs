@@ -41,6 +41,18 @@ def _initials(text: Optional[str]) -> str:
     return "".join(w[0] for w in words[:2]).upper() or "?"
 
 
+# Domain settings (FR-88): what is recommended, from what, as what in Fabric.
+_SETTING_TEXT = {
+    "assign_domain_role": ("administrators", "owners", "administrators"),
+    "set_domain_certifiers": ("certifiers", "stewards", "certifiers"),
+    "set_domain_default_label": (
+        "default sensitivity label",
+        "assets' labels",
+        "default label",
+    ),
+}
+
+
 class GlanceMixin:
     """Uses ``self.session``, ``self._ctx``, ``self.rows`` and ``self.widget``."""
 
@@ -638,7 +650,36 @@ class GlanceMixin:
                 "sub": "",
                 "tone": "fab",
             }
-        if kind in ("create_domain", "reuse_domain"):
+        if kind in _SETTING_TEXT:
+            what, source_text, fabric_text = _SETTING_TEXT[kind]
+            domain = first.get("destination_label") or row.get("label") or ""
+            rec = first.get("recommendation") or {}
+            tier = rec.get("confidence") or "low"
+            ask = f"Approve the {what}?"
+            frm = {
+                "i": "purview_domain",
+                "type": f"Purview domain {source_text}",
+                "name": domain,
+                "sub": "",
+            }
+            to = {
+                "i": "fabric_domain",
+                "type": f"Fabric domain {fabric_text}",
+                "name": rec.get("label") or what,
+                "sub": "only after you approve",
+                "tone": "fab",
+            }
+            aspect = first.get("choice_aspect")
+            if rec.get("value") and aspect:
+                row["rec_choice"] = {
+                    "aspect": aspect,
+                    "value": rec["value"],
+                    "text": rec.get("label"),
+                    "confidence": tier,
+                    "reason": rec.get("reason"),
+                }
+            single = f"{domain}: {what}"
+        elif kind in ("create_domain", "reuse_domain"):
             frm = {
                 "i": "purview_domain",
                 "type": (

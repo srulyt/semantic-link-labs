@@ -428,6 +428,22 @@ class FabricAdapter:
     def update_domain_description(self, domain_id: str, description: str) -> None:
         raise NotImplementedError
 
+    # -- domain settings (FR-88) ---------------------------------------------------------
+    def find_groups(self, names: List[str]) -> Optional[List[Dict[str, Any]]]:
+        """Entra groups with exactly these display names (``{"id", "name"}``); None
+        when groups cannot be listed. Nothing is created."""
+
+        return None
+
+    def assign_domain_role(self, domain_id, role, principals) -> None:
+        raise NotImplementedError
+
+    def unassign_domain_role(self, domain_id, role, principals) -> None:
+        raise NotImplementedError
+
+    def set_domain_default_label(self, domain_id, label_id) -> None:
+        raise NotImplementedError
+
     def workspace_roles(self) -> Optional[Dict[str, str]]:
         """``{workspace_id: "write" | "read"}`` for the identity's own workspaces
         (``write``: Admin, Member or Contributor; ``read``: Viewer); a workspace not
@@ -886,6 +902,71 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             )
         )
         return [v for r in responses for v in r.get("value", [])]
+
+    def find_groups(self, names):
+        from sempy_labs._helper_functions import _base_api
+
+        found = []
+        try:
+            for name in names:
+                text = str(name).replace("'", "''")
+                payload = self._call(
+                    lambda: _base_api(
+                        request=f"/v1.0/groups?$filter=displayName eq '{text}'"
+                        "&$select=id,displayName",
+                        client="graph",
+                    ).json()
+                )
+                found.extend(
+                    {"id": g["id"], "name": g.get("displayName") or name}
+                    for g in (payload or {}).get("value", [])
+                    if g.get("id")
+                )
+        except FabricOperationError:
+            return None  # groups cannot be listed with this identity
+        return found
+
+    def assign_domain_role(self, domain_id, role, principals):
+        self._domain_roles(domain_id, role, principals, "bulkAssign")
+
+    def unassign_domain_role(self, domain_id, role, principals):
+        self._domain_roles(domain_id, role, principals, "bulkUnassign")
+
+    def _domain_roles(self, domain_id, role, principals, action):
+        from sempy_labs._helper_functions import _base_api
+
+        # Domains - Role Assignments Bulk Assign / Unassign (admin).
+        self._call(
+            lambda: _base_api(
+                request=f"/v1/admin/domains/{domain_id}/roleAssignments/{action}",
+                method="post",
+                payload={
+                    "type": role,
+                    "principals": [
+                        {"id": p["id"], "type": p.get("type") or "User"}
+                        for p in principals
+                    ],
+                },
+                status_codes=[200],
+                client="fabric_sp",
+            ),
+            write=True,
+        )
+
+    def set_domain_default_label(self, domain_id, label_id):
+        from sempy_labs._helper_functions import _base_api
+
+        # Domains - Update Domain (admin, preview): an empty ID removes the label.
+        self._call(
+            lambda: _base_api(
+                request=f"/v1/admin/domains/{domain_id}?preview=false",
+                method="patch",
+                payload={"defaultLabelId": label_id or EMPTY_LABEL_ID},
+                status_codes=[200],
+                client="fabric_sp",
+            ),
+            write=True,
+        )
 
     def workspace_roles(self):
         try:

@@ -117,6 +117,10 @@ _ADMIN_ONLY = {
     "create_domain",
     "set_item_label",
     "delete_domain",
+    "assign_domain_role",
+    "set_domain_default_label",
+    "remove_domain_role",
+    "restore_domain_default_label",
 }
 
 ProgressCallback = Callable[[int, int, str], None]

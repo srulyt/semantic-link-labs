@@ -435,7 +435,9 @@ DEFINITION_ROWS = [
                 }
             ]
         ),
-        {"create_domain"},
+        # FR-88: owners and stewards only recommend domain settings, which wait for a
+        # person's decision (nothing is granted from them on their own).
+        {"create_domain", "assign_domain_role", "set_domain_certifiers"},
         {"Owners, stewards and contacts": PRESERVE},
         {"Owners and contacts"},
         set(),
@@ -732,6 +734,10 @@ DEFINITION_ROWS = [
 # What each planned op kind may write, so nothing outside a row's disposition is written.
 _WRITES_OF = {
     "create_domain": {"create_domain"},
+    # Domain settings write only after a person's decision (none is recorded here).
+    "assign_domain_role": {"assign_domain_role"},
+    "set_domain_certifiers": set(),
+    "set_domain_default_label": {"set_domain_default_label"},
     "assign_workspace_domain": {"assign_workspace_domain"},
     "create_tag": {"create_tag"},
     "apply_item_tags": {"apply_tags"},

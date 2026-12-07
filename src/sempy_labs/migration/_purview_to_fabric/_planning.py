@@ -494,6 +494,11 @@ class Planner:
     def build(self) -> Dict[str, Any]:
         self.__dict__.pop("_tags", None)
         domain_ops = self._plan_domains()
+        from sempy_labs.migration._purview_to_fabric._domain_settings import (
+            DomainSettingsPlanner,
+        )
+
+        DomainSettingsPlanner(self).build(domain_ops)
         item_matches = [m for m in self.matches if m["status"] == MATCHED]
         workspace_ops = self._plan_workspace_domains(item_matches, domain_ops)
         self._plan_descriptions(item_matches)
@@ -592,8 +597,9 @@ class Planner:
                 requires="Fabric administrator",
                 editable=True,
                 warnings=[
-                    "Owners and contacts stay preserved in the migration state; no domain "
-                    "administrator or contributor role is granted."
+                    "Owners and contacts stay preserved in the migration state; domain "
+                    "roles are granted only by an approved domain settings decision "
+                    "(FR-88)."
                 ],
             )
             self._apply_edits(op)

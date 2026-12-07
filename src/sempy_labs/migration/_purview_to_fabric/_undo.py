@@ -363,6 +363,36 @@ class UndoPlanner:
             op, current.get("description") or "", target["after"] or "", prior
         )
 
+    def _undo_assign_domain_role(self, op, target) -> None:
+        dest = target["destination"]
+        op.update(
+            kind="remove_domain_role",
+            destination={
+                "domain": dest.get("domain"),
+                "role": dest.get("role"),
+                "principals": dest.get("principals") or [],
+            },
+            destination_label=f"Domain {dest.get('domain')}",
+            requires="Fabric administrator",
+        )
+        op["warnings"].append(
+            "Removes only the principals this migration granted; a principal that "
+            "already had the role before is removed too, as Fabric does not record "
+            "who granted it."
+        )
+
+    def _undo_set_domain_default_label(self, op, target) -> None:
+        dest = target["destination"]
+        prior = (target.get("prior") or {}).get("label_id")
+        op.update(
+            kind="restore_domain_default_label",
+            destination={"domain": dest.get("domain")},
+            destination_label=f"Domain {dest.get('domain')}",
+            before={"label_id": (target.get("after") or {}).get("label_id")},
+            after={"label_id": prior},
+            requires="Fabric administrator",
+        )
+
     def _restore_value(self, op, current: str, written: str, prior: str) -> None:
         op["before"], op["after"] = current, prior
         if current == prior:

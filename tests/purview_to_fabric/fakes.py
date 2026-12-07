@@ -561,6 +561,30 @@ class FakeFabric(FabricAdapter):
             raise Unverifiable("item label cannot be read")
         return self.item_labels.get(item_id)
 
+    def find_groups(self, names):
+        if getattr(self, "groups", None) is None:
+            return None
+        wanted = {str(n).casefold() for n in names}
+        return [dict(g) for g in self.groups if g["name"].casefold() in wanted]
+
+    def assign_domain_role(self, domain_id, role, principals):
+        self.writes.append(("assign_domain_role", domain_id, role))
+        self._maybe_fail("assign_domain_role")
+        roles = self.__dict__.setdefault("domain_roles", {})
+        roles.setdefault((domain_id, role), set()).update(p["id"] for p in principals)
+
+    def unassign_domain_role(self, domain_id, role, principals):
+        self.writes.append(("unassign_domain_role", domain_id, role))
+        roles = self.__dict__.setdefault("domain_roles", {})
+        roles.get((domain_id, role), set()).difference_update(
+            p["id"] for p in principals
+        )
+
+    def set_domain_default_label(self, domain_id, label_id):
+        self.writes.append(("set_domain_default_label", domain_id, label_id))
+        self._maybe_fail("set_domain_default_label")
+        self.default_labels[domain_id] = label_id or None
+
     def get_domain_default_label(self, domain_id):
         if not self.default_labels_readable:
             raise Unverifiable("default label cannot be read")

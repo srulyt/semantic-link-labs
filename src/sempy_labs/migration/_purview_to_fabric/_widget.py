@@ -3231,6 +3231,7 @@ _OP_FIELDS = (
     "note",
     "actor_permission",
     "run_blocked",
+    "recommendation",
     "checklist",
     "inputs",
     "disclosures",

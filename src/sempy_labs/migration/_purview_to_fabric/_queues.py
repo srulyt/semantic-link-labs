@@ -394,7 +394,17 @@ def group_key(row: Dict[str, Any]) -> str:
     return contract.payload_hash([row.get("kind"), row.get("reason")])[:16]
 
 
+# Settings of one Fabric domain (FR-88): one decision per domain.
+DOMAIN_SETTING_KINDS = (
+    "assign_domain_role",
+    "set_domain_certifiers",
+    "set_domain_default_label",
+)
+
+
 def sub_label(row: Dict[str, Any]) -> str:
+    if row.get("kind") in DOMAIN_SETTING_KINDS:
+        return f"Domain {row.get('destination_label') or ''}".strip()
     if row.get("account"):
         return f"{row['source']} \u00b7 {row['account']}"
     return row.get("scope_name") or row.get("scope") or "Tenant-wide"
