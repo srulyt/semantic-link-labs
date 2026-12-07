@@ -1,5 +1,6 @@
 """Connect, preflight, inventory and preservation (FR-01..FR-05, AC-42.1, AC-42.5)."""
 
+from sempy_labs.migration._purview_to_fabric._contract import identity_key
 import json
 
 import pytest
@@ -95,7 +96,8 @@ def test_connect_blocks_a_saved_migration_from_another_tenant():
         token=fakes.FakeTokenProvider(tenant=fakes.OTHER_TENANT),
     )
     connection = session.connect()
-    assert connection["blocked"] and fakes.TENANT in connection["message"]
+    assert connection["blocked"] and identity_key(fakes.TENANT) in connection["message"]
+    assert fakes.TENANT not in connection["message"]  # AC-42.10
 
 
 def test_reconnecting_with_a_new_session_keeps_history_without_tokens():
@@ -591,3 +593,31 @@ def test_a_new_related_object_is_still_a_source_change():
     assert contract.revision_hash("classification", {"description": "x"}) != (
         contract.revision_hash("classification", {"description": "y"})
     )
+
+
+def test_saved_state_keeps_tenant_and_client_ids_only_as_keys():  # AC-42.10, TS-72
+    from sempy_labs.migration._purview_to_fabric._auth import identity_from_claims
+
+    store = MemoryStateStore()
+    session, _ = fakes.make_session(store=store)
+    session.connect()
+    saved = session.state.migration["tenant_id"]
+    assert saved == identity_key(fakes.TENANT) and fakes.TENANT not in json.dumps(
+        store.load(session.state.migration["migration_id"]).to_document(), default=str
+    )
+    name = identity_from_claims({"tid": fakes.TENANT, "appid": "app-123"})["name"]
+    assert "app-123" not in name and name.startswith("Service principal sha256:")
+
+
+def test_older_state_with_a_clear_tenant_id_still_opens_and_is_rekeyed():
+    store = MemoryStateStore()
+    first, _ = fakes.make_session(store=store)
+    first.connect()
+    migration_id = first.state.migration["migration_id"]
+    state = store.load(migration_id)
+    state.put("migration", dict(state.migration, tenant_id=fakes.TENANT))
+    store.save(state)
+    again, _ = fakes.make_session(store=store, migration_id=migration_id)
+    connection = again.connect()
+    assert not connection["blocked"], connection["message"]
+    assert store.load(migration_id).migration["tenant_id"] == identity_key(fakes.TENANT)

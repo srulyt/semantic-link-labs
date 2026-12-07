@@ -25,6 +25,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from sempy_labs.migration._purview_to_fabric._contract import identity_key
+
 PURVIEW_RESOURCE = "https://purview.azure.net"
 PURVIEW_SCOPE = PURVIEW_RESOURCE + "/.default"
 REFRESH_MARGIN_SECONDS = 300
@@ -58,7 +60,12 @@ def identity_from_claims(claims: Dict[str, Any]) -> Dict[str, Optional[str]]:
         or claims.get("unique_name")
         or claims.get("preferred_username")
         or claims.get("app_displayname")
-        or claims.get("appid"),
+        # A service principal without a display name: its client ID only as a key.
+        or (
+            f"Service principal {identity_key(claims['appid'])}"
+            if claims.get("appid")
+            else None
+        ),
     }
 
 

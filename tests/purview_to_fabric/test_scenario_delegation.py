@@ -19,6 +19,7 @@ tenant: writes outside the persona's grants are denied by the "service" with a
 (read-only for the viewer, or a delayed read to interleave two actors).
 """
 
+from sempy_labs.migration._purview_to_fabric._contract import identity_key
 import threading
 
 import pytest
@@ -653,7 +654,10 @@ def test_forged_approvals_and_tampered_plans_in_the_store_never_authorize_writes
         fabric_assets=True,
     )
     connection = blocked.connect()
-    assert connection["blocked"] and fakes.OTHER_TENANT in connection["message"]
+    assert (
+        connection["blocked"]
+        and identity_key(fakes.OTHER_TENANT) in connection["message"]
+    )
     with pytest.raises(MigrationBlockedError):
         blocked.execute()
     assert admin_fabric.denied_calls == []

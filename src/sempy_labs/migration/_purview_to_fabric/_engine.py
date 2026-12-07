@@ -363,11 +363,13 @@ class MigrationSession:
             if (
                 saved.get("tenant_id")
                 and fabric_tenant
-                and saved["tenant_id"] != fabric_tenant
+                and not contract.same_identity_key(saved["tenant_id"], fabric_tenant)
             ):
+                # Keys only (AC-42.10): neither tenant ID is shown in clear.
                 problems.append(
-                    f"Migration {saved.get('migration_id')} belongs to tenant "
-                    f"{saved['tenant_id']}, but this session is in tenant {fabric_tenant}."
+                    f"Migration {saved.get('migration_id')} belongs to another tenant "
+                    f"({contract.identity_key(saved['tenant_id'])}) than this session "
+                    f"({contract.identity_key(fabric_tenant)})."
                 )
 
         if problems:
@@ -385,6 +387,22 @@ class MigrationSession:
                 ),
             )
             self.store.save(state)
+        elif (
+            str((state.migration or {}).get("tenant_id") or "sha256:")[:7] != "sha256:"
+        ):
+            # Older state kept the tenant ID in clear: it still matches (above), and is
+            # saved as a key from now on when this identity can save (AC-42.10).
+            state.put(
+                "migration",
+                dict(
+                    state.migration,
+                    tenant_id=contract.identity_key(state.migration["tenant_id"]),
+                ),
+            )
+            try:
+                self.store.save(state)
+            except Exception:
+                pass
         self.state = None if problems else state
         if self.state is not None:
             # Rows in memory after loading are complete revisions (version 1 plans

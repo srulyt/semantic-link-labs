@@ -135,6 +135,25 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def identity_key(value: Any) -> Any:
+    """An opaque ``sha256:`` key for an identifier of the connection scope (the tenant ID
+    or a service principal's client ID, AC-42.10): enough to tell that it changed,
+    without keeping it. A value already given as a key, or empty, is returned as is."""
+
+    if value is None or value == "":
+        return value
+    text = str(value).strip()
+    if text.startswith("sha256:"):
+        return text
+    return "sha256:" + hashlib.sha256(text.lower().encode("utf-8")).hexdigest()[:24]
+
+
+def same_identity_key(a: Any, b: Any) -> bool:
+    """Whether two identifiers, clear or hashed, name the same identity."""
+
+    return bool(a) and bool(b) and identity_key(a) == identity_key(b)
+
+
 def new_id() -> str:
     return str(uuid.uuid4())
 
@@ -196,7 +215,7 @@ def make_migration(
     return {
         "record_id": migration_id,
         "migration_id": migration_id,
-        "tenant_id": tenant_id,
+        "tenant_id": identity_key(tenant_id),
         "source": {"purview_account": purview_account},
         "destination": {"workspace_id": workspace_id, "workspace_name": workspace_name},
         "created_at": utc_now(),
