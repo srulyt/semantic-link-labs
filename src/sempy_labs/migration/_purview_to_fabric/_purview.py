@@ -81,6 +81,15 @@ NOT_EXTRACTED_FEATURES = {
 }
 
 
+# The relationship kinds asked of each Unified Catalog Data Asset (AC-04.8): TERM and
+# DATAPRODUCT only. The service refuses others with HTTP 400 DataCatalogInvalidEntity
+# (seen live: DOMAIN and CRITICALDATAELEMENT, which PV2FAB asked for until 3.13.15).
+DATA_ASSET_RELATIONSHIP_KINDS = (
+    ("TERM", "term"),
+    ("DATAPRODUCT", "data_product"),
+)
+
+
 @dataclass
 class ExtractedObject:
     object_type: str
@@ -1000,12 +1009,7 @@ class PurviewSource:
             )
         asset_ids = all_ids[: self.max_relationship_assets]
         capped = len(all_ids) > len(asset_ids)
-        kinds = {
-            "TERM": "term",
-            "DATAPRODUCT": "data_product",
-            # Data assets link to CDEs through their critical data columns.
-            "CRITICALDATACOLUMN": "critical_data_element",
-        }
+        kinds = dict(DATA_ASSET_RELATIONSHIP_KINDS)
         jobs = [(asset_id, kind) for asset_id in asset_ids for kind in kinds]
 
         def read_one(job):
@@ -1026,6 +1030,8 @@ class PurviewSource:
 
         result = ExtractionResult(entity, UNIFIED_CATALOG, EXTRACTED, pages=len(jobs))
         failures: List[Exception] = []
+        refused: Dict[str, int] = {}
+        missing = 0
         read = 0
         for (asset_id, kind), ok, value in parallel_map(
             read_one, jobs, self.read_workers
@@ -1037,11 +1043,18 @@ class PurviewSource:
                 )
             if not ok:
                 if isinstance(value, ApiError) and value.status == 404:
-                    continue  # the asset is gone since the list was read
+                    # Gone since the list was read, or not found: unverified, never
+                    # "no relationships" (it is read again by the next inventory).
+                    missing += 1
+                    continue
                 # A 400 (for example an entity type the service does not accept) is a
-                # failed read, never "no relationships".
+                # failed read, never "no relationships"; a refused kind is named.
                 if isinstance(value, (ApiError, ContractError)):
                     failures.append(value)
+                    if getattr(value, "status", None) == 400 and "InvalidEntity" in str(
+                        getattr(value, "detail", "")
+                    ):
+                        refused[kind] = refused.get(kind, 0) + 1
                     continue
                 raise value
             for related in value:
@@ -1066,9 +1079,21 @@ class PurviewSource:
                 f"relationships read for the first {len(asset_ids)} of "
                 f"{len(all_ids)} data assets"
             )
+        if missing:
+            problems.append(
+                f"{missing} relationship read(s) found no data asset (unverified; read "
+                "again by the next inventory)"
+            )
         if failures:
             problems.append(
                 f"{len(failures)} of {len(jobs)} relationship read(s) failed"
+                + (
+                    " (the service refused the relationship kind "
+                    + ", ".join(sorted(refused))
+                    + ")"
+                    if refused
+                    else ""
+                )
             )
             result.error_class = getattr(failures[0], "error_class", "CONTRACT")
             if all(getattr(f, "status", None) in (401, 403) for f in failures) and not (

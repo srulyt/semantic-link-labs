@@ -501,10 +501,12 @@ DEFINITION_ROWS = [
             entities=[_carrier()],
             cdes=[{"id": "cde-1", "name": "Customer Id"}],
             data_assets=[_uc_twin()],
+            # AC-04.8: CDE links of data assets are not requested (TERM and
+            # DATAPRODUCT only), so assignments are not counted from them.
             relationships={("uc-lh", "CRITICALDATACOLUMN"): [{"entityId": "cde-1"}]},
         ),
         set(),
-        {"Critical data elements": PRESERVE, "CDE assignments": PRESERVE},
+        {"Critical data elements": PRESERVE},
         {"Critical data elements"},
         set(),
     ),

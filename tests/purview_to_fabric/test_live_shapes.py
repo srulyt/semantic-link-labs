@@ -193,14 +193,14 @@ def test_objectives_are_named_by_their_definition():
     assert okr["name"] == "Reduce downtime by 15%"
 
 
-def test_data_asset_cde_links_are_read_through_critical_data_columns():
+def test_data_asset_relationships_ask_only_the_kinds_the_spec_names():  # AC-04.8
     session, http, snapshot = _inventoried()
     kinds = {
         c["params"].get("entityType")
         for c in http.calls
         if "/dataAssets/" in c["url"] and c["url"].endswith("/relationships")
     }
-    assert kinds == {"DATAPRODUCT", "TERM", "CRITICALDATACOLUMN"}
+    assert kinds == {"DATAPRODUCT", "TERM"}
     assert _extraction(session, snapshot, "data_asset_relationships")["status"] == (
         "extracted"
     )
@@ -229,7 +229,29 @@ def test_a_rejected_relationship_read_is_a_failure_not_an_empty_answer():
     extraction = _extraction(session, snapshot, "data_asset_relationships")
     assert extraction["status"] == "partial"
     assert "failed" in extraction["detail"]
+    # The refused kind is named (PV2FAB 3.13.15).
+    assert "refused the relationship kind TERM" in extraction["detail"]
     assert session.coverage()["visibility"]["complete"] is False
+
+
+def test_a_relationship_read_that_finds_no_asset_is_unverified_not_empty():
+    session, http = fakes.make_session(
+        store=MemoryStateStore(), fabric_assets=True, live_shapes=True
+    )
+    request = http.request
+
+    def not_found(method, url, params=None, **kwargs):
+        if url.endswith("/relationships"):
+            http.calls.append({"method": method, "url": url, "params": params})
+            return fakes.FakeResponse(404, {"error": {"code": "NotFound"}})
+        return request(method, url, params=params, **kwargs)
+
+    http.request = not_found
+    session.connect()
+    snapshot = session.inventory()
+    extraction = _extraction(session, snapshot, "data_asset_relationships")
+    assert extraction["status"] == "partial"
+    assert "found no data asset (unverified" in extraction["detail"]
 
 
 def test_glossary_objects_are_counted_once_with_their_categories():
