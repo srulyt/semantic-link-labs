@@ -2385,18 +2385,20 @@ class MigrationSession:
         )
         return view
 
-    def _closeout_stale(self, record: Dict[str, Any]) -> List[str]:
+    def _closeout_stale(
+        self, record: Dict[str, Any], plan: Optional[Dict[str, Any]] = None
+    ) -> List[str]:
         from sempy_labs.migration._purview_to_fabric import _closeout as closeout
 
         state = self._require_connected()
         return closeout.stale_reasons(
             record,
-            self.latest_plan(),
+            plan if plan is not None else self.latest_plan(),
             state.latest_snapshot(),
             self._plan_inputs(state),
         )
 
-    def closeout_gate(self) -> Dict[str, Any]:
+    def closeout_gate(self, plan: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """The 'migration complete' gate (AC-90.3) for the latest closeout.
 
         Complete only with complete reads, a fresh Fabric check, no unverifiable field
@@ -2410,7 +2412,7 @@ class MigrationSession:
         if event is None:
             return closeout.gate(None, ["no closeout was generated"], None, False)
         record = event["properties"]
-        stale = self._closeout_stale(record)
+        stale = self._closeout_stale(record, plan)
         accepted = self._latest_event("closeout_kept_accepted")
         acceptance = None
         if accepted and (accepted.get("properties") or {}).get(

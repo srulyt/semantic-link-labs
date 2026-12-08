@@ -616,6 +616,54 @@ def controller(
     return ctl, widget, fabric
 
 
+def needs_sign_in():
+    """The saved migration opened again after a kernel restart: the notebook identity
+    cannot read Purview, so a sign-in is needed (device code faked)."""
+
+    from sempy_labs.migration._purview_to_fabric import _widget
+    from sempy_labs.migration._purview_to_fabric._auth import (
+        device_code_token_provider,
+    )
+    from tests.purview_to_fabric.test_device_code import (
+        _FakeDeviceCredential,
+        _NotebookIdentity,
+    )
+    from tests.purview_to_fabric.test_widget import _stand_in
+
+    first, _, fabric = controller()
+    store = first.session.store
+    migration_id = first.session.state.migration["migration_id"]
+
+    def factory(form, *args, **kwargs):
+        return make_session(
+            store=store,
+            fabric=fabric,
+            token=_NotebookIdentity(),
+            migration_id=migration_id,
+        )[0]
+
+    def device(tenant, prompt):
+        return device_code_token_provider(
+            tenant, prompt, credential_factory=_FakeDeviceCredential
+        )
+
+    widget = _stand_in()
+    ctl = _widget.MigrationController(
+        widget,
+        factory,
+        fabric.list_workspaces,
+        lambda ws: [],
+        device_code_provider=device,
+    )
+    ctl.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    return ctl, widget, fabric
+
+
 def domains_exist():
     """Both Purview governance domains already exist in Fabric by name (as in the lab),
     and the group gov-sales-admins exists."""

@@ -228,3 +228,25 @@ def test_a_summary_export_after_a_restart_reads_nothing_again():
     session._closeout = None  # a new kernel holds no closeout rows
     session.closeout = lambda: (_ for _ in ()).throw(AssertionError("regenerated"))
     assert session.closeout_csv() == expected
+
+
+def test_a_closeout_from_an_older_build_is_regenerated_once_for_its_summary():
+    ctl, widget, fabric = controller()
+    ctl.handle({"action": "closeout"})
+    session = ctl.session
+    # As saved by an older build: no summary counts with the record.
+    event = session._latest_event("closeout_generated")
+    event["properties"].pop("summary")
+    session._closeout = None
+    calls = []
+    real = session.closeout
+
+    def counted():
+        calls.append(1)
+        return real()
+
+    session.closeout = counted
+    first = session.closeout_csv()
+    assert calls == [1]
+    session._closeout = None  # a new kernel
+    assert session.closeout_csv() == first and calls == [1]

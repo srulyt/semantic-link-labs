@@ -633,7 +633,7 @@ function render({ model, el }) {
         s.lastAction = action;
         if (EXECUTE_ACTIONS.includes(action) && s.tab === "execute" && typeof drawExecute === "function") drawExecute();
         // The button clicked for this request shows that it is working.
-        if (s.clicked && Date.now() - s.clicked.at < 1000) { s.working = s.clicked.sel; s.workingLabel = s.clicked.label; }
+        if (s.clicked && Date.now() - s.clicked.at < 1000) { s.working = s.clicked.sel; s.workingLabel = s.clicked.label; s.workingAction = action; s.workingResult = false; }
         s.clicked = null;
         s.seq = Number(model.get("run") || 0) + 1;
         model.set("pending_action", { action, ...payload, seq: s.seq });
@@ -1018,10 +1018,12 @@ function render({ model, el }) {
         const d = model.get("device_code") || {};
         if (!needsPurview() || d.state === "waiting") return "";
         const c = model.get("connection") || {};
-        const mode = s.form.auth_mode || "default";
+        // The remembered way to sign in is used (a Key Vault service principal's secret
+        // names are filled in from the migration state); otherwise the device code.
+        const remembered = s.form.auth_mode === "key_vault" && !!s.form.key_vault_uri;
         const lead = c.blocked ? "Connect to Purview to start." : "Connect to Purview to read it again.";
         const why = (c.blocked ? "Choose how to sign in to Purview; Fabric does not issue Purview tokens for the notebook identity." : "Your saved migration is open. Sign-ins are kept in memory only, so after the notebook restarts you sign in to Purview again.") + (c.opening ? " The migration state is opening first; the buttons are available when it is open." : "");
-        return `<div class="slls-p2f-card gl-connect-cta" data-testid="home-connect-cta" role="region" aria-label="Connect to Purview"><div class="slls-p2f-card-head">${I.shield}<h3 class="slls-p2f-card-title">${esc(lead)}</h3></div><p class="slls-p2f-hint">${esc(why)}</p><div class="slls-p2f-row"><button class="slls-p2f-btn ${mode === "key_vault" ? "" : "primary"}" data-device-sign-in data-testid="home-sign-in" ${busyAttr()}>${I.shield}<span>Sign in to Purview</span></button><button class="slls-p2f-btn ${mode === "key_vault" ? "primary" : ""}" data-choose-key-vault data-testid="home-key-vault" ${busyAttr()}>${I.link}<span>Use a service principal (Key Vault)</span></button><button class="slls-p2f-link" data-open-connect data-testid="home-connection-settings">Connection settings</button></div></div>`;
+        return `<div class="slls-p2f-card gl-connect-cta" data-testid="home-connect-cta" role="region" aria-label="Connect to Purview"><div class="slls-p2f-card-head">${I.shield}<h3 class="slls-p2f-card-title">${esc(lead)}</h3></div><p class="slls-p2f-hint">${esc(why)}</p><div class="slls-p2f-row"><button class="slls-p2f-btn primary" data-home-sign-in data-testid="home-sign-in" ${s.homeSignIn ? 'aria-busy="true"' : ""}>${s.homeSignIn ? '<span class="slls-p2f-spin" aria-hidden="true"></span>' : I.shield}<span>${remembered ? "Sign in with your service principal (Key Vault)" : "Sign in to Purview"}</span></button><button class="slls-p2f-btn" data-choose-key-vault data-testid="home-key-vault">${I.link}<span>Use a service principal (Key Vault)</span></button><button class="slls-p2f-link" data-open-connect data-testid="home-connection-settings">Connection settings</button></div></div>`;
     }
     function drawHome() {
         const box = $("[data-home]");
@@ -2394,7 +2396,10 @@ function render({ model, el }) {
     }
     function markWorking() {
         const ex = model.get("execution") || {};
-        const active = !!model.get("busy") || !!s.pending || (!!ex.running && !s.paused);
+        const running = !!ex.running && !s.paused && EXECUTE_ACTIONS.includes(s.workingAction);
+        // Done when the notebook published this action's result, even if it is still
+        // busy with later work (summaries, other requests).
+        const active = running || (!s.workingResult && (!!model.get("busy") || !!s.pending));
         root.querySelectorAll("[data-working]").forEach((b) => {
             if (active && s.working && b.matches(s.working)) return;
             b.removeAttribute("data-working");
@@ -2417,6 +2422,12 @@ function render({ model, el }) {
         const sel = buttonSelector(b);
         s.clicked = sel ? { sel, label: b.textContent.trim(), at: Date.now() } : null;
     }, true);
+    // An action's result: the traits it publishes (status comes last).
+    ["plan", "undo", "export", "closeout", "connection", "assessment", "done"].forEach((name) => model.on(`change:${name}`, () => {
+        if (s.pending) return;
+        if (name === "done" || name === "connection" || name === "export" || (name === "plan" && s.workingAction !== "plan")) { s.workingResult = true; s.homeSignIn = false; }
+        if (s.workingResult && s.working) markWorking();
+    }));
     // Several traits arrive in one message; they are drawn once.
     const LIGHT = new Set(["status", "busy", "progress"]);
     function scheduleDraw(name) {
@@ -2555,6 +2566,8 @@ function render({ model, el }) {
         if (event.target.closest("[data-preflight-run]")) { dispatch("preflight"); return; }
         if (event.target.closest("[data-plan]")) { dispatch("plan"); return; }
         if (event.target.closest("[data-approve-selected]")) {
+            // Boxes ticked on screen count too (a tick made while Run was redrawing).
+            root.querySelectorAll("[data-ready-pick]:checked").forEach((el) => { s.readySel = s.readySel || {}; if (!s.readySel[el.dataset.readyPick]) s.readySel[el.dataset.readyPick] = el.dataset.fp; });
             const fingerprints = Object.assign({}, s.readySel || {});
             s.readySel = {};
             dispatch("approve", { op_ids: Object.keys(fingerprints), fingerprints, with_dependencies: true });
@@ -2590,6 +2603,17 @@ function render({ model, el }) {
             s.form.auth_mode = "key_vault"; $("[data-connect-box]").open = true; drawAuth(); drawConnection();
             const uri = connectPane.querySelector('[data-form="key_vault_uri"]');
             if (uri) { if (uri.scrollIntoView) uri.scrollIntoView({ block: "center" }); uri.focus(); }
+            return;
+        }
+        if (event.target.closest("[data-home-sign-in]")) {
+            // Never locked: a click while the notebook works (for example loading the
+            // saved plan's summary) waits its turn instead of doing nothing.
+            const form = Object.assign({}, s.form);
+            s.homeSignIn = true;
+            if (form.auth_mode === "key_vault" && form.key_vault_uri) dispatch("connect", { form });
+            else dispatch("device_sign_in", { form: Object.assign(form, { auth_mode: "device_code" }) });
+            if (model.get("busy")) K.toast("Sign-in requested; it starts after the current step.");
+            drawHome();
             return;
         }
         if (event.target.closest("[data-open-connect]")) {
@@ -3195,6 +3219,14 @@ function render({ model, el }) {
         if (event.target.matches("[data-pick-newlh]")) { s.pickState = s.pickState || {}; s.pickState.newLakehouse = event.target.value; s.pickState.item = null; }
     });
     root.addEventListener("change", (event) => {
+        if (event.target.matches("[data-ready-pick]")) {
+            s.readySel = s.readySel || {};
+            const had = !!s.readySel[event.target.dataset.readyPick];
+            if (event.target.checked) s.readySel[event.target.dataset.readyPick] = event.target.dataset.fp;
+            else delete s.readySel[event.target.dataset.readyPick];
+            if (had !== event.target.checked) drawExecute();
+            return;
+        }
         if (event.target.matches("[data-tpl]")) { dispatch("template_preview", { value: templateValue() }); return; }
         if (event.target.matches("[data-obj-search]")) { dispatch("objects", { query: event.target.value.trim() }); return; }
         if (event.target.matches("select[data-obj-curation]")) { dispatch("objects", { curation: event.target.value }); return; }
@@ -6317,7 +6349,7 @@ class MigrationController(DestinationsMixin):
         self.widget.events = _event_rows(session.state)
         self._publish_history()
         self._publish_handoff()
-        self._refresh_closeout()
+        self._refresh_closeout(plan)
 
     def _publish_history(self) -> None:
         session = self.session
@@ -6929,7 +6961,7 @@ class MigrationController(DestinationsMixin):
         self._status("Evidence recorded with your name and the time.", "success")
 
     # -- FR-90 closeout and FR-91 assessment ----------------------------------------
-    def _refresh_closeout(self) -> None:
+    def _refresh_closeout(self, plan: Optional[Dict[str, Any]] = None) -> None:
         """Recheck a generated closeout's gate, so it shows STALE as soon as the plan,
         inventory or decisions change (AC-90.4). Never fails what called it."""
 
@@ -6938,14 +6970,19 @@ class MigrationController(DestinationsMixin):
                 "generated_at"
             ) and not self._require_session()._latest_event("closeout_generated"):
                 return
-            self._publish_closeout()
+            # The plan just built is the latest one: no store read for it.
+            self._publish_closeout(plan=plan)
         except Exception:
             pass
 
-    def _publish_closeout(self, view: Optional[Dict[str, Any]] = None) -> None:
+    def _publish_closeout(
+        self,
+        view: Optional[Dict[str, Any]] = None,
+        plan: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """A small closeout trait: counts, gate and the first unread scopes only."""
 
-        gate = self._require_session().closeout_gate()
+        gate = self._require_session().closeout_gate(plan)
         previous = getattr(self.widget, "closeout", None) or {}
         unread = (
             view.get("unread_scopes") if view is not None else previous.get("unread")

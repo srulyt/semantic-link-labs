@@ -18,7 +18,7 @@ const live = require("./live.js");
   const connection = Object.assign({}, t.traits.connection, { purview_sign_in_needed: true, source_access: { available: false, detail: "Sign in again." } });
   t.apply({ connection }); await t.settle();
   const cta = $('[data-testid="home-connect-cta"]');
-  out(!!cta && /Connect to Purview/.test(cta.textContent) && !!$('[data-testid="home-sign-in"][data-device-sign-in]'), "Home leads with Connect to Purview and a Sign in button");
+  out(!!cta && /Connect to Purview/.test(cta.textContent) && !!$('[data-testid="home-sign-in"][data-home-sign-in]'), "Home leads with Connect to Purview and a Sign in button");
   out(!!cta && cta.compareDocumentPosition($("[data-home]")) & 4, "above everything else on Home");
   out($("[data-connect-box]").open, "and the connection section is expanded");
   $("[data-connect-box]").open = false;

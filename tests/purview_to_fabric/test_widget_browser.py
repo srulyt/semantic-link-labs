@@ -116,6 +116,13 @@ def test_the_person_asked_decides_what_was_left_then_runs_it_in_the_real_widget(
     )
 
 
+def test_home_sign_in_kept_ticks_and_working_marks_in_the_real_widget():
+    _run(
+        "round9_ux.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":needs_sign_in",
+    )
+
+
 def test_run_counts_undo_result_ready_tile_and_exports_in_the_real_widget():
     _run(
         "round8_ux.js",
