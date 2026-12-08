@@ -2,6 +2,7 @@
 and object ID, and binding name-only assignees when they connect."""
 
 from sempy_labs.migration._purview_to_fabric import _widget
+from sempy_labs.migration._purview_to_fabric._contract import identity_key
 from sempy_labs.migration._purview_to_fabric._state import MemoryStateStore
 from tests.purview_to_fabric import fakes
 from tests.purview_to_fabric.test_widget import _stand_in
@@ -76,7 +77,8 @@ def test_people_are_the_migration_workspace_role_holders():
         "oid-vic",
         "oid-robot",
     }
-    assert all(p["tenant_id"] == fakes.TENANT for p in people.values())
+    # AC-42.10: the tenant is a key; the object ID stays clear for matching.
+    assert all(p["tenant_id"] == identity_key(fakes.TENANT) for p in people.values())
     assert people[GUEST_OID]["can_update_state"] is True
     assert people["oid-vic"]["can_update_state"] is False  # Viewer: reads, cannot save
     # People first, then groups and service principals.
@@ -97,7 +99,7 @@ def test_a_picked_guest_is_stored_by_tenant_and_object_id_and_found_as_me():
     adi.assign(ops, principal=_person(adi, GUEST_OID))
     value = adi.state.records("decisions")[-1]["destination"]["value"]
     assert value["principal"] == {
-        "tenant_id": fakes.TENANT,
+        "tenant_id": identity_key(fakes.TENANT),
         "object_id": GUEST_OID,
         "type": "User",
         "name": "Sruly T",
@@ -201,10 +203,12 @@ def test_the_tasks_tab_picks_people_and_filters_by_identity():
     rows = {r["op_id"]: r for r in controller.rows}
     assert [rows[o]["assigned_to_me"] for o in ops] == [True, True, False]
     assert rows[ops[0]]["assigned_upn"] == "srulyt@microsoft.com"
-    assert rows[ops[0]]["assignee_key"] == f"id:{fakes.TENANT.lower()}/{GUEST_OID}"
+    assert (
+        rows[ops[0]]["assignee_key"] == f"id:{identity_key(fakes.TENANT)}/{GUEST_OID}"
+    )
     assert dict(widget.tasks["actors"]) == {
-        f"id:{fakes.TENANT.lower()}/{GUEST_OID}": "Sruly T (srulyt@microsoft.com)",
-        f"id:{fakes.TENANT.lower()}/oid-vic": "Vic (vic@contoso.com)",
+        f"id:{identity_key(fakes.TENANT)}/{GUEST_OID}": "Sruly T (srulyt@microsoft.com)",
+        f"id:{identity_key(fakes.TENANT)}/oid-vic": "Vic (vic@contoso.com)",
     }
 
     controller.handle(

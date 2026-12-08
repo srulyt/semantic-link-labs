@@ -256,7 +256,8 @@ def organization_of(op: Dict[str, Any]) -> Dict[str, Any]:
     """The organizational facts an approval also covers (empty when none are set)."""
 
     organization = {
-        "assignment": op.get("assignment"),
+        # A tenant ID counts as its key, so re-keyed state voids no approval.
+        "assignment": contract.key_tenant_ids(op.get("assignment")),
         "wave": op.get("wave"),
         "priority": (op.get("priority") or {}).get("level"),
     }

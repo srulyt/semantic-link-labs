@@ -137,7 +137,8 @@ def principal_label(principal: Dict[str, Any]) -> str:
 def principal_key(principal: Optional[Dict[str, Any]]) -> Optional[str]:
     if not principal or not principal.get("object_id"):
         return None
-    return f"{str(principal.get('tenant_id') or '').lower()}/{str(principal['object_id']).lower()}"
+    tenant = contract.identity_key(principal.get("tenant_id")) or ""
+    return f"{tenant}/{str(principal['object_id']).lower()}"
 
 
 def assignee_key(assignment: Dict[str, Any]) -> Optional[str]:
@@ -164,7 +165,7 @@ def same_identity(
     if not oid or not other or str(oid).lower() != str(other).lower():
         return False
     tid, other_tid = principal.get("tenant_id"), identity.get("tenant_id")
-    return not (tid and other_tid and str(tid).lower() != str(other_tid).lower())
+    return not (tid and other_tid and not contract.same_identity_key(tid, other_tid))
 
 
 def assigned_to(op: Dict[str, Any], identity: Dict[str, Any]) -> bool:

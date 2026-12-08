@@ -3612,7 +3612,7 @@ def _decided_by(decision: Dict[str, Any], identity: Dict[str, Any]) -> bool:
         return actor_id.get("object_id") == identity.get("object_id") and (
             not actor_id.get("tenant_id")
             or not identity.get("tenant_id")
-            or actor_id["tenant_id"] == identity["tenant_id"]
+            or contract.same_identity_key(actor_id["tenant_id"], identity["tenant_id"])
         )
     name = provenance.get("actor")
     return (

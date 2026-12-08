@@ -113,13 +113,13 @@ while offset is not None:
 
 | Member | Returns |
 |---|---|
-| `s.connection` (property) | Connection summary: `tenant_id`, `purview_account`, `purview_auth`, `purview_identity`, `source_access` (`available`, `detail`), `workspace_id`, `workspace_name`, `actor`, `migration_id`, `state_store`, `experiences`, `blocked`, `message`, and `read_only` when the state cannot be saved. |
+| `s.connection` (property) | Connection summary: `tenant_id` (a `sha256:` key), `purview_account`, `purview_auth`, `purview_identity`, `source_access` (`available`, `detail`), `workspace_id`, `workspace_name`, `actor`, `migration_id`, `state_store`, `experiences`, `blocked`, `message`, and `read_only` when the state cannot be saved. |
 | `s.provenance` (property) | What this session declares on every record: `{"via": "agent", "agent": ..., "model": ...}`, or `{"via": "python"}` without `agent`. |
 | `s.connect()` | Reconnects and reopens the migration. Returns `s.connection`. |
 | `s.inventory(resume=True, refresh_read_models=False)` | Reads Purview into a new snapshot, or continues an interrupted one. Writes nothing to Purview or Fabric. Returns `status()`. Needs Purview read access. |
 | `s.status()` | `connection`; `snapshot` (`snapshot_id`, `status`, `started_at`, `completed_at`, `actor`, `counts`) or `null`; `scopes` (`experience`, `entity`, `status`, `row_count`, `detail`); `coverage` (`total_objects`, `by_disposition`, `percentages`, `visibility`); `plan` (`plan_id`, `revision`) or `null`; `open_suggestions`; `open_review_requests`. |
 | `s.coverage()` | The coverage data (shown in the widget's **Explore** tab) without the per-asset list (`assets_total` replaces it). Use `query("assets")` for the assets. |
-| `s.people()` | `{"people": [{object_id, tenant_id, type, name, upn, role, can_update_state}], "problem": str or null}`: who has a role on the migration workspace, and so can be assigned work. |
+| `s.people()` | `{"people": [{object_id, tenant_id (a `sha256:` key), type, name, upn, role, can_update_state}], "problem": str or null}`: who has a role on the migration workspace, and so can be assigned work. |
 
 ### Plan and explanations
 
@@ -232,6 +232,8 @@ The migration state is stored in the state lakehouse as **append-only Delta tabl
 | `plan_operations` | The operations of plan revisions, one row per operation a revision wrote (contract version 2) |
 
 Each row is one revision of one record. The columns are `migration_id`, `record_id`, `revision`, `contract_version`, `saved_at` and `record_json`. The current record is the row with the highest `revision` (then the latest `saved_at`) per `record_id`. **Write through the API only. Never write these tables directly.**
+
+**Identifiers.** Tenant IDs and service-principal client IDs are stored only as opaque `sha256:` keys: the migration record, and every principal, assignee and author (`tenant_id`) in decisions, tasks, plan operations, comments and proposals. The tenant is implied by the migration; people are matched by their object ID, which stays clear. Purview's own source data (`source_objects`, `relationships`) is kept exactly as read, so it may contain the tenant ID (for example in a governance path). State saved by earlier releases is re-keyed when it is opened: each affected record gets a new revision with keys, and nothing about its matching or approvals changes. Because the tables are append-only, earlier revisions of those records, and older Delta versions of the tables, keep the earlier values until the tables are rewritten and vacuumed (`VACUUM`) under your data-retention policy; the tool never rewrites or vacuums history itself.
 
 Each save appends one small commit per table, so the tool maintains its tables in the background: after about 25 commits, at most every 5 minutes per table, and only once the tool has been idle for 30 seconds (never during an inventory, a plan or any other step, nor between a person's clicks), it compacts the small files of tables up to 64 MB and writes the table's checkpoint. Larger tables, such as the inventory's objects, are only checkpointed. It also sets `delta.checkpointInterval` to 1000, so a person's decision never waits for a checkpoint. Compaction changes no rows.
 

@@ -26,7 +26,7 @@ def test_connect_identifies_tenant_source_workspace_actor_and_migration():
     session, _ = fakes.make_session()
     connection = session.connect()
     assert not connection["blocked"]
-    assert connection["tenant_id"] == fakes.TENANT
+    assert connection["tenant_id"] == identity_key(fakes.TENANT)
     assert connection["purview_account"] == fakes.ACCOUNT
     assert connection["workspace_name"] == "Governance Migration"
     assert connection["actor"]["name"] == "adi@contoso.com"
@@ -40,7 +40,8 @@ def test_connect_blocks_a_purview_identity_from_another_tenant():
     )
     connection = session.connect()
     assert connection["blocked"]
-    assert fakes.OTHER_TENANT in connection["message"]
+    assert identity_key(fakes.OTHER_TENANT) in connection["message"]
+    assert fakes.OTHER_TENANT not in connection["message"]  # AC-42.10
     with pytest.raises(MigrationBlockedError):
         session.inventory()
     assert http.calls == []  # nothing was read from the wrong tenant
@@ -615,9 +616,86 @@ def test_older_state_with_a_clear_tenant_id_still_opens_and_is_rekeyed():
     first.connect()
     migration_id = first.state.migration["migration_id"]
     state = store.load(migration_id)
-    state.put("migration", dict(state.migration, tenant_id=fakes.TENANT))
+    _write_clear(state, "migration", state.migration["record_id"])
     store.save(state)
     again, _ = fakes.make_session(store=store, migration_id=migration_id)
     connection = again.connect()
     assert not connection["blocked"], connection["message"]
     assert store.load(migration_id).migration["tenant_id"] == identity_key(fakes.TENANT)
+
+
+def _write_clear(state, collection, record_id):
+    """Write a record as an older release did: its tenant IDs in clear (put keys
+    them now, so this edits the loaded record directly)."""
+
+    def clear(value):
+        if isinstance(value, dict):
+            return {
+                k: fakes.TENANT if k == "tenant_id" and v else clear(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [clear(v) for v in value]
+        return value
+
+    record = state.collections[collection][record_id]
+    state.collections[collection][record_id] = clear(record)
+    state._dirty[collection].add(record_id)
+
+
+def _clear_ids(store, migration_id):
+    """Where a clear tenant ID is in the saved state, other than source data."""
+
+    from sempy_labs.migration._purview_to_fabric import _contract as contract
+
+    document = store.load(migration_id).to_document()
+    return sorted(
+        name
+        for name, records in document.items()
+        if name in contract.COLLECTIONS
+        and name not in contract.SOURCE_COLLECTIONS
+        and fakes.TENANT in json.dumps(records, default=str)
+    )
+
+
+def _assigned_and_commented():
+    store, fabric = MemoryStateStore(), fakes.FakeFabric()
+    session, _ = fakes.make_session(store=store, fabric=fabric, fabric_assets=True)
+    session.connect()
+    session.inventory()
+    op_id = session.plan()["operations"][0]["op_id"]
+    person = next(p for p in session.people()["people"] if p["object_id"] == "oid-ren")
+    session.assign([op_id], principal=person)
+    from sempy_labs.migration._purview_to_fabric._proposals import add_comment
+
+    add_comment(session, op_id, "Please check the owner.")
+    return store, fabric, session, op_id
+
+
+def test_principals_and_authors_keep_the_tenant_only_as_a_key():  # AC-42.10
+    store, _, session, op_id = _assigned_and_commented()
+    migration_id = session.state.migration["migration_id"]
+    assert _clear_ids(store, migration_id) == []
+    principal = session.plan()["operations"][0]["assignment"]["principal"]
+    assert principal["tenant_id"] == identity_key(fakes.TENANT)
+    assert principal["object_id"] == "oid-ren"  # matching keeps the object ID
+
+
+def test_older_principals_with_a_clear_tenant_are_rekeyed_and_void_no_approval():
+    store, fabric, session, op_id = _assigned_and_commented()
+    migration_id = session.state.migration["migration_id"]
+    before = {op["op_id"]: op["fingerprint"] for op in session.plan()["operations"]}
+    state = store.load(migration_id)
+    for name in ("decisions", "comments", "migration"):
+        for record_id in list(state.collections[name]):
+            _write_clear(state, name, record_id)
+    store.save(state)
+    assert set(_clear_ids(store, migration_id)) >= {"decisions", "comments"}
+
+    again, _ = fakes.make_session(
+        store=store, fabric=fabric, fabric_assets=True, migration_id=migration_id
+    )
+    assert not again.connect()["blocked"]
+    assert _clear_ids(store, migration_id) == []
+    after = {op["op_id"]: op["fingerprint"] for op in again.plan()["operations"]}
+    assert after[op_id] == before[op_id]

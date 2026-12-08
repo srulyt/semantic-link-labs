@@ -281,7 +281,8 @@ class MigrationSession:
         self._plan_indexes, self._held_plans, self._saved_ops = {}, set(), None
         self._index_ahead = None
         fabric_tenant = self.fabric.tenant_id()
-        actor = self.fabric.actor() or {}
+        # The tenant is compared and recorded as a key only (AC-42.10).
+        actor = contract.key_tenant_ids(self.fabric.actor() or {})
         workspace_problem = None
         try:
             workspace_name, workspace_id = self.fabric.resolve_workspace(self.workspace)
@@ -311,10 +312,16 @@ class MigrationSession:
 
         problems: List[str] = [workspace_problem] if workspace_problem else []
         purview_tenant = purview_identity.get("tenant_id")
-        if fabric_tenant and purview_tenant and purview_tenant != fabric_tenant:
+        if (
+            fabric_tenant
+            and purview_tenant
+            and not contract.same_identity_key(purview_tenant, fabric_tenant)
+        ):
             problems.append(
-                f"The Purview identity belongs to tenant {purview_tenant} but Fabric is "
-                f"tenant {fabric_tenant}. Cross-tenant migration is not supported (A-01)."
+                f"The Purview identity belongs to tenant "
+                f"{contract.identity_key(purview_tenant)} but Fabric is tenant "
+                f"{contract.identity_key(fabric_tenant)}. Cross-tenant migration is not "
+                "supported (A-01)."
             )
         purview_user = purview_identity.get("object_id")
         if (
@@ -392,18 +399,10 @@ class MigrationSession:
                 ),
             )
             self.store.save(state)
-        elif (
-            str((state.migration or {}).get("tenant_id") or "sha256:")[:7] != "sha256:"
-        ):
-            # Older state kept the tenant ID in clear: it still matches (above), and is
-            # saved as a key from now on when this identity can save (AC-42.10).
-            state.put(
-                "migration",
-                dict(
-                    state.migration,
-                    tenant_id=contract.identity_key(state.migration["tenant_id"]),
-                ),
-            )
+        elif self._rekey_tenant_ids(state):
+            # Older state kept tenant IDs in clear (the migration record, principals,
+            # authors): it still matches (above), and its records are saved again with
+            # keys when this identity can save (AC-42.10).
             try:
                 self.store.save(state)
             except Exception:
@@ -421,7 +420,7 @@ class MigrationSession:
             experiences = self.source.detect()
         migration = (self.state.migration if self.state else None) or {}
         self.connection = {
-            "tenant_id": fabric_tenant,
+            "tenant_id": contract.identity_key(fabric_tenant),
             "purview_account": self.purview_account,
             "purview_auth": getattr(self.token_provider, "description", "custom"),
             "purview_identity": purview_identity.get("name"),
@@ -471,6 +470,21 @@ class MigrationSession:
             else:
                 self._bind_assignee_names(self.state)
         return self.connection
+
+    @staticmethod
+    def _rekey_tenant_ids(state: contract.MigrationState) -> int:
+        """Put again, as a new revision with keys, every loaded record (other than
+        source data) that still holds a tenant ID in clear; how many."""
+
+        count = 0
+        for name in contract.COLLECTIONS:
+            if name in contract.SOURCE_COLLECTIONS:
+                continue
+            for record in list(state.collections[name].values()):
+                if contract.has_clear_tenant_id(record):
+                    state.put(name, record)
+                    count += 1
+        return count
 
     def use_purview_token_provider(self, provider: Callable[..., str]) -> None:
         """Read Purview with another token source (kept in memory only); reconnect after."""

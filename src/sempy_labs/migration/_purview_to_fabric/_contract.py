@@ -42,6 +42,9 @@ COLLECTIONS = (
     # Contract version 2: one row per operation a plan revision wrote.
     "plan_operations",
 )
+# What Purview said, kept exactly as read; every other collection stores tenant IDs
+# only as keys (AC-42.10).
+SOURCE_COLLECTIONS = ("snapshots", "extractions", "source_objects", "relationships")
 # Collections stores do not read when a migration is opened: they are read in
 # pieces, on demand (plan operations of the revisions a plan is made of).
 LAZY_COLLECTIONS = ("plan_operations",)
@@ -146,6 +149,44 @@ def identity_key(value: Any) -> Any:
     if text.startswith("sha256:"):
         return text
     return "sha256:" + hashlib.sha256(text.lower().encode("utf-8")).hexdigest()[:24]
+
+
+def key_tenant_ids(value: Any) -> Any:
+    """``value`` with every ``tenant_id`` (at any depth) as a ``sha256:`` key
+    (AC-42.10): the tenant is implied by the migration, so a principal or author is
+    told apart by its object ID, which stays clear for matching."""
+
+    if isinstance(value, dict):
+        return {
+            k: (
+                identity_key(v)
+                if k == "tenant_id" and isinstance(v, str)
+                else key_tenant_ids(v)
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [key_tenant_ids(v) for v in value]
+    return value
+
+
+def has_clear_tenant_id(value: Any) -> bool:
+    """Whether a ``tenant_id`` anywhere in ``value`` is still in clear."""
+
+    if isinstance(value, dict):
+        return any(
+            (
+                k == "tenant_id"
+                and isinstance(v, str)
+                and v.strip() != ""
+                and not v.strip().startswith("sha256:")
+            )
+            or has_clear_tenant_id(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return any(has_clear_tenant_id(v) for v in value)
+    return False
 
 
 def same_identity_key(a: Any, b: Any) -> bool:
@@ -674,6 +715,8 @@ class MigrationState:
         if not record_id:
             raise ValueError("A state record needs a 'record_id'.")
         record = _copy(record)
+        if collection not in SOURCE_COLLECTIONS and has_clear_tenant_id(record):
+            record = key_tenant_ids(record)
         current = self.collections[collection].get(record_id)
         if current is not None:
             if canonical_json(_comparable(current)) == canonical_json(
