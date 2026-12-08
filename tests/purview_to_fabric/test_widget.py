@@ -835,3 +835,34 @@ def test_a_selection_is_approved_with_the_ready_operations_it_depends_on():  # A
     assert set(child["depends_on"]) & set(ready) <= approved
     assert "they depend on" in widget.status["message"]
     assert fabric.writes == []
+
+
+def test_this_run_counts_each_operation_once_across_batches(monkeypatch):
+    from tests.purview_to_fabric import happy_path
+
+    ctl, widget, _ = happy_path.controller()
+    ready = {r["op_id"]: r["fingerprint"] for r in ctl.rows if r["status"] == "ready"}
+    op_id = next(iter(ready))
+    ctl.handle({"action": "approve", "fingerprints": {op_id: ready[op_id]}})
+    batches = iter(
+        [
+            # The same operation reported in several lists and again in a later batch.
+            {"pending": [op_id], "uncertain": [op_id], "remaining": True},
+            {"pending": [op_id], "failed": [op_id], "remaining": True},
+            {"pending": [op_id], "remaining": False, "stopped": "auth"},
+        ]
+    )
+    monkeypatch.setattr(ctl.session, "execute", lambda **kw: dict(next(batches)))
+    ctl.handle({"action": "execute"})
+    ctl.handle({"action": "execute_continue"})
+    ctl.handle({"action": "execute_continue"})
+    run = widget.execution["run"]
+    assert sum(run.values()) == 1 and run["pending"] == 1
+    assert "sign-in" in widget.status["message"] and widget.status["kind"] == "error"
+    # A new run starts its own count.
+    monkeypatch.setattr(
+        ctl.session, "execute", lambda **kw: {"applied": [op_id], "remaining": False}
+    )
+    ctl.handle({"action": "execute"})
+    assert widget.execution["run"]["applied"] == 1
+    assert sum(widget.execution["run"].values()) == 1

@@ -45,7 +45,8 @@ class FabricOperationError(Exception):
     refuses this item type), ``"throttled"`` (429, with
     ``retry_after`` seconds), ``"not_found"``, ``"conflict"``, ``"invalid"``,
     ``"uncertain"`` (timeout, transport error or 5xx on a write: the change may
-    have been applied) or ``"failed"``.
+    have been applied), ``"auth"`` (the identity's sign-in was refused or expired:
+    nothing reached Fabric; ``technical`` keeps the service's text) or ``"failed"``.
     """
 
     def __init__(
@@ -60,11 +61,40 @@ class FabricOperationError(Exception):
         self.status = status
         self.retry_after = retry_after
         self.detail = detail
+        self.technical: Optional[str] = None
+
+
+AUTH_FAILURE_TEXT = (
+    "Fabric refused the notebook's sign-in (the session's token expired or was "
+    "revoked). Nothing was changed. Restart the session, sign in again, and run "
+    "Execute again."
+)
+# Sign-in failures: Entra ID errors (AADSTS...), and azure-identity's token errors.
+_AUTH_FAILURE = re.compile(
+    r"AADSTS\d+|ClientAuthenticationError|CredentialUnavailableError|"
+    r"AuthenticationRequiredError|InvalidAuthenticationToken|TokenExpired|"
+    r"token (?:has )?expired|access pass could not be found",
+    re.I,
+)
+
+
+def is_auth_failure(exc: BaseException) -> bool:
+    """Whether a call failed because the identity's sign-in was refused or expired
+    (not a missing permission): no request reached Fabric's data."""
+
+    status = http_status_of(exc)
+    if status is not None and status not in (400, 401):
+        return False
+    return bool(_AUTH_FAILURE.search(f"{type(exc).__name__}: {exc}"))
 
 
 def classify_fabric_error(exc: BaseException, write: bool) -> FabricOperationError:
     if isinstance(exc, FabricOperationError):
         return exc
+    if is_auth_failure(exc):
+        error = FabricOperationError("auth", AUTH_FAILURE_TEXT, http_status_of(exc))
+        error.technical = safe_detail(f"{type(exc).__name__}: {exc}", 2000)
+        return error
     status = http_status_of(exc)
     service = service_message(exc)
     detail = safe_detail(service, 600) if service else safe_detail(str(exc), 300)

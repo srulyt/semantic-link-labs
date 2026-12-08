@@ -252,6 +252,53 @@ def test_throttling_stops_without_marking_complete_and_resumes_without_duplicate
     assert [d["displayName"] for d in fabric.domains].count("Sales") == 1
 
 
+AADSTS = (
+    "AdalAccessPassNotFoundOrVerifiedErrorCode: AADSTS130507: An access pass could "
+    "not be found or verified for the user."
+)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError(AADSTS),
+        type("ClientAuthenticationError", (Exception,), {})("token request failed"),
+    ],
+)
+def test_a_refused_sign_in_stops_the_run_pending_with_a_plain_message(error):
+    from sempy_labs.migration._purview_to_fabric._fabric import classify_fabric_error
+    from sempy_labs.migration._purview_to_fabric._redaction import plain_detail
+
+    fabric = fakes.FakeFabric()
+    fabric.fail["create_domain"] = [classify_fabric_error(error, write=True)]
+    session, _ = _approved(fabric)
+    summary = session.execute()
+    sales = _domain_op_id(session, "Sales")
+    assert summary["stopped"] == "auth" and summary["pending"] == [sales]
+    assert not summary["failed"] and not summary["uncertain"]
+    outcome = _task(session, sales)["outcomes"][-1]
+    assert _task(session, sales)["status"] == contract.PENDING
+    assert outcome["detail"].startswith("Fabric refused the notebook's sign-in")
+    assert "AADSTS" not in outcome["detail"]
+    assert type(error).__name__ in outcome["technical"]
+    assert not [w for w in fabric.writes if w[0] != "create_domain"]  # run stopped
+    # A re-run (signed in again) picks it up.
+    summary = session.execute()
+    assert sales in summary["applied"]
+    # Outcomes recorded raw by an earlier release read plainly too.
+    assert "AADSTS" not in plain_detail(AADSTS)
+
+
+def test_a_missing_permission_is_not_mistaken_for_a_sign_in_failure():
+    from sempy_labs.migration._purview_to_fabric._fabric import classify_fabric_error
+
+    class Forbidden(Exception):
+        status_code = 403
+
+    assert classify_fabric_error(Forbidden("Forbidden"), True).kind == "denied"
+    assert classify_fabric_error(Forbidden(AADSTS), True).kind == "denied"
+
+
 def test_short_retry_after_is_honoured_in_place():
     fabric = fakes.FakeFabric()
     fabric.fail["create_domain"] = [fakes.fabric_error("throttled", 429, retry_after=0)]

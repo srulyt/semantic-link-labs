@@ -384,7 +384,7 @@ class Executor:
             )
             checked = True
         except FabricOperationError as exc:
-            if exc.kind in ("throttled", "denied"):
+            if exc.kind in ("throttled", "denied", "auth"):
                 raise
             # The check failed; create it without overwriting anything ('Abort').
             existing, checked = None, False
@@ -705,7 +705,7 @@ class Executor:
             finally:
                 if not queued:
                     self.store.release(self.migration_id, op_id, self.session_id)
-            if summary["stopped"] == "throttled":
+            if summary["stopped"] in ("throttled", "auth"):
                 break
         if label_queue and summary["stopped"] is None:
             self._run_labels(label_queue, summary)
@@ -892,6 +892,19 @@ class Executor:
                 f"Permission denied ({exc.status}); it stays pending for someone with '{op.get('requires')}'. No other identity is used.{cause}",
             )
             summary["pending"].append(op_id)
+        elif exc.kind == "auth":
+            # The sign-in failed before anything reached Fabric: it stays pending and
+            # a later run picks it up; the rest of this run would fail the same way.
+            technical = getattr(exc, "technical", None)
+            self.record(
+                op,
+                contract.PENDING,
+                exc.detail,
+                **({"technical": technical} if technical else {}),
+            )
+            summary["pending"].append(op_id)
+            summary["stopped"] = "auth"
+            summary["remaining"] = True
         elif exc.kind == "throttled":
             self.record(
                 op,

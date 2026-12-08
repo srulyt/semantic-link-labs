@@ -156,12 +156,21 @@ _JAVA_MARKERS = re.compile(
 )
 
 
+_SIGN_IN_FAILURE = re.compile(r"AADSTS\d+")
+
+
 def plain_detail(text: Optional[str]) -> Optional[str]:
     """An outcome detail without Java or Spark internals: the part before them, with a
     note that technical details are left out (they stay in the log)."""
 
     if not text:
         return text
+    if _SIGN_IN_FAILURE.search(text):
+        # Recorded by an earlier release: the sign-in failure in plain words.
+        return (
+            "Fabric refused the notebook's sign-in (the session's token expired or was "
+            "revoked). Restart the session, sign in again, and run Execute again."
+        )
     found = _JAVA_MARKERS.search(text)
     if not found:
         return text

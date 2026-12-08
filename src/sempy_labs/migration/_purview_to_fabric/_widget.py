@@ -6708,11 +6708,17 @@ class MigrationController(DestinationsMixin):
         summary = session.execute(max_ops=EXECUTION_BATCH, wave=self.execution_wave)
         counts = {k: len(v) if isinstance(v, list) else v for k, v in summary.items()}
         running = bool(summary.get("remaining")) and summary.get("stopped") is None
-        totals = getattr(self, "_run_totals", None)
-        if totals is None:
-            totals = self._run_totals = {}
+        # This run's outcome per operation (its latest, when a batch retried it), so
+        # an operation is counted once.
+        outcome_of = getattr(self, "_run_totals", None)
+        if outcome_of is None:
+            outcome_of = self._run_totals = {}
         for key in RUN_OUTCOMES:
-            totals[key] = totals.get(key, 0) + int(counts.get(key) or 0)
+            for op_id in summary.get(key) or []:
+                outcome_of[op_id] = key
+        totals = {key: 0 for key in RUN_OUTCOMES}
+        for key in outcome_of.values():
+            totals[key] += 1
         # The plan (and its counts) is published first, so the summary never shows the
         # run finished with the counts of before it.
         self._publish_plan()
@@ -6732,6 +6738,14 @@ class MigrationController(DestinationsMixin):
                 "changed in Fabric. The operations stay approved and pending: run "
                 "Execute again. If it repeats, check that you can write to the "
                 "migration state's lakehouse.",
+                "error",
+            )
+        elif summary.get("stopped") == "auth":
+            self._status(
+                "Fabric refused the notebook's sign-in (the session's token expired or "
+                "was revoked), so the run stopped and nothing more was changed. The "
+                "operations stay approved and pending: restart the session, sign in "
+                "again, and run Execute again.",
                 "error",
             )
         elif summary.get("stopped") == "throttled":
