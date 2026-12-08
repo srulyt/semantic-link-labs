@@ -64,16 +64,10 @@ from sempy_labs.migration._purview_to_fabric._report import (
 # Operations written per kernel call; between calls the UI can pause or cancel (FR-18).
 EXECUTION_BATCH = 10
 # Outcomes counted for "This run" (summed over the run's batches).
-RUN_OUTCOMES = (
-    "applied",
-    "verified",
-    "drifted",
-    "unverifiable",
-    "pending",
-    "blocked",
-    "uncertain",
-    "failed",
-)
+RUN_OUTCOMES = ("applied", "pending", "blocked", "uncertain", "failed")
+# Of those, the outcomes that need someone's attention. Checks of earlier work
+# ("verified", "drifted", "unverifiable") are not this run's outcomes.
+RUN_ATTENTION = ("pending", "uncertain", "failed")
 # Long lists reach the browser one page at a time, each in its own synced value.
 VIEWS = (
     "groups",
@@ -827,6 +821,7 @@ function render({ model, el }) {
             box.innerHTML = card(I.info, "How this works", `<p class="slls-p2f-hint">The tool reads Purview and never changes it. Each phase &mdash; Inventory, Definitions, Data and Associations &mdash; is planned, reviewed and approved before anything is written to Fabric, and every step is recorded so the migration can be resumed or handed to a colleague.</p>`);
             return;
         }
+        if (c.opening) { box.innerHTML = ""; return; }
         const exp = Object.values(c.experiences || {}).map((x) => `${pill(`${x.label}: ${x.state}`, x.state === "present" ? "good" : x.state === "absent" ? "" : "bad")} `).join("");
         const choice = deviceCodeCard();
         const blocked = (c.blocked && !c.purview_sign_in_needed ? banner("error", I.alert, `<strong>Blocked.</strong> ${esc(c.message)}`) : "") +
@@ -1025,7 +1020,7 @@ function render({ model, el }) {
         const c = model.get("connection") || {};
         const mode = s.form.auth_mode || "default";
         const lead = c.blocked ? "Connect to Purview to start." : "Connect to Purview to read it again.";
-        const why = c.blocked ? "Choose how to sign in to Purview; Fabric does not issue Purview tokens for the notebook identity." : "Your saved migration is open. Sign-ins are kept in memory only, so after the notebook restarts you sign in to Purview again.";
+        const why = (c.blocked ? "Choose how to sign in to Purview; Fabric does not issue Purview tokens for the notebook identity." : "Your saved migration is open. Sign-ins are kept in memory only, so after the notebook restarts you sign in to Purview again.") + (c.opening ? " The migration state is opening first; the buttons are available when it is open." : "");
         return `<div class="slls-p2f-card gl-connect-cta" data-testid="home-connect-cta" role="region" aria-label="Connect to Purview"><div class="slls-p2f-card-head">${I.shield}<h3 class="slls-p2f-card-title">${esc(lead)}</h3></div><p class="slls-p2f-hint">${esc(why)}</p><div class="slls-p2f-row"><button class="slls-p2f-btn ${mode === "key_vault" ? "" : "primary"}" data-device-sign-in data-testid="home-sign-in" ${busyAttr()}>${I.shield}<span>Sign in to Purview</span></button><button class="slls-p2f-btn ${mode === "key_vault" ? "primary" : ""}" data-choose-key-vault data-testid="home-key-vault" ${busyAttr()}>${I.link}<span>Use a service principal (Key Vault)</span></button><button class="slls-p2f-link" data-open-connect data-testid="home-connection-settings">Connection settings</button></div></div>`;
     }
     function drawHome() {
@@ -1972,16 +1967,17 @@ function render({ model, el }) {
         // This run's own outcomes, apart from earlier runs (summed over its batches).
         const rt = ex.run || null;
         const runLine = rt ? (() => {
-            const attention = ["pending", "uncertain", "failed", "drifted", "unverifiable"].reduce((n, k) => n + (rt[k] || 0), 0);
-            const parts = [`${num(rt.applied || 0)} applied`, `${num(rt.blocked || 0)} blocked`].concat(attention ? [`${num(attention)} need attention`] : []);
+            const attention = ["pending", "uncertain", "failed"].reduce((n, k) => n + (rt[k] || 0), 0);
+            const parts = (ex.run_kind === "undo" ? [`${num(rt.applied || 0)} reversed`] : [`${num(rt.applied || 0)} applied`]).concat([`${num(rt.blocked || 0)} blocked`]).concat(attention ? [`${num(attention)} need attention`] : []);
             return `<div class="slls-p2f-run-result ${rt.blocked || attention ? "warn" : ""}" data-testid="run-result" role="status" aria-live="polite"><strong>${running ? "This run so far" : "This run"}:</strong> ${esc(parts.join(", "))}${running ? " \u2013 running\u2026" : ""}</div>`;
         })() : "";
-        const cards = [["Ready to approve", ready], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Changed in Fabric", st.drifted || 0], ["Need attention", st.attention || 0]];
+        const toApprove = st.to_approve != null ? st.to_approve : ready;
+        const cards = [["Ready to approve", toApprove], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Changed in Fabric", st.drifted || 0], ["Need attention", st.attention || 0]];
         box.innerHTML = handoffHtml() + (s.askTarget && s.tab === "execute" ? askModalHtml() : "") + card(I.play, "Review, approve and execute",
             `<p class="slls-p2f-hint">Only operations you approve run, in dependency order. Any later change to an operation's source, destination or plan entry voids its approval. Permission denials leave work pending without trying another identity, and unconfirmed writes are checked in Fabric before any retry.</p>` +
             (earlier ? banner("", I.info, `${esc(num(earlier))} operation(s) were approved in an earlier session. A saved approval authorizes nothing by itself: review them and approve again in this session.`) : "") +
             `<div class="slls-p2f-cards">${cards.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(num(v))}</div></div>`).join("")}</div>` + runLine + progress +
-            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-approve ${ready && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(num(ready))} ready operation(s)</span></button>` +
+            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-approve data-testid="approve-ready" ${toApprove && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(num(toApprove))} ready operation(s)</span></button>` +
             `<button class="slls-p2f-btn" data-approve-selected data-testid="approve-selected" ${Object.keys(s.readySel).length && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(num(Object.keys(s.readySel).length))} selected</span></button>` +
             `<button class="slls-p2f-btn primary" data-execute ${approved && !running ? busyAttr() : "disabled"}>${I.play}<span>Execute approved</span></button>` +
             `<button class="slls-p2f-btn" data-pause ${running ? "" : "disabled"}>Pause</button><button class="slls-p2f-btn" data-cancel ${approved || running ? "" : "disabled"}>Cancel</button></div>`,
@@ -2183,7 +2179,8 @@ function render({ model, el }) {
         const canAccept = !c.stale && !c.accepted && c.fingerprint;
         const accept = canAccept ? `<div class="slls-p2f-row"><input class="slls-p2f-input" data-closeout-note placeholder="Why the kept fields are acceptable (optional)" aria-label="Acceptance note"><button class="slls-p2f-btn primary" style="flex:none" data-closeout-accept="${esc(c.fingerprint)}" ${busyAttr()}>Accept kept fields</button></div>` : "";
         const unread = (c.unread || []).map((m) => `<div class="slls-p2f-note warn">${esc(m)}</div>`).join("") + (c.unread_total > (c.unread || []).length ? `<p class="slls-p2f-hint">${esc(num(c.unread_total - c.unread.length))} more in the export.</p>` : "");
-        const exports = ["summary", "full", "html"].map((f) => `<button class="slls-p2f-btn" data-closeout-export="${f}" ${busyAttr()}>${I.download}<span>${f === "summary" ? "Summary CSV" : f === "full" ? "Every field CSV" : "HTML"}</span></button>`).join("");
+        // Exports never lock each other: a request made while the notebook works waits its turn.
+        const exports = ["summary", "full", "html"].map((f) => `<button class="slls-p2f-btn" data-closeout-export="${f}" data-testid="closeout-export-${f}" ${(s.exportsAsked || {})[f] ? 'aria-busy="true"' : ""}>${(s.exportsAsked || {})[f] ? '<span class="slls-p2f-spin" aria-hidden="true"></span>' : ""}${I.download}<span>${f === "summary" ? "Summary CSV" : f === "full" ? "Every field CSV" : "HTML"}</span></button>`).join("");
         return `<div data-testid="closeout-card">` + card(I.check, "Migration closeout", stale +
             statCards(CLOSEOUT_OUTCOMES.map(([k, l]) => [l, num(n[k] || 0)]).concat([["Total fields", num(c.total || 0)]])) +
             `<p data-testid="closeout-gate">${c.complete ? pill("Migration complete", "good") : pill("Not complete", "warn")} <span class="slls-p2f-muted">${esc(c.statement || "")}</span></p>` +
@@ -3123,7 +3120,14 @@ function render({ model, el }) {
         const closeoutAccept = event.target.closest("[data-closeout-accept]");
         if (closeoutAccept) { const note = root.querySelector("[data-closeout-note]"); dispatch("closeout_accept", { fingerprint: closeoutAccept.dataset.closeoutAccept, note: note ? note.value : "" }); return; }
         const closeoutExport = event.target.closest("[data-closeout-export]");
-        if (closeoutExport) { dispatch("closeout_export", { format: closeoutExport.dataset.closeoutExport }); return; }
+        if (closeoutExport) {
+            const f = closeoutExport.dataset.closeoutExport;
+            s.exportsAsked = Object.assign(s.exportsAsked || {}, { [f]: true });
+            dispatch("closeout_export", { format: f });
+            K.toast(model.get("busy") ? "Requested; it downloads after the current step." : "Requested; it downloads when ready.");
+            if (s.tab === "readiness") drawReadiness();
+            return;
+        }
         const assessmentBtn = event.target.closest("[data-assessment]");
         if (assessmentBtn) { dispatch("assessment", { format: assessmentBtn.dataset.assessment || "html" }); return; }        const inputSave = event.target.closest("[data-input-save]");
         if (inputSave) {
@@ -3292,6 +3296,7 @@ function render({ model, el }) {
     model.on("change:export", () => {
         const x = model.get("export") || {};
         if (!x.id) return;
+        if (s.exportsAsked && x.kind && s.exportsAsked[x.kind]) { delete s.exportsAsked[x.kind]; if (s.tab === "readiness") scheduleDraw("closeout"); }
         const parts = (s.exportParts[x.id] = s.exportParts[x.id] || []);
         parts[x.index] = x.data;
         if (parts.filter((p) => p !== undefined).length !== x.total) return;
@@ -3834,6 +3839,10 @@ def plan_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "total": len(rows),
         "by_phase": by_phase,
         "ready": sum(1 for r in rows if is_ready(r)),
+        # Ready and not yet approved in this session (the Ready to approve tile).
+        "to_approve": sum(
+            1 for r in rows if is_ready(r) and r.get("approval") != "approved"
+        ),
         "approved": sum(1 for r in open_ if r.get("approval") == "approved"),
         "stale": sum(1 for r in rows if r.get("approval") == "stale"),
         "earlier": sum(1 for r in open_ if r.get("approval") == "earlier"),
@@ -5578,7 +5587,7 @@ class MigrationController(DestinationsMixin):
             cache[gid] = (destinations.summarize(value), value) if value else None
         return cache[gid]
 
-    def _send_csv(self, text: str, name: str) -> None:
+    def _send_csv(self, text: str, name: str, kind: Optional[str] = None) -> None:
         export_id = contract.new_id()
         chunks = _export_chunks(text, EXPORT_CHUNK)
         for index, chunk in enumerate(chunks):
@@ -5588,6 +5597,7 @@ class MigrationController(DestinationsMixin):
                 "total": len(chunks),
                 "name": name,
                 "data": chunk,
+                **({"kind": kind} if kind else {}),
             }
 
     def _export_objects(self) -> None:
@@ -5975,6 +5985,14 @@ class MigrationController(DestinationsMixin):
                     purview_sign_in_needed_provider()
                 )
                 not_tried = True
+                # Known before the migration state opens (which can take a minute in a
+                # new Spark session): the way to connect is shown at once.
+                self.widget.connection = {
+                    "purview_account": form["purview_account"].strip(),
+                    "purview_sign_in_needed": True,
+                    "blocked": True,
+                    "opening": True,
+                }
         connection = self.session.connect()
         if not_tried and not connection.get("blocked"):
             remembered = self._remembered_auth()
@@ -6552,6 +6570,11 @@ class MigrationController(DestinationsMixin):
         summary = session.execute_undo()
         self._publish_undo()
         self._publish_plan()
+        # Run shows this undo run's own result, not the earlier migration run's.
+        run = {key: len(set(summary.get(key) or [])) for key in RUN_OUTCOMES}
+        self.widget.execution = dict(
+            self.widget.execution or {}, running=False, run=run, run_kind="undo"
+        )
         if summary.get("stopped") == "persistence_failure":
             self._status(
                 summary.get("message") or "The migration state could not be saved.",
@@ -6722,7 +6745,9 @@ class MigrationController(DestinationsMixin):
         # The plan (and its counts) is published first, so the summary never shows the
         # run finished with the counts of before it.
         self._publish_plan()
-        self.widget.execution = dict(counts, running=running, run=dict(totals))
+        self.widget.execution = dict(
+            counts, running=running, run=dict(totals), run_kind="migration"
+        )
         if not running:
             self._answer_runs()
         if summary.get("stopped") == "persistence_failure":
@@ -6966,9 +6991,10 @@ class MigrationController(DestinationsMixin):
             text, ext = session.closeout_html(), "html"
         else:
             text, ext = session.closeout_csv(full=fmt == "full"), "csv"
-        self._publish_closeout()
-        # Named by its content, so two exports of the same closeout are one file.
-        self._send_csv(text, closeout.evidence_name(text, ext))
+        # Named by its content, so two exports of the same closeout are one file. The
+        # gate is not rechecked here (plan changes and Readiness recheck it), so an
+        # export takes no more than writing the file.
+        self._send_csv(text, closeout.evidence_name(text, ext), kind=fmt)
         self._status(
             "Closeout exported. It holds keys, outcomes and hashes, never values."
         )

@@ -218,3 +218,13 @@ def test_an_accepted_closeout_shows_stale_after_a_curation_defer_and_refresh():
     widget.closeout = dict(widget.closeout, stale=False)
     ctl.handle({"action": "readiness"})
     assert widget.closeout["stale"]
+
+
+def test_a_summary_export_after_a_restart_reads_nothing_again():
+    ctl, widget, fabric = controller()
+    ctl.handle({"action": "closeout"})
+    session = ctl.session
+    expected = session.closeout_csv()
+    session._closeout = None  # a new kernel holds no closeout rows
+    session.closeout = lambda: (_ for _ in ()).throw(AssertionError("regenerated"))
+    assert session.closeout_csv() == expected

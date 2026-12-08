@@ -426,8 +426,21 @@ def to_csv(rows: List[Dict[str, Any]], full: bool = False) -> str:
         ]
         data = rows
     else:
-        columns = ["source_kind", "field", "outcome", "count"]
-        data = summary(rows)
+        return summary_csv(summary(rows))
+    writer = csv.DictWriter(
+        out, fieldnames=columns, extrasaction="ignore", lineterminator="\n"
+    )
+    writer.writeheader()
+    for r in data:
+        writer.writerow({c: _csv_cell(r.get(c)) for c in columns})
+    return out.getvalue()
+
+
+def summary_csv(data: List[Dict[str, Any]]) -> str:
+    """The summary CSV from its counts (by source kind, field and outcome)."""
+
+    out = io.StringIO()
+    columns = ["source_kind", "field", "outcome", "count"]
     writer = csv.DictWriter(
         out, fieldnames=columns, extrasaction="ignore", lineterminator="\n"
     )

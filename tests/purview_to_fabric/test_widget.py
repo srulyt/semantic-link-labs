@@ -866,3 +866,23 @@ def test_this_run_counts_each_operation_once_across_batches(monkeypatch):
     ctl.handle({"action": "execute"})
     assert widget.execution["run"]["applied"] == 1
     assert sum(widget.execution["run"].values()) == 1
+
+
+def test_this_run_never_counts_checks_of_earlier_work(monkeypatch):
+    from tests.purview_to_fabric import happy_path
+
+    ctl, widget, _ = happy_path.controller()
+    monkeypatch.setattr(
+        ctl.session,
+        "execute",
+        lambda **kw: {
+            "applied": ["a"],
+            "drifted": ["x", "y", "z"],
+            "verified": ["v"],
+            "unverifiable": ["u"],
+            "remaining": False,
+        },
+    )
+    ctl.handle({"action": "execute"})
+    run = widget.execution["run"]
+    assert run["applied"] == 1 and sum(run.values()) == 1

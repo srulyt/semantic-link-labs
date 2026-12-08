@@ -19,7 +19,7 @@ const live = require("./live.js");
   const status = (t.traits.status || {}).message || "";
   out(/^Approved 1 operation/.test(status), "exactly it is approved: " + status.slice(0, 90));
   const cards = (($(".slls-p2f-cards") || {}).textContent || "").replace(/\s+/g, "");
-  out(/Approved1/.test(cards) && /Readytoapprove2/.test(cards), "one approved, the other still only ready: " + cards.slice(0, 60));
+  out(/Approved1/.test(cards) && /Readytoapprove1/.test(cards), "one approved, the other still only ready: " + cards.slice(0, 60));
   await click($('[data-testid="ready-pick-page"]'));
   out(/Approve \d+ selected/.test(($('[data-testid="approve-selected"]') || {}).textContent || ""), "select this page ticks what is shown");
   console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");

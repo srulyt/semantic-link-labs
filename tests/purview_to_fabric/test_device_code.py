@@ -424,6 +424,28 @@ def test_opening_a_new_migration_in_fabric_offers_the_sign_in_choice_without_an_
     assert "Choose how to sign in to Purview" in widget.status["message"]
 
 
+def test_the_way_to_connect_is_shown_before_the_migration_state_opens(monkeypatch):
+    controller, widget, _ = _opening(MemoryStateStore(), monkeypatch=monkeypatch)
+    seen = []
+    real = controller.session_factory
+
+    def factory(form):
+        session = real(form)
+        connect = session.connect
+
+        def connecting():
+            seen.append(dict(widget.connection))  # what the browser shows meanwhile
+            return connect()
+
+        session.connect = connecting
+        return session
+
+    controller.session_factory = factory
+    controller.handle({"action": "connect", "form": OPEN, "auto": True})
+    assert seen and seen[0]["purview_sign_in_needed"] and seen[0]["opening"]
+    assert not widget.connection.get("opening")
+
+
 def test_clicking_connect_with_the_notebook_identity_still_tries_it_and_explains_neutrally(
     monkeypatch,
 ):

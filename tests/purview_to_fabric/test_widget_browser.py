@@ -116,6 +116,13 @@ def test_the_person_asked_decides_what_was_left_then_runs_it_in_the_real_widget(
     )
 
 
+def test_run_counts_undo_result_ready_tile_and_exports_in_the_real_widget():
+    _run(
+        "round8_ux.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
+    )
+
+
 def test_connect_cta_busy_buttons_and_run_counts_in_the_real_widget():
     _run(
         "round6_ux.js",

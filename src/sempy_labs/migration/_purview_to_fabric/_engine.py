@@ -2361,6 +2361,9 @@ class MigrationSession:
             "fabric_checked_at": contract.utc_now(),
             "fabric_check_failures": failures,
         }
+        # The summary counts travel with the record, so a summary export after a
+        # restart needs no new closeout (no Fabric re-read).
+        record["summary"] = closeout.summary(rows)
         self._event("closeout_generated", record)
         self._try_save("The closeout record")
         self._closeout = {"record": record, "rows": rows, "unread": unread}
@@ -2490,6 +2493,15 @@ class MigrationSession:
 
         from sempy_labs.migration._purview_to_fabric import _closeout as closeout
 
+        if not full:
+            event = self._latest_event("closeout_generated")
+            record = (event or {}).get("properties") or {}
+            held = getattr(self, "_closeout", None)
+            if record.get("summary") is not None and (
+                held is None
+                or held["record"].get("fingerprint") == record.get("fingerprint")
+            ):
+                return closeout.summary_csv(record["summary"])
         return closeout.to_csv(self._closeout_for_export()["rows"], full=full)
 
     def closeout_html(self) -> str:
