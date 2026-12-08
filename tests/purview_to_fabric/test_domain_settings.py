@@ -368,3 +368,73 @@ def test_renaming_a_domain_whose_name_exists_creates_a_new_one():
     op = _ops(session)[domain_op]
     assert op["kind"] == "create_domain" and op["status"] == "ready"
     assert op["after"]["name"] == "Finance (Purview)"
+
+
+def _created_domain(fabric=None, grant=False):
+    fabric = fabric or fakes.FakeFabric(admin=True)
+    fabric.default_labels_readable = True
+    fabric.groups = [{"id": "g-sales", "name": "gov-sales-admins"}]
+    session, _ = _session(fabric)
+    domain_op = f"domain|{SALES}"
+    run = [domain_op]
+    if grant:
+        session.decide(
+            ADMINS, "grant", _ops(session)[ADMINS]["recommendation"]["value"]
+        )
+        run.append(ADMINS)
+    session.approve(run)
+    session.execute()
+    created = session.state.get("tasks", domain_op)["result"]["id"]
+    return session, fabric, domain_op, created
+
+
+def _undo_op(session, task_ids, op_id):
+    plan = session.plan_undo(task_ids)
+    return next(op for op in plan["operations"] if op["op_id"] == f"undo|{op_id}")
+
+
+def test_an_empty_unchanged_domain_the_migration_created_is_deleted_by_undo():
+    session, fabric, domain_op, created = _created_domain()
+    op = _undo_op(session, [domain_op], domain_op)
+    assert (op["kind"], op["status"]) == ("delete_domain", "ready"), op["blockers"]
+    session.approve_undo()
+    session.execute_undo()
+    assert ("delete_domain", created) in fabric.writes
+    assert session.state.get("tasks", domain_op)["status"] == "reversed"
+
+
+def test_its_granted_administrators_are_removed_before_the_domain_is_deleted():
+    session, fabric, domain_op, created = _created_domain(grant=True)
+    op = _undo_op(session, [domain_op, ADMINS], domain_op)
+    assert op["status"] == "ready", op["blockers"]
+    assert f"undo|{ADMINS}" in op["depends_on"]
+    session.approve_undo()
+    session.execute_undo()
+    kinds = [w[0] for w in fabric.writes]
+    assert kinds.index("unassign_domain_role") < kinds.index("delete_domain")
+
+
+def test_a_role_added_after_the_domain_was_created_keeps_it():
+    session, fabric, domain_op, created = _created_domain(grant=True)
+    # Undoing the domain without its administrators setting.
+    op = _undo_op(session, [domain_op], domain_op)
+    assert op["status"] == "blocked"
+    assert any(
+        "added after the migration created the domain" in b for b in op["blockers"]
+    )
+    fabric.domain_roles[(created, "Admin")] = {"someone-else"}
+    op = _undo_op(session, [domain_op, ADMINS], domain_op)
+    assert op["status"] == "blocked"
+
+
+def test_unreadable_domain_roles_need_a_recorded_review():
+    session, fabric, domain_op, created = _created_domain()
+    fabric.fail["list_domain_role_assignments"] = [fakes.fabric_error("denied", 403)]
+    op = _undo_op(session, [domain_op], domain_op)
+    assert op["status"] == "blocked"
+    assert any(
+        "(domain roles)" in b and "record the review" in b for b in op["blockers"]
+    )
+    session.decide(op["op_id"], "attest", True)
+    fabric.fail["list_domain_role_assignments"] = [fakes.fabric_error("denied", 403)]
+    assert _undo_op(session, [domain_op], domain_op)["status"] == "ready"

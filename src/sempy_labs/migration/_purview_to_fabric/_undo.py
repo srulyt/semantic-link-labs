@@ -249,6 +249,8 @@ class UndoPlanner:
                 "domainId"
             )
             == domain_id,
+            # Domain settings granted by the migration are removed first.
+            "assign_domain_role": lambda t: t["destination"].get("domain") == domain_id,
         }
         deps = {
             undo_op_id(task_id)
@@ -331,12 +333,54 @@ class UndoPlanner:
                 BLOCKED,
                 "A default sensitivity label was set on the domain after it was created; it is kept.",
             )
-        self._attest(
-            op,
-            "settings added to the domain after it was created (domain roles"
-            + (", default sensitivity label" if label_error is not None else "")
-            + ")",
+        unverified = []
+        roles, roles_error = self._read(
+            f"domain_roles|{domain_id}",
+            lambda: self.fabric.list_domain_role_assignments(domain_id),
         )
+        result = target.get("result") or {}
+        if roles_error is not None or "roles_at_create" not in result:
+            if roles_error is not None or roles:
+                # Unreadable, or created by an earlier release that did not record
+                # the roles the domain started with.
+                unverified.append("domain roles")
+        else:
+            removed = {
+                _role_key(self.targets[t]["destination"].get("role"), p.get("id"))
+                for t in self._tool_tasks(
+                    "assign_domain_role",
+                    lambda t: t["destination"].get("domain") == domain_id,
+                )
+                if t in self.selected
+                for p in self.targets[t]["destination"].get("principals") or []
+            }
+
+            def keys(values):
+                return {_role_key(*str(v).split("|", 1)) for v in values or []}
+
+            added = sorted(keys(roles) - keys(result["roles_at_create"]) - removed)
+            if added:
+                _block(
+                    op,
+                    BLOCKED,
+                    f"{len(added)} domain role assignment(s) were added after the "
+                    "migration created the domain and are not part of this undo; it is "
+                    "kept (manual cleanup).",
+                )
+        if label_error is not None:
+            unverified.append("default sensitivity label")
+        if self._tool_tasks(
+            "set_domain_certifiers",
+            lambda t: t["destination"].get("domain") == domain_id,
+        ):
+            unverified.append("certifiers set in the Fabric admin portal")
+        if unverified:
+            self._attest(
+                op,
+                "settings added to the domain after it was created ("
+                + ", ".join(unverified)
+                + ")",
+            )
         op["irreversible"].append(
             "Deleting a domain cannot be undone; a recreated domain gets a new identity."
         )
@@ -877,3 +921,10 @@ def undo_candidates(state: contract.MigrationState) -> List[Dict[str, Any]]:
         ),
         key=lambda t: t["task_id"],
     )
+
+
+def _role_key(role: Any, principal: Any) -> str:
+    """A domain role assignment comparable across APIs: bulk assign names the role
+    ``Admins``, List Role Assignments ``Admin``."""
+
+    return f"{str(role or '').casefold().rstrip('s')}|{str(principal or '').casefold()}"

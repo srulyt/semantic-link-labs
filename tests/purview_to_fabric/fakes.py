@@ -567,6 +567,16 @@ class FakeFabric(FabricAdapter):
         wanted = {str(n).casefold() for n in names}
         return [dict(g) for g in self.groups if g["name"].casefold() in wanted]
 
+    def list_domain_role_assignments(self, domain_id):
+        self._maybe_fail("list_domain_role_assignments")
+        roles = self.__dict__.setdefault("domain_roles", {})
+        return sorted(
+            f"{role}|{str(p).lower()}"
+            for (d, role), ids in roles.items()
+            if d == domain_id
+            for p in ids
+        )
+
     def assign_domain_role(self, domain_id, role, principals):
         self.writes.append(("assign_domain_role", domain_id, role))
         self._maybe_fail("assign_domain_role")

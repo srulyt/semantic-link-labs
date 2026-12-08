@@ -229,7 +229,16 @@ class Executor:
             created = self.fabric.create_domain(
                 dest["name"], (op["after"] or {}).get("description"), dest.get("parent")
             )
-            return {"id": created.get("id")}
+            result = {"id": created.get("id")}
+            # The roles the new domain started with (for example its creator), so an
+            # undo can tell which were added later (FR-34).
+            try:
+                result["roles_at_create"] = self.fabric.list_domain_role_assignments(
+                    created.get("id")
+                )
+            except Exception:
+                pass
+            return result
         if kind == "create_workspace":
             found = self.observe(op)
             if found:

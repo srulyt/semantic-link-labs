@@ -477,6 +477,12 @@ class FabricAdapter:
     def update_domain_description(self, domain_id: str, description: str) -> None:
         raise NotImplementedError
 
+    def list_domain_role_assignments(self, domain_id: str) -> List[str]:
+        """The domain's role assignments as ``"<role>|<principal id>"`` keys
+        (Fabric administrator); raise when they cannot be read."""
+
+        raise Unverifiable("Domain role assignments cannot be read.")
+
     # -- domain settings (FR-88) ---------------------------------------------------------
     # Why Entra groups could not be listed last time, for the person (or None).
     groups_problem: Optional[str] = None
@@ -942,6 +948,23 @@ class SemanticLinkFabricAdapter(FabricAdapter):
                 "The workspace's domain is not returned by the admin API."
             )
         return payload.get("domainId")
+
+    def list_domain_role_assignments(self, domain_id):
+        from sempy_labs._helper_functions import _base_api
+
+        # Domains - List Role Assignments (admin).
+        responses = self._call(
+            lambda: _base_api(
+                request=f"/v1/admin/domains/{domain_id}/roleAssignments",
+                uses_pagination=True,
+                client="fabric_sp",
+            )
+        )
+        return sorted(
+            f"{a.get('role')}|{str((a.get('principal') or {}).get('id') or '').lower()}"
+            for r in responses
+            for a in r.get("value", [])
+        )
 
     def get_domain_default_label(self, domain_id):
         from sempy_labs._helper_functions import _base_api
