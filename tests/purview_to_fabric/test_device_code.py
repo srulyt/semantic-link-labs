@@ -241,6 +241,19 @@ def test_a_failed_sign_in_leaves_nothing_on_screen_once_a_sign_in_succeeds(caplo
     assert "AADSTS700171" not in json.dumps(
         [widget.status, widget.device_code, widget.connection], default=str
     )
+    # Running the cell again (a new widget on the same migration state) shows none
+    # of it either: nothing about the failed sign-in was saved.
+    again, widget2, _ = _controller()
+    again.session_factory = controller.session_factory
+    again.handle(
+        {"action": "connect", "form": dict(form, auth_mode="default"), "auto": True}
+    )
+    assert "AADSTS" not in json.dumps(
+        [widget2.status, widget2.device_code, widget2.connection], default=str
+    )
+    assert "AADSTS" not in json.dumps(
+        controller.session.state.to_document(), default=str
+    )
 
 
 def test_purview_auth_accepts_only_known_values():

@@ -67,9 +67,9 @@ def quiet_logs() -> Iterator[None]:
                 logger.removeFilter(_DROP)
 
 
-IDENTITY_LOGGER = "azure.identity"
+IDENTITY_LOGGERS = ("azure.identity", "msal")
 _IDENTITY_DEPTH = 0
-_IDENTITY_LEVEL = logging.NOTSET
+_IDENTITY_LEVELS: dict = {}
 
 
 @contextmanager
@@ -79,12 +79,13 @@ def quiet_identity_logs() -> Iterator[None]:
     while the tool asks for a token: the tool reports the failure itself, and a line
     printed below the widget stays there after a later sign-in succeeds."""
 
-    global _IDENTITY_DEPTH, _IDENTITY_LEVEL
-    logger = logging.getLogger(IDENTITY_LOGGER)
+    global _IDENTITY_DEPTH
+    loggers = [logging.getLogger(name) for name in IDENTITY_LOGGERS]
     with _LOCK:
         if _IDENTITY_DEPTH == 0:
-            _IDENTITY_LEVEL = logger.level
-            logger.setLevel(logging.ERROR)
+            for logger in loggers:
+                _IDENTITY_LEVELS[logger.name] = logger.level
+                logger.setLevel(logging.ERROR)
         _IDENTITY_DEPTH += 1
     try:
         yield
@@ -92,7 +93,8 @@ def quiet_identity_logs() -> Iterator[None]:
         with _LOCK:
             _IDENTITY_DEPTH -= 1
             if _IDENTITY_DEPTH == 0:
-                logger.setLevel(_IDENTITY_LEVEL)
+                for logger in loggers:
+                    logger.setLevel(_IDENTITY_LEVELS.pop(logger.name, logging.NOTSET))
 
 
 class _Sink(io.TextIOBase):

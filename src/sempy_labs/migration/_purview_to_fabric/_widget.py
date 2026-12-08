@@ -63,6 +63,17 @@ from sempy_labs.migration._purview_to_fabric._report import (
 
 # Operations written per kernel call; between calls the UI can pause or cancel (FR-18).
 EXECUTION_BATCH = 10
+# Outcomes counted for "This run" (summed over the run's batches).
+RUN_OUTCOMES = (
+    "applied",
+    "verified",
+    "drifted",
+    "unverifiable",
+    "pending",
+    "blocked",
+    "uncertain",
+    "failed",
+)
 # Long lists reach the browser one page at a time, each in its own synced value.
 VIEWS = (
     "groups",
@@ -144,6 +155,13 @@ _GLANCE_CSS = """
 .slls-p2f .gl-tpl-tree { margin-top:12px; border:1px solid var(--ui-border); border-radius:8px; padding:8px 10px; } .slls-p2f .gl-tpl-dom { padding:6px 0; border-top:1px solid var(--ui-border); font-size:12.5px; } .slls-p2f .gl-tpl-dom:first-of-type { border-top:none; }
 .slls-p2f .gl-tpl-ws { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin:4px 0 0 22px; font-size:12px; } .slls-p2f .gl-tpl-ws svg, .slls-p2f .gl-tpl-lh svg { width:13px; height:13px; } .slls-p2f .gl-tpl-ws.gov { color:var(--ui-text-secondary); } .slls-p2f .gl-tpl-lh { display:inline-flex; align-items:center; gap:3px; }
 .slls-p2f .gl-tpl-left { margin-top:8px; font-size:12px; }
+.slls-p2f .slls-p2f-spin { display:inline-block; width:12px; height:12px; margin-right:6px; vertical-align:-2px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:p2f-spin .8s linear infinite; flex:none; }
+@keyframes p2f-spin { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .slls-p2f .slls-p2f-spin { animation:none; border-right-color:currentColor; opacity:.6; } }
+.slls-p2f button[data-working] { cursor:progress; }
+.slls-p2f .slls-p2f-sr-working { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+.slls-p2f .slls-p2f-run-result { margin:10px 0 4px; font-size:13px; } .slls-p2f .slls-p2f-run-result.warn strong { color:var(--ui-warning, #b45309); }
+.slls-p2f .gl-connect-cta { border-color:var(--ui-accent); margin-bottom:12px; }
 .slls-p2f tr.gl-undone td { color:var(--ui-text-secondary); } .slls-p2f tr.gl-undone td strong { text-decoration:line-through; }
 .slls-p2f .gl-tpl-card { margin-bottom:12px; padding:10px 14px; } .slls-p2f .gl-tpl-bar { display:flex; align-items:center; gap:12px; } .slls-p2f .gl-tpl-bar .k { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; } .slls-p2f .gl-tpl-bar .k svg { width:15px; height:15px; } .slls-p2f .gl-tpl-bar .s { flex:1; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .slls-p2f .gl-signals { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:10px; font-size:12px; } .slls-p2f .gl-signals .k { color:var(--ui-text-secondary); margin-right:2px; }
@@ -614,9 +632,15 @@ function render({ model, el }) {
     // Until the notebook reports it busy, the widget says the request is waiting, and
     // after a while that the notebook has not picked it up (seen live: a stopped
     // session left a click with no visible effect).
+    const EXECUTE_ACTIONS = ["execute", "execute_continue", "execute_wave"];
     const dispatch = (action, payload = {}) => {
         if (typeof askTag === "function") payload = askTag(action, payload);
         s.pending = { action, at: Date.now() };
+        s.lastAction = action;
+        if (EXECUTE_ACTIONS.includes(action) && s.tab === "execute" && typeof drawExecute === "function") drawExecute();
+        // The button clicked for this request shows that it is working.
+        if (s.clicked && Date.now() - s.clicked.at < 1000) { s.working = s.clicked.sel; s.workingLabel = s.clicked.label; }
+        s.clicked = null;
         s.seq = Number(model.get("run") || 0) + 1;
         model.set("pending_action", { action, ...payload, seq: s.seq });
         model.set("run", Number(model.get("run") || 0) + 1);
@@ -694,6 +718,7 @@ function render({ model, el }) {
     // ---------------------------------------------------------------- Connect form (built once)
     const connectPane = pane("connect");
     connectPane.innerHTML = `
+        <div data-home-cta></div>
         <div data-home></div>
         <details class="slls-p2f-connectbox" data-connect-box open><summary>Connection and permissions</summary>
         <div class="slls-p2f-grid">
@@ -988,10 +1013,28 @@ function render({ model, el }) {
         const parts = Object.entries(src).map(([k, n]) => ({ n, tone: k, label: label(k) })).filter((p) => p.n > 0);
         return parts.length ? `<div class="slls-p2f-gbar">${K.svg.stack(parts, { h: 6, label: "Mix of operations in this group" })}</div>` : "";
     }
+    // Purview is not readable (first sign-in, or again after a kernel restart): the way to
+    // connect leads Home instead of waiting inside the collapsed connection section.
+    function needsPurview() {
+        const c = model.get("connection") || {};
+        return !!c.purview_account && (!!c.purview_sign_in_needed || (c.source_access || {}).available === false);
+    }
+    function homeConnectCta() {
+        const d = model.get("device_code") || {};
+        if (!needsPurview() || d.state === "waiting") return "";
+        const c = model.get("connection") || {};
+        const mode = s.form.auth_mode || "default";
+        const lead = c.blocked ? "Connect to Purview to start." : "Connect to Purview to read it again.";
+        const why = c.blocked ? "Choose how to sign in to Purview; Fabric does not issue Purview tokens for the notebook identity." : "Your saved migration is open. Sign-ins are kept in memory only, so after the notebook restarts you sign in to Purview again.";
+        return `<div class="slls-p2f-card gl-connect-cta" data-testid="home-connect-cta" role="region" aria-label="Connect to Purview"><div class="slls-p2f-card-head">${I.shield}<h3 class="slls-p2f-card-title">${esc(lead)}</h3></div><p class="slls-p2f-hint">${esc(why)}</p><div class="slls-p2f-row"><button class="slls-p2f-btn ${mode === "key_vault" ? "" : "primary"}" data-device-sign-in data-testid="home-sign-in" ${busyAttr()}>${I.shield}<span>Sign in to Purview</span></button><button class="slls-p2f-btn ${mode === "key_vault" ? "primary" : ""}" data-choose-key-vault data-testid="home-key-vault" ${busyAttr()}>${I.link}<span>Use a service principal (Key Vault)</span></button><button class="slls-p2f-link" data-open-connect data-testid="home-connection-settings">Connection settings</button></div></div>`;
+    }
     function drawHome() {
         const box = $("[data-home]");
         const ok = connected();
-        if (ok !== wasConnected) { $("[data-connect-box]").open = !ok; wasConnected = ok; }
+        const ctaBox = $("[data-home-cta]");
+        if (ctaBox) ctaBox.innerHTML = homeConnectCta();
+        const signIn = needsPurview();
+        if (ok !== wasConnected || signIn !== s.wasSignIn) { $("[data-connect-box]").open = !ok || signIn; wasConnected = ok; s.wasSignIn = signIn; }
         const h = model.get("home") || {};
         const snapId = (model.get("snapshot") || {}).snapshot_id;
         if (ok && snapId && !h.queues && !h.partial && !plan().plan_id) {
@@ -1920,16 +1963,24 @@ function render({ model, el }) {
         const st = stats();
         const ready = st.ready || 0, approved = st.approved || 0, stale = st.stale || 0, earlier = st.earlier || 0, done = st.applied || 0;
         const ex = model.get("execution") || {};
-        const running = !!ex.running && !s.paused;
+        // Running from the click until the notebook has published the run's results.
+        const running = (!!ex.running && !s.paused) || ((!!model.get("busy") || !!s.pending) && EXECUTE_ACTIONS.includes(s.lastAction));
         const outcomes = viewRows("outcomes").map((o) => `<tr><td>${objLine(o)}<div class="slls-p2f-muted">${esc(KIND_LABEL[o.kind] || o.kind)}</div></td><td>${pill(label(o.outcome), OUTCOME_CLASS[o.outcome])}</td><td>${esc(o.outcome_detail)}</td><td>${esc(o.outcome_actor)}</td><td>${esc(o.outcome_at)}</td></tr>`);
         s.readySel = s.readySel || {};
         const readyRows = viewRows("ready").map((o) => `<tr><td><input type="checkbox" data-ready-pick="${esc(o.op_id)}" data-fp="${esc(o.fingerprint)}" data-testid="ready-pick" aria-label="Select ${esc(o.title || o.op_id)}" ${s.readySel[o.op_id] ? "checked" : ""}></td><td>${objLine(o)}<div class="slls-p2f-muted">${esc(KIND_LABEL[o.kind] || label(o.kind))}</div></td><td>${esc(o.destination_label)}</td><td><span class="slls-p2f-muted">${esc(fmt(o.before))}</span> \u2192 ${esc(fmt(o.after))}</td><td>${esc(o.requires || "No write")}</td><td>${o.wave ? esc(o.wave) : '<span class="slls-p2f-muted">&ndash;</span>'}</td><td>${approvalPill(o)}</td></tr>`);
-        const progress = approved + done ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * done / (approved + done))}%"></div></div><div class="slls-p2f-progress-label">${esc(num(done))} applied, ${esc(num(approved))} approved and waiting${running ? " \u2013 running" : ""}</div></div>` : "";
+        const progress = approved + done ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * done / (approved + done))}%"></div></div><div class="slls-p2f-progress-label" data-testid="run-total">In total: ${esc(num(done))} applied${approved ? `, ${esc(num(approved))} approved and ${running ? "running\u2026" : "waiting"}` : ""}${running && !approved ? " \u2013 running\u2026" : ""}</div></div>` : "";
+        // This run's own outcomes, apart from earlier runs (summed over its batches).
+        const rt = ex.run || null;
+        const runLine = rt ? (() => {
+            const attention = ["pending", "uncertain", "failed", "drifted", "unverifiable"].reduce((n, k) => n + (rt[k] || 0), 0);
+            const parts = [`${num(rt.applied || 0)} applied`, `${num(rt.blocked || 0)} blocked`].concat(attention ? [`${num(attention)} need attention`] : []);
+            return `<div class="slls-p2f-run-result ${rt.blocked || attention ? "warn" : ""}" data-testid="run-result" role="status" aria-live="polite"><strong>${running ? "This run so far" : "This run"}:</strong> ${esc(parts.join(", "))}${running ? " \u2013 running\u2026" : ""}</div>`;
+        })() : "";
         const cards = [["Ready to approve", ready], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Changed in Fabric", st.drifted || 0], ["Need attention", st.attention || 0]];
         box.innerHTML = handoffHtml() + (s.askTarget && s.tab === "execute" ? askModalHtml() : "") + card(I.play, "Review, approve and execute",
             `<p class="slls-p2f-hint">Only operations you approve run, in dependency order. Any later change to an operation's source, destination or plan entry voids its approval. Permission denials leave work pending without trying another identity, and unconfirmed writes are checked in Fabric before any retry.</p>` +
             (earlier ? banner("", I.info, `${esc(num(earlier))} operation(s) were approved in an earlier session. A saved approval authorizes nothing by itself: review them and approve again in this session.`) : "") +
-            `<div class="slls-p2f-cards">${cards.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(num(v))}</div></div>`).join("")}</div>` + progress +
+            `<div class="slls-p2f-cards">${cards.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(num(v))}</div></div>`).join("")}</div>` + runLine + progress +
             `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-approve ${ready && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(num(ready))} ready operation(s)</span></button>` +
             `<button class="slls-p2f-btn" data-approve-selected data-testid="approve-selected" ${Object.keys(s.readySel).length && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(num(Object.keys(s.readySel).length))} selected</span></button>` +
             `<button class="slls-p2f-btn primary" data-execute ${approved && !running ? busyAttr() : "disabled"}>${I.play}<span>Execute approved</span></button>` +
@@ -2222,7 +2273,9 @@ function render({ model, el }) {
             return;
         }
         if (s.pending) {
-            $("[data-status]").innerHTML = banner("", I.info, `Sent to the notebook, waiting for it to start\u2026 <span data-elapsed>${clock(waited)}</span>`);
+            if (typeof markWorking === "function") markWorking();
+            const what = s.working && s.workingLabel ? `\u201c${esc(s.workingLabel.replace(/\s*\(working\u2026\)$/, ""))}\u201d: ` : "";
+            $("[data-status]").innerHTML = banner("", I.info, `${what}${what ? "sent" : "Sent"} to the notebook, waiting for it to start\u2026 <span data-elapsed>${clock(waited)}</span>`);
             return;
         }
         // Busy without a message (e.g. before the first update reaches the browser)
@@ -2231,6 +2284,7 @@ function render({ model, el }) {
         const elapsed = busy ? ` <span class="slls-p2f-muted">(<span data-elapsed>${clock(Date.now() - s.busySince)}</span>)</span>` : "";
         const silent = busy && Date.now() - (s.heardAt || Date.now()) > KERNEL_SILENT_MS;
         const unlock = silent ? `<div class="slls-p2f-note warn">No update from the notebook for ${clock(Date.now() - s.heardAt)}. If the notebook shows no cell or step running, the message that ends this step may have been lost. <button class="slls-p2f-btn" data-unlock>Unlock the controls</button></div>` : "";
+        if (typeof markWorking === "function") markWorking();
         $("[data-status]").innerHTML = (message ? banner(st.kind === "error" ? "error" : st.kind === "success" ? "success" : st.kind === "warning" ? "warn" : "", st.kind === "error" ? I.alert : I.info, esc(message) + elapsed + unlock) : "") + (busy ? "" : reviewNotice());
     }
     function reviewNotice() {
@@ -2331,7 +2385,41 @@ function render({ model, el }) {
         });
         K.countUp(root);
         restore();
+        markWorking();
     }
+    // The clicked button shows that its request is working (a spinner, aria-busy and
+    // "Working" for screen readers) until the notebook has finished it; the controls
+    // stay locked as before.
+    function buttonSelector(b) {
+        const attrs = [...b.attributes].filter((x) => x.name.startsWith("data-") && !["data-busy-lock", "data-working"].includes(x.name));
+        if (!attrs.length) return null;
+        return "button" + attrs.map((x) => `[${x.name}="${String(x.value).replace(/["\\]/g, "\\$&")}"]`).join("");
+    }
+    function markWorking() {
+        const ex = model.get("execution") || {};
+        const active = !!model.get("busy") || !!s.pending || (!!ex.running && !s.paused);
+        root.querySelectorAll("[data-working]").forEach((b) => {
+            if (active && s.working && b.matches(s.working)) return;
+            b.removeAttribute("data-working");
+            b.removeAttribute("aria-busy");
+            b.querySelectorAll(".slls-p2f-spin, .slls-p2f-sr-working").forEach((x) => x.remove());
+        });
+        if (!active) { s.working = null; return; }
+        if (!s.working) return;
+        let b = null;
+        try { b = root.querySelector(s.working); } catch (e) { b = null; }
+        if (!b || b.hasAttribute("data-working")) return;
+        b.setAttribute("data-working", "");
+        b.setAttribute("aria-busy", "true");
+        b.insertAdjacentHTML("afterbegin", '<span class="slls-p2f-spin" aria-hidden="true"></span>');
+        b.insertAdjacentHTML("beforeend", '<span class="slls-p2f-sr-working"> (working\u2026)</span>');
+    }
+    root.addEventListener("click", (event) => {
+        const b = event.target.closest && event.target.closest("button[data-busy-lock]");
+        if (!b || b.disabled) return;
+        const sel = buttonSelector(b);
+        s.clicked = sel ? { sel, label: b.textContent.trim(), at: Date.now() } : null;
+    }, true);
     // Several traits arrive in one message; they are drawn once.
     const LIGHT = new Set(["status", "busy", "progress"]);
     function scheduleDraw(name) {
@@ -2343,7 +2431,8 @@ function render({ model, el }) {
             if (!s.drawQueued) return;
             const changed = s.changed;
             s.changed = new Set();
-            const light = [...changed].every((n) => LIGHT.has(n)) && s.tab !== "inventory" && !!plan().plan_id;
+            // Run is drawn in full: its counts say "running" only while the notebook works.
+            const light = [...changed].every((n) => LIGHT.has(n)) && s.tab !== "inventory" && s.tab !== "execute" && !!plan().plan_id;
             if (light) { s.drawQueued = false; drawLight(); } else draw();
         });
     }
@@ -2501,9 +2590,15 @@ function render({ model, el }) {
         if (event.target.closest("[data-readiness-refresh]")) { dispatch("readiness"); return; }
         if (event.target.closest("[data-device-sign-in]")) { dispatch("device_sign_in", { form: Object.assign({}, s.form) }); return; }
         if (event.target.closest("[data-choose-key-vault]")) {
-            s.form.auth_mode = "key_vault"; drawAuth(); drawConnection();
+            s.form.auth_mode = "key_vault"; $("[data-connect-box]").open = true; drawAuth(); drawConnection();
             const uri = connectPane.querySelector('[data-form="key_vault_uri"]');
             if (uri) { if (uri.scrollIntoView) uri.scrollIntoView({ block: "center" }); uri.focus(); }
+            return;
+        }
+        if (event.target.closest("[data-open-connect]")) {
+            const boxEl = $("[data-connect-box]");
+            boxEl.open = true;
+            if (boxEl.scrollIntoView) boxEl.scrollIntoView({ block: "start" });
             return;
         }
         const homeGo = event.target.closest("[data-home-go]");
@@ -6606,12 +6701,22 @@ class MigrationController(DestinationsMixin):
         session = self._require_session()
         if data.get("action") == "execute":
             self.execution_wave = None
+        if data.get("action") != "execute_continue":
+            # A new run: its own outcomes are shown apart from earlier runs'.
+            self._run_totals = {}
         self.widget.tab = "tasks" if self.execution_wave else "execute"
         summary = session.execute(max_ops=EXECUTION_BATCH, wave=self.execution_wave)
         counts = {k: len(v) if isinstance(v, list) else v for k, v in summary.items()}
         running = bool(summary.get("remaining")) and summary.get("stopped") is None
-        self.widget.execution = dict(counts, running=running)
+        totals = getattr(self, "_run_totals", None)
+        if totals is None:
+            totals = self._run_totals = {}
+        for key in RUN_OUTCOMES:
+            totals[key] = totals.get(key, 0) + int(counts.get(key) or 0)
+        # The plan (and its counts) is published first, so the summary never shows the
+        # run finished with the counts of before it.
         self._publish_plan()
+        self.widget.execution = dict(counts, running=running, run=dict(totals))
         if not running:
             self._answer_runs()
         if summary.get("stopped") == "persistence_failure":
