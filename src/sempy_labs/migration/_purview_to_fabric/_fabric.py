@@ -999,9 +999,15 @@ class SemanticLinkFabricAdapter(FabricAdapter):
     def _graph_by_credential(self, request):
         import requests
 
+        credential = self.graph_credential
+        options = {}
+        if hasattr(credential, "_disable_automatic_authentication"):
+            # An interactive sign-in (device code) reuses its sign-in silently; it
+            # never shows a second code in the middle of planning.
+            options["_allow_prompt"] = False
         try:
-            token = self.graph_credential.get_token(
-                "https://graph.microsoft.com/.default"
+            token = credential.get_token(
+                "https://graph.microsoft.com/.default", **options
             ).token
         except Exception as exc:
             raise FabricOperationError(

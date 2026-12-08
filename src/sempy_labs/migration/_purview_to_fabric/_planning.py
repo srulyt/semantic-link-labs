@@ -86,7 +86,12 @@ class Decisions:
             key=lambda d: (d.get("provenance") or {}).get("decided_at") or "",
         )
         for record in records:
-            key = (record["source_key"], record["choice"])
+            # A per-person subject saved with its tenant in clear is the same person
+            # as the keyed one looked up now (AC-42.10).
+            key = (
+                contract.key_identity_subject(record["source_key"]),
+                record["choice"],
+            )
             self._latest[key] = record
             self._history.setdefault(key, []).append(record)
         self.conflicts = self._find_conflicts()
@@ -121,13 +126,15 @@ class Decisions:
         return conflicts
 
     def history(self, subject: str, aspect: str) -> List[Dict[str, Any]]:
-        return list(self._history.get((subject, aspect), []))
+        key = (contract.key_identity_subject(subject), aspect)
+        return list(self._history.get(key, []))
 
     def conflict(self, subject: str, aspect: str) -> Optional[List[Dict[str, Any]]]:
         key = self._key(subject, aspect)
         return self.conflicts.get(key) if key else None
 
     def _key(self, subject: str, aspect: str) -> Optional[Tuple[str, str]]:
+        subject = contract.key_identity_subject(subject)
         alias = self.aliases.get(subject)
         if alias is not None:
             if (alias, aspect) in self._latest:

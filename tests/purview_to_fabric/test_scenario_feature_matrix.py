@@ -416,7 +416,12 @@ DEFINITION_ROWS = [
             ]
         ),
         # FR-88: with nothing to recommend, domain settings are kept with why.
-        {"create_domain", "assign_domain_role", "set_domain_certifiers"},
+        {
+            "create_domain",
+            "assign_domain_role",
+            "set_domain_certifiers",
+            "set_domain_default_label",
+        },
         {"Governance domains": EXECUTE},
         set(),
         set(),
@@ -438,7 +443,12 @@ DEFINITION_ROWS = [
         ),
         # FR-88: owners and stewards only recommend domain settings, which wait for a
         # person's decision (nothing is granted from them on their own).
-        {"create_domain", "assign_domain_role", "set_domain_certifiers"},
+        {
+            "create_domain",
+            "assign_domain_role",
+            "set_domain_certifiers",
+            "set_domain_default_label",
+        },
         {"Owners, stewards and contacts": PRESERVE},
         {"Owners and contacts"},
         set(),
@@ -614,6 +624,7 @@ DEFINITION_ROWS = [
             "assign_workspace_domain",
             "assign_domain_role",
             "set_domain_certifiers",
+            "set_domain_default_label",
         },
         {"Domain membership": EXECUTE},
         set(),

@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import pickle
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -151,6 +152,23 @@ def identity_key(value: Any) -> Any:
     return "sha256:" + hashlib.sha256(text.lower().encode("utf-8")).hexdigest()[:24]
 
 
+# Per-person decision subjects embed the tenant: ``auth|<tenant>|<object ID>`` (the
+# remembered Purview sign-in) and ``visit|<tenant>|<object ID>`` (last visit).
+_IDENTITY_SUBJECT = re.compile(r"^((?:auth|visit)\|)([^|]+)(\|.*)$", re.S)
+
+
+def key_identity_subject(value: Any) -> Any:
+    """A per-person subject with its tenant as a key (AC-42.10); any other value as
+    is. Both shapes name the same person: compare subjects after this."""
+
+    if not isinstance(value, str) or not value.startswith(("auth|", "visit|")):
+        return value
+    match = _IDENTITY_SUBJECT.match(value)
+    if match is None or match.group(2).startswith("sha256:"):
+        return value
+    return match.group(1) + identity_key(match.group(2)) + match.group(3)
+
+
 def key_tenant_ids(value: Any) -> Any:
     """``value`` with every ``tenant_id`` (at any depth) as a ``sha256:`` key
     (AC-42.10): the tenant is implied by the migration, so a principal or author is
@@ -167,7 +185,7 @@ def key_tenant_ids(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [key_tenant_ids(v) for v in value]
-    return value
+    return key_identity_subject(value)
 
 
 def has_clear_tenant_id(value: Any) -> bool:
@@ -186,7 +204,7 @@ def has_clear_tenant_id(value: Any) -> bool:
         )
     if isinstance(value, list):
         return any(has_clear_tenant_id(v) for v in value)
-    return False
+    return key_identity_subject(value) is not value
 
 
 def scrub_tenant_record(collection: str, record: Any) -> Any:

@@ -144,6 +144,7 @@ _GLANCE_CSS = """
 .slls-p2f .gl-tpl-tree { margin-top:12px; border:1px solid var(--ui-border); border-radius:8px; padding:8px 10px; } .slls-p2f .gl-tpl-dom { padding:6px 0; border-top:1px solid var(--ui-border); font-size:12.5px; } .slls-p2f .gl-tpl-dom:first-of-type { border-top:none; }
 .slls-p2f .gl-tpl-ws { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin:4px 0 0 22px; font-size:12px; } .slls-p2f .gl-tpl-ws svg, .slls-p2f .gl-tpl-lh svg { width:13px; height:13px; } .slls-p2f .gl-tpl-ws.gov { color:var(--ui-text-secondary); } .slls-p2f .gl-tpl-lh { display:inline-flex; align-items:center; gap:3px; }
 .slls-p2f .gl-tpl-left { margin-top:8px; font-size:12px; }
+.slls-p2f tr.gl-undone td { color:var(--ui-text-secondary); } .slls-p2f tr.gl-undone td strong { text-decoration:line-through; }
 .slls-p2f .gl-tpl-card { margin-bottom:12px; padding:10px 14px; } .slls-p2f .gl-tpl-bar { display:flex; align-items:center; gap:12px; } .slls-p2f .gl-tpl-bar .k { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; } .slls-p2f .gl-tpl-bar .k svg { width:15px; height:15px; } .slls-p2f .gl-tpl-bar .s { flex:1; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .slls-p2f .gl-signals { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:10px; font-size:12px; } .slls-p2f .gl-signals .k { color:var(--ui-text-secondary); margin-right:2px; }
 .slls-p2f .gl-sig { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; background:var(--ui-bg-secondary); color:var(--ui-text-secondary); } .slls-p2f .gl-sig svg { width:11px; height:11px; }
@@ -2172,21 +2173,21 @@ function render({ model, el }) {
         const rows = viewRows("history").map((o) => {
             const [provText, provClass] = PROVENANCE[o.provenance] || [o.provenance, ""];
             const links = [o.link ? `${o.provenance === "undo" ? "Reverses" : "Replaces"} \u201c${o.link_title || o.link}\u201d` : "", o.superseded_by ? "Replaced by a later operation" : "", o.reversed_by ? "Reversed by undo" : ""].filter(Boolean).map((x) => `<div class="slls-p2f-muted">${esc(x)}</div>`).join("");
-            return `<tr><td>${o.undoable ? `<input type="checkbox" data-undo-select="${esc(o.task_id)}" ${s.undoSelect[o.task_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)} for undo">` : ""}</td>
+            return `<tr${o.status === "reversed" ? ' class="gl-undone"' : ""}><td>${o.undoable ? `<input type="checkbox" data-undo-select="${esc(o.task_id)}" ${s.undoSelect[o.task_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)} for undo">` : ""}</td>
                 <td><strong>${esc(KIND_LABEL[o.kind] || label(o.kind))}</strong><div class="slls-p2f-muted">${esc(o.title)}</div></td><td>${pill(provText, provClass)}${links}</td>
-                <td>${pill(label(o.status), OUTCOME_CLASS[o.status])}<div class="slls-p2f-muted">${esc(o.detail)}</div></td><td>${esc(fmt(o.prior))}</td><td class="slls-p2f-mono">${esc(o.result_id)}</td><td>${esc(o.actor)}</td><td>${esc(o.at)}</td></tr>`;
+                <td>${o.status === "reversed" ? `<span data-testid="history-undone">${pill("Undone", "warn")}</span><div class="slls-p2f-muted">No longer in effect: undo restored the prior value.</div>` : `${pill(label(o.status), OUTCOME_CLASS[o.status])}<div class="slls-p2f-muted">${esc(o.detail)}</div>`}</td><td>${esc(fmt(o.prior))}</td><td class="slls-p2f-mono">${esc(o.result_id)}</td><td>${esc(o.actor)}</td><td>${esc(o.at)}</td></tr>`;
         });
         const opsCard = card(I.history, "Operation history", `<p class="slls-p2f-hint">Every operation with its actor, prior value and resulting identity. Superseding operations and undos keep their own records; the originals stay as they were.</p>` +
             (h.operations_total ? pager("history", true, "Search history") : "") + table(["", "Operation", "Provenance", "Outcome", "Prior value", "Result", "Actor", "When"], rows, h.operations_total ? "No operations match the search." : "Nothing has been executed yet."),
-            `<button class="slls-p2f-btn" data-undo-plan ${selected.length && !running ? "" : "disabled"}>${I.refresh}<span>Plan undo of ${esc(selected.length)} selected</span></button>`);
+            `<button class="slls-p2f-btn" data-undo-plan data-testid="undo-plan" ${selected.length ? busyAttr() : "disabled"}>${I.refresh}<span>Plan undo of ${esc(selected.length)} selected</span></button>`);
         const counts = u.counts || {};
         const undoCard = u.plan_id ? card(I.alert, "Undo plan",
             `<p class="slls-p2f-hint">Only changes the migration made, and that nobody changed since, are reversible. Reused resources are never deleted, labels are never weakened, and anything that cannot be verified as safe is left unchanged for manual review.</p>` +
             statCards([["Reversible", num(counts.ready)], ["Blocked", num(counts.blocked)], ["Manual cleanup", num(counts.manual)], ["Nothing to reverse", num(counts.noop)]]) +
             pager("undo", false) + table(["Reversal", "Destination", "Now \u2192 restored", "Requires", "Status"], viewRows("undo").map(undoRow), "No changes selected.") +
             `<h4>Not reversed by undo</h4>` + (u.not_reversed || []).map((n) => `<div class="slls-p2f-note">${esc(n)}</div>`).join("") +
-            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-undo-approve ${u.reversible && !running ? "" : "disabled"}>${I.check}<span>Approve ${esc(num(u.reversible))} reversal(s)</span></button>` +
-            `<button class="slls-p2f-btn primary" data-undo-execute ${u.approved && !running ? "" : "disabled"}>${I.play}<span>Execute approved undo</span></button></div>`,
+            `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-undo-approve data-testid="undo-approve" ${u.reversible ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(num(u.reversible))} reversal(s)</span></button>` +
+            `<button class="slls-p2f-btn primary" data-undo-execute data-testid="undo-execute" ${u.approved ? busyAttr() : "disabled"}>${I.play}<span>Execute approved undo</span></button></div>`,
             `<span class="slls-p2f-muted">Undo plan revision ${esc(u.revision)}</span>`) : "";
         const timeline = (h.timeline || []).map((x) => `<tr><td>${esc(x.at)}</td><td>${esc(label(x.what))}</td><td>${esc(x.actor)}</td><td>${esc(x.detail)}</td></tr>`);
         const snaps = (model.get("snapshots") || []).map((x) => `<tr><td class="slls-p2f-mono">${esc(x.snapshot_id)}</td><td>${esc(x.started_at)}</td><td>${pill(label(x.status), x.status === "complete" ? "good" : "warn")}</td><td>${esc(x.actor)}</td><td class="num">${esc(x.objects)}</td></tr>`);
@@ -5105,7 +5106,9 @@ class MigrationController(DestinationsMixin):
         identity = self.session._actor_identity() if self.session else {}
         if not identity.get("object_id"):
             return None
-        return f"visit|{identity.get('tenant_id')}|{identity['object_id']}"
+        return contract.key_identity_subject(
+            f"visit|{identity.get('tenant_id')}|{identity['object_id']}"
+        )
 
     def _asset_changes(
         self, before: Optional[str], after: Optional[str]
@@ -5940,7 +5943,9 @@ class MigrationController(DestinationsMixin):
         identity = self.session._actor_identity() if self.session else {}
         if not identity.get("object_id"):
             return None
-        return f"auth|{identity.get('tenant_id')}|{identity['object_id']}"
+        return contract.key_identity_subject(
+            f"auth|{identity.get('tenant_id')}|{identity['object_id']}"
+        )
 
     def _auth_preference(self, form: Dict[str, Any]) -> Optional[Dict[str, str]]:
         mode = form.get("auth_mode") or "default"
@@ -5963,7 +5968,10 @@ class MigrationController(DestinationsMixin):
             return None
         latest = None
         for record in state.records("decisions"):
-            if record.get("source_key") == subject and record.get("choice") == "auth":
+            if (
+                contract.key_identity_subject(record.get("source_key")) == subject
+                and record.get("choice") == "auth"
+            ):
                 at = (record.get("provenance") or {}).get("decided_at") or ""
                 if latest is None or at >= latest[0]:
                     latest = (at, record)
@@ -6203,6 +6211,9 @@ class MigrationController(DestinationsMixin):
         history["operations_total"] = len(self._lists["history"])
         history["asks"] = self._history_asks()
         self.widget.history = history
+        # The page shown is rebuilt from the new list, so an execution or an undo
+        # shows at once (it lagged one step behind when views were published first).
+        self._publish_view("history")
 
     def _history_asks(self) -> List[Dict[str, Any]]:
         """Who asked whom to decide what, and who answered (latest 50)."""

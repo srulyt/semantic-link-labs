@@ -434,6 +434,28 @@ def test_a_remembered_key_vault_sign_in_is_used_on_opening_with_secret_names_onl
     assert widget.status["kind"] == "success"
 
 
+def test_a_sign_in_remembered_with_a_clear_tenant_is_keyed_and_still_used(
+    monkeypatch,
+):  # AC-42.10
+    from sempy_labs.migration._purview_to_fabric._contract import identity_key
+
+    store = MemoryStateStore()
+    first, _, _ = _opening(store, monkeypatch=monkeypatch)
+    first.handle({"action": "connect", "form": dict(OPEN, **KEY_VAULT_FORM)})
+    # As earlier releases saved it: the tenant in clear inside the subject.
+    (record,) = _auth_decisions(store)
+    assert record["source_key"].startswith(f"auth|{identity_key(fakes.TENANT)}|")
+    record["source_key"] = record["source_key"].replace(
+        identity_key(fakes.TENANT), fakes.TENANT
+    )
+
+    again, widget, seen = _opening(store, monkeypatch=monkeypatch)
+    again.handle({"action": "connect", "form": OPEN, "auto": True})
+    assert seen["forms"][-1]["auth_mode"] == "key_vault"
+    assert not any(fakes.TENANT in d["source_key"] for d in _auth_decisions(store))
+    assert len(_auth_decisions(store)) == 1  # re-keyed, not remembered again
+
+
 def test_another_person_does_not_get_someone_elses_sign_in(monkeypatch):
     store = MemoryStateStore()
     first, _, _ = _opening(store, monkeypatch=monkeypatch)

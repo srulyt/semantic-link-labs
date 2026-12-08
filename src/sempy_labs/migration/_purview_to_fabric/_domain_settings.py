@@ -329,9 +329,45 @@ class DomainSettingsPlanner:
         _block(op, DEFERRED, reason)
 
     # -- default label -------------------------------------------------------------------
+    def _plan_label_unrecommended(self, domain_op, obj, name, counter) -> None:
+        """No label to recommend: the setting is kept, with why (AC-88.2)."""
+
+        assets = sum((counter or Counter()).values())
+        why = (
+            f"none of the {assets:,} assets linked to this domain carries a "
+            "sensitivity label in Purview"
+            if assets
+            else "no asset is linked to this domain in Purview (assets are linked to "
+            "a governance domain through its data products)"
+        )
+        reason = (
+            f"Domain settings: nothing to recommend for the default sensitivity label "
+            f"of '{name}': {why}. Choose a label in the Fabric admin portal if one "
+            "should apply to new items of this domain."
+        )
+        op = _op(
+            f"domain_label|{obj['object_key']}",
+            "set_domain_default_label",
+            PHASE_DEFINITIONS,
+            f"Default sensitivity label of domain '{name}'",
+            source_keys=[obj["object_key"]],
+            source_hashes=[obj["payload_hash"]],
+            source_label=obj.get("name"),
+            destination={"domain": _domain_target(domain_op)},
+            destination_label=name,
+            after={"label_id": None, "label_name": None},
+            depends_on=[domain_op["op_id"]],
+        )
+        op["note"] = reason
+        op["disclosures"] = [LABEL_EFFECT]
+        self.p._apply_edits(op)
+        self.p.ops.append(op)
+        _block(op, DEFERRED, reason)
+
     def _plan_label(self, domain_op, obj, name, counter: Optional[Counter]) -> None:
         labelled = Counter({k: v for k, v in (counter or Counter()).items() if k})
         if not labelled:
+            self._plan_label_unrecommended(domain_op, obj, name, counter)
             return
         top, n = labelled.most_common(1)[0]
         total = sum(labelled.values())

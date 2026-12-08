@@ -58,6 +58,11 @@ def _older_release_state(store, monkeypatch):
             p for p in session.people()["people"] if p["object_id"] == "oid-ren"
         )
         session.assign([op_id], principal=person)
+        # The remembered Purview sign-in: the tenant inside the subject.
+        session.decide_many(
+            [(f"auth|{fakes.TENANT}|oid-adi", "auth", {"auth_mode": "default"})],
+            replan=False,
+        )
         session.plan()
     migration_id = session.state.migration["migration_id"]
     assert {"migration", "decisions", "plan_operations"} <= set(

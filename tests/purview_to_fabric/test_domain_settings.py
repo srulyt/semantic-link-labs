@@ -235,3 +235,42 @@ def test_a_failed_group_lookup_names_the_identity_kind_and_status(monkeypatch):
     assert adapter.find_groups(["g"]) is None
     assert "could not get a Microsoft Graph token" in adapter.groups_problem
     assert "AADSTS50076" in adapter.groups_problem
+
+
+def test_a_domain_without_labelled_assets_keeps_its_default_label_with_why():
+    session, _ = _session()
+    op = _ops(session)[f"domain_label|{FINANCE}"]
+    assert op["status"] == "deferred" and op["kind"] == "set_domain_default_label"
+    assert "nothing to recommend for the default sensitivity label" in op["note"]
+    assert op["blockers"] == [op["note"]]
+
+
+def test_a_device_code_sign_in_is_reused_for_graph_without_a_second_prompt(
+    monkeypatch,
+):
+    import requests
+
+    from sempy_labs.migration._purview_to_fabric._fabric import (
+        SemanticLinkFabricAdapter,
+    )
+
+    seen = []
+
+    class DeviceCode:  # azure.identity's interactive credentials carry this flag
+        _disable_automatic_authentication = False
+
+        def get_token(self, scope, **options):
+            seen.append((scope, options))
+            return type("T", (), {"token": "t"})()
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"value": []}
+
+    monkeypatch.setattr(requests, "get", lambda url, **kw: Response())
+    adapter = SemanticLinkFabricAdapter()
+    adapter.use_graph_credential(DeviceCode(), "device code sign-in")
+    assert adapter.find_groups(["gov-sales-admins"]) == []
+    assert seen == [("https://graph.microsoft.com/.default", {"_allow_prompt": False})]
