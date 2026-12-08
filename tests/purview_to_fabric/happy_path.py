@@ -616,6 +616,24 @@ def controller(
     return ctl, widget, fabric
 
 
+def domains_exist():
+    """Both Purview governance domains already exist in Fabric by name (as in the lab),
+    and the group gov-sales-admins exists."""
+
+    ctl, widget, fabric = controller(plan=False)
+    fabric.domains.append(
+        {
+            "id": uid("domain/Plant Ops"),
+            "displayName": "Plant Ops",
+            "description": "Production lines and their telemetry.",
+            "parentDomainId": None,
+        }
+    )
+    fabric.groups = [{"id": uid("group/gov-sales-admins"), "name": "gov-sales-admins"}]
+    ctl.handle({"action": "plan"})
+    return ctl, widget, fabric
+
+
 SALES_NOTE = "Please confirm the Sales lakehouse with your team."
 
 

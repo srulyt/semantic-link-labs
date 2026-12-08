@@ -67,6 +67,34 @@ def quiet_logs() -> Iterator[None]:
                 logger.removeFilter(_DROP)
 
 
+IDENTITY_LOGGER = "azure.identity"
+_IDENTITY_DEPTH = 0
+_IDENTITY_LEVEL = logging.NOTSET
+
+
+@contextmanager
+def quiet_identity_logs() -> Iterator[None]:
+    """Keep azure-identity's warnings about a failed token request (for example
+    "DeviceCodeCredential.get_token failed: AADSTS...") out of the notebook's output
+    while the tool asks for a token: the tool reports the failure itself, and a line
+    printed below the widget stays there after a later sign-in succeeds."""
+
+    global _IDENTITY_DEPTH, _IDENTITY_LEVEL
+    logger = logging.getLogger(IDENTITY_LOGGER)
+    with _LOCK:
+        if _IDENTITY_DEPTH == 0:
+            _IDENTITY_LEVEL = logger.level
+            logger.setLevel(logging.ERROR)
+        _IDENTITY_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _LOCK:
+            _IDENTITY_DEPTH -= 1
+            if _IDENTITY_DEPTH == 0:
+                logger.setLevel(_IDENTITY_LEVEL)
+
+
 class _Sink(io.TextIOBase):
     def write(self, text: str) -> int:
         return len(text)

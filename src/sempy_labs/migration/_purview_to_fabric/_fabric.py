@@ -1005,10 +1005,15 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             # An interactive sign-in (device code) reuses its sign-in silently; it
             # never shows a second code in the middle of planning.
             options["_allow_prompt"] = False
+        from sempy_labs.migration._purview_to_fabric._quiet import (
+            quiet_identity_logs,
+        )
+
         try:
-            token = credential.get_token(
-                "https://graph.microsoft.com/.default", **options
-            ).token
+            with quiet_identity_logs():
+                token = credential.get_token(
+                    "https://graph.microsoft.com/.default", **options
+                ).token
         except Exception as exc:
             raise FabricOperationError(
                 "token",

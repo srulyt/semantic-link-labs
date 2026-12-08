@@ -137,7 +137,12 @@ def credential_token_provider(credential: Any, description: str) -> CachedTokenP
     """Token provider over any ``TokenCredential`` (``get_token(scope)``)."""
 
     def fetch():
-        access = credential.get_token(PURVIEW_SCOPE)
+        from sempy_labs.migration._purview_to_fabric._quiet import (
+            quiet_identity_logs,
+        )
+
+        with quiet_identity_logs():
+            access = credential.get_token(PURVIEW_SCOPE)
         return access.token, getattr(access, "expires_on", None)
 
     provider = CachedTokenProvider(fetch, description)

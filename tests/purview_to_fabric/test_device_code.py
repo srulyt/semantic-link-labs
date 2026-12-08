@@ -208,6 +208,41 @@ def test_a_blocked_device_code_sign_in_is_explained():
     assert "Key Vault" in _widget._WIDGET_JS
 
 
+def test_a_failed_sign_in_leaves_nothing_on_screen_once_a_sign_in_succeeds(caplog):
+    import logging
+
+    class Declined(_FakeDeviceCredential):
+        def get_token(self, *scopes):
+            # As azure-identity does: a warning, then the error.
+            logging.getLogger("azure.identity._internal.interactive").warning(
+                "DeviceCodeCredential.get_token failed: AADSTS700171: End-user declined"
+            )
+            raise RuntimeError("AADSTS700171: End-user declined the sign-in.")
+
+    controller, widget, _ = _controller()
+    attempts = iter([Declined, _FakeDeviceCredential])
+    controller.device_code_provider = lambda tenant, prompt: device_code_token_provider(
+        tenant, prompt, credential_factory=lambda **o: next(attempts)(**o)
+    )
+    form = {
+        "purview_account": fakes.ACCOUNT,
+        "lakehouse_id": "lh",
+        "auth_mode": "device_code",
+    }
+    with caplog.at_level(logging.WARNING):
+        controller.handle({"action": "connect", "form": form})
+    assert widget.device_code["state"] == "failed"
+    # The tool explains it; azure-identity's own line is not printed below the widget.
+    assert not [r for r in caplog.records if r.name.startswith("azure.identity")]
+    controller.handle({"action": "device_sign_in", "form": form})
+    assert not widget.connection["blocked"]
+    assert widget.device_code.get("state") != "failed"
+    assert widget.status["kind"] == "success"
+    assert "AADSTS700171" not in json.dumps(
+        [widget.status, widget.device_code, widget.connection], default=str
+    )
+
+
 def test_purview_auth_accepts_only_known_values():
     with pytest.raises(ValueError):
         _widget.purview_to_fabric(purview_account="x", purview_auth="password")

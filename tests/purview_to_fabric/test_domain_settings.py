@@ -274,3 +274,97 @@ def test_a_device_code_sign_in_is_reused_for_graph_without_a_second_prompt(
     adapter.use_graph_credential(DeviceCode(), "device code sign-in")
     assert adapter.find_groups(["gov-sales-admins"]) == []
     assert seen == [("https://graph.microsoft.com/.default", {"_allow_prompt": False})]
+
+
+def test_each_existing_domain_is_its_own_reuse_decision_recommended_high():
+    # Two Purview domains whose names already exist in Fabric: one card each, each
+    # offering its own Reuse (grouped, their choices differed and nothing could be
+    # decided).
+    from sempy_labs.migration._purview_to_fabric import _widget
+    from tests.purview_to_fabric.test_widget import _stand_in
+
+    fabric = fakes.FakeFabric(admin=True)
+    fabric.domains.append(
+        {
+            "id": "fab-sales",
+            "displayName": "Sales",
+            "description": "",
+            "parentDomainId": None,
+        }
+    )
+    widget = _stand_in()
+
+    def factory(form):
+        session, _ = fakes.make_session(
+            fabric=fabric, fabric_assets=True, uc_domains_via_products=True
+        )
+        return session
+
+    ctl = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    ctl.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    ctl.handle({"action": "inventory"})
+    ctl.handle({"action": "plan"})
+    cards = [
+        r
+        for r in widget.decide["worklist"]["rows"]
+        if r.get("kind") == "create_domain"
+        and any(d.get("aspect") == "reuse" for d in r.get("decisions") or [])
+    ]
+    assert {r["label"] for r in cards} == {"Domain Sales", "Domain Finance"}
+    for r in cards:
+        assert r["rec_choice"]["aspect"] == "reuse"
+        assert r["rec_choice"]["confidence"] == "high"
+        # Reuse (recommended), Defer, and Rename.
+        assert {d["aspect"] for d in r["decisions"]} == {"reuse", "value"}
+        reuse = next(d for d in r["decisions"] if d["aspect"] == "reuse")
+        assert [v for v, _ in reuse["options"]][-1] == "defer"
+
+
+def test_reusing_an_existing_domain_lets_its_settings_run_and_be_undone():
+    fabric = fakes.FakeFabric(admin=True)
+    fabric.groups = [{"id": "g-fin", "name": "gov-finance-admins"}]
+    session, _ = _session(fabric)
+    domain_op = f"domain|{FINANCE}"
+    admins = f"domain_admins|{FINANCE}"
+    ops = _ops(session)
+    assert ops[domain_op]["status"] == "needs_decision"
+    assert ops[domain_op]["choice_aspect"] == "reuse"
+    existing = ops[domain_op]["choices"][0]["value"]
+
+    session.decide(domain_op, "reuse", existing)
+    value = _ops(session)[admins]["recommendation"]["value"]
+    session.decide(admins, "grant", value)
+    ops = _ops(session)
+    assert ops[domain_op]["kind"] == "reuse_domain"
+    assert ops[admins]["status"] == "ready", ops[admins]["blockers"]
+    assert ops[admins]["destination"]["domain"] == existing
+
+    # The reuse writes nothing; approved with the setting, it runs first.
+    session.approve([domain_op, admins])
+    session.execute()
+    assert session.state.get("tasks", domain_op)["status"] == "applied"
+    granted = [w for w in fabric.writes if w[0] == "assign_domain_role"]
+    assert len(granted) == 1 and existing in repr(granted[0])
+    assert granted[0][2] == "Admins"
+    assert session.state.get("tasks", admins)["status"] == "applied"
+
+    undo = session.plan_undo([admins])
+    assert [op["status"] for op in undo["operations"]] == ["ready"]
+    session.approve_undo()
+    session.execute_undo()
+    assert any(w[0] == "unassign_domain_role" for w in fabric.writes)
+    assert session.state.get("tasks", admins)["status"] == "reversed"
+
+
+def test_renaming_a_domain_whose_name_exists_creates_a_new_one():
+    session, _ = _session()
+    domain_op = f"domain|{FINANCE}"
+    session.decide(domain_op, "value", "Finance (Purview)")
+    op = _ops(session)[domain_op]
+    assert op["kind"] == "create_domain" and op["status"] == "ready"
+    assert op["after"]["name"] == "Finance (Purview)"

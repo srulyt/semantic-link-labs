@@ -689,8 +689,19 @@ class Planner:
                     f"A Fabric domain named '{name}' already exists; choose to reuse it, "
                     "rename this domain or defer.",
                 )
+                # Rename: a new name creates a new domain instead.
+                op.setdefault("inputs", []).append(
+                    {
+                        "aspect": "value",
+                        "label": "Rename: a new name for a new Fabric domain",
+                        "value": "",
+                        "kind": "text",
+                    }
+                )
             hierarchy = self.decisions.get(op_id, "hierarchy")
-            if level > 2:
+            # An existing Fabric domain with this exact name is reused rather than
+            # reshaped by the template's hierarchy rules (AC-86.2).
+            if level > 2 and not matches:
                 rule, why = template.domain_rule(level, _has_certifiers(payload))
                 op["choices"] = [
                     {

@@ -1748,7 +1748,7 @@ function render({ model, el }) {
         ds.forEach((x) => {
             if (WL_DEST_ASPECTS.includes(x.aspect)) {
                 if (!out.some((o) => o.key === "__dest")) out.push({ key: "__dest", plain: "where it lands", d: x, dest: true });
-            } else out.push({ key: x.aspect, plain: wlPlain(x), d: x, dest: false });
+            } else out.push({ key: x.aspect, plain: x.aspect === "value" && ds.some((y) => y.aspect === "reuse") ? "rename it (creates a new domain)" : wlPlain(x), d: x, dest: false });
         });
         return out;
     }
@@ -1767,7 +1767,7 @@ function render({ model, el }) {
         const scope = { group: r.group, sub: r.sub, count: r.ops, digest: r.digest };
         const key = JSON.stringify({ group: r.group, sub: r.sub, count: r.ops, digest: r.digest });
         const others = choices.filter((x) => x !== cur);
-        const also = others.length ? `<div class="slls-p2f-muted" data-testid="wl-also" style="margin-top:8px">Also needed for this source: ${others.map((x) => `<button class="slls-p2f-link" data-wl-aspect-go="${esc(x.key)}">${esc(x.plain)}</button>`).join(" \u00b7 ")}</div>` : "";
+        const also = others.length ? `<div class="slls-p2f-muted" data-testid="wl-also" style="margin-top:8px">${cur && cur.key === "reuse" ? "Or instead" : "Also needed for this source"}: ${others.map((x) => `<button class="slls-p2f-link" data-wl-aspect-go="${esc(x.key)}">${esc(x.plain)}</button>`).join(" \u00b7 ")}</div>` : "";
         const isConn = !!d && d.aspect === "connection";
         const cm = isConn ? wlConnMatch(r) : null;
         if (isConn && !(model.get("connections") || []).length && !s.connLoaded) {
@@ -5909,6 +5909,11 @@ class MigrationController(DestinationsMixin):
                 "The migration is blocked; see the connection details.", "error"
             )
             return
+        if (self.widget.device_code or {}).get("state") == "failed" and (
+            connection.get("source_access") or {}
+        ).get("available"):
+            # Purview is readable now: an earlier failed sign-in no longer applies.
+            self.widget.device_code = {}
         if (connection.get("source_access") or {}).get("available") is not False:
             self._remember_auth(form)
         self.preflight({})

@@ -405,6 +405,13 @@ DOMAIN_SETTING_KINDS = (
 def sub_label(row: Dict[str, Any]) -> str:
     if row.get("kind") in DOMAIN_SETTING_KINDS:
         return f"Domain {row.get('destination_label') or ''}".strip()
+    if row.get("choice_aspect") == "reuse" and row.get("choices"):
+        # Each item reuses its own existing resource, so each is its own decision
+        # (grouped, their choices differ and nothing could be decided).
+        name = row.get("destination_label") or row.get("title") or ""
+        if row.get("kind") in ("create_domain", "reuse_domain"):
+            return f"Domain {name}".strip()
+        return f"{row.get('source') or 'Tenant-wide'} \u00b7 {name}"
     if row.get("account"):
         return f"{row['source']} \u00b7 {row['account']}"
     return row.get("scope_name") or row.get("scope") or "Tenant-wide"
