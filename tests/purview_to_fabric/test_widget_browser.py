@@ -130,8 +130,22 @@ def test_domain_settings_are_decisions_in_the_real_widget():
     )
 
 
+def test_the_migration_closeout_in_the_real_widget():
+    _run(
+        "closeout.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
+    )
+
+
 def test_the_target_architecture_comes_first_in_the_real_widget():
     _run(
         "template.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
+    )
+
+
+def test_the_read_only_assessment_in_the_real_widget():
+    _run(
+        "assessment.js",
         P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
     )

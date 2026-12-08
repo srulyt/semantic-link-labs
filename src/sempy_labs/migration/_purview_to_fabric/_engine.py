@@ -2134,6 +2134,288 @@ class MigrationSession:
         return render_readiness(self.retirement_readiness(), self.purview_account)
 
     # ------------------------------------------------------------------
+    # FR-90 Migration closeout, FR-91 Read-only assessment
+    # ------------------------------------------------------------------
+    def _latest_event(self, kind: str) -> Optional[Dict[str, Any]]:
+        events = [
+            e for e in self._require_connected().records("events") if e["kind"] == kind
+        ]
+        return max(events, key=lambda e: e.get("at") or "") if events else None
+
+    def closeout(self) -> Dict[str, Any]:
+        """Generate the migration closeout: every populated source field's outcome (FR-90).
+
+        Fabric is re-read for this closeout (applied work is checked again); nothing is
+        written to Fabric or Purview. The account is recorded with the reviewed plan's
+        fingerprint, so a later plan, inventory or decision change shows it STALE.
+
+        Returns
+        -------
+        dict
+            Counts by outcome, the rows (one per field), scopes not read completely,
+            the fingerprint and the 'migration complete' gate.
+        """
+
+        from sempy_labs.migration._purview_to_fabric import _closeout as closeout
+
+        state = self._require_connected()
+        snapshot = state.latest_snapshot()
+        if snapshot is None:
+            raise MigrationBlockedError("Run an inventory before the closeout.")
+        self.refresh_fabric_reads()
+        plan = self.plan()
+        sid = snapshot["snapshot_id"]
+        tasks = {t["task_id"]: t for t in state.records("tasks")}
+        presence: Dict[str, Optional[bool]] = {}
+        failures = 0
+        for op in plan["operations"]:
+            task = tasks.get(op["op_id"]) or tasks.get(op.get("supersedes") or "")
+            if task is None or task.get("status") != contract.APPLIED:
+                continue
+            try:
+                presence[op["op_id"]] = effect_present(self._planning_fabric, task)
+            except Exception:
+                presence[op["op_id"]] = None
+            if presence[op["op_id"]] is None and op.get("status") != NOOP:
+                failures += 1
+        known = Decisions(state)
+        overrides = [
+            op["op_id"]
+            for op in plan["operations"]
+            if known.get(op["op_id"], "value") is not None
+        ]
+        extractions = state.records("extractions", snapshot_id=sid)
+        rows = closeout.build_rows(
+            state.records("source_objects", snapshot_id=sid),
+            state.records("relationships", snapshot_id=sid),
+            extractions,
+            plan["operations"],
+            tasks,
+            presence,
+            overrides,
+        )
+        unread = closeout.unread_scopes(extractions)
+        in_progress = snapshot.get("status") == contract.SNAPSHOT_IN_PROGRESS
+        if in_progress:
+            unread.append(
+                {
+                    "entity": "inventory",
+                    "experience": None,
+                    "status": contract.PARTIAL,
+                    "error_class": None,
+                    "detail": None,
+                    "next_action": "Finish the inventory, then generate the closeout again.",
+                    "message": "The inventory is still in progress. Finish the inventory, "
+                    "then generate the closeout again.",
+                    "note": None,
+                }
+            )
+        tallies = closeout.counts(rows)
+        record = {
+            "fingerprint": closeout.fingerprint(rows, plan.get("fingerprint"), sid),
+            "plan_id": plan.get("plan_id"),
+            "plan_revision": plan.get("revision"),
+            "plan_fingerprint": plan.get("fingerprint"),
+            "snapshot_id": sid,
+            "inputs": self._plan_inputs(state),
+            "counts": tallies,
+            "total": len(rows),
+            "reads_complete": not unread,
+            "generated_at": contract.utc_now(),
+            "fabric_checked_at": contract.utc_now(),
+            "fabric_check_failures": failures,
+        }
+        self._event("closeout_generated", record)
+        self._try_save("The closeout record")
+        self._closeout = {"record": record, "rows": rows, "unread": unread}
+        return self._closeout_view(record, rows, unread)
+
+    def _closeout_view(self, record, rows, unread) -> Dict[str, Any]:
+        from sempy_labs.migration._purview_to_fabric import _closeout as closeout
+
+        view = dict(record)
+        view.update(
+            {
+                "generated_at": record.get("generated_at"),
+                "generated_by": self._actor_name(),
+                "rows": rows,
+                "summary": closeout.summary(rows),
+                "unread_scopes": unread,
+                "gate": self.closeout_gate(),
+            }
+        )
+        return view
+
+    def _closeout_stale(self, record: Dict[str, Any]) -> List[str]:
+        from sempy_labs.migration._purview_to_fabric import _closeout as closeout
+
+        state = self._require_connected()
+        return closeout.stale_reasons(
+            record,
+            self.latest_plan(),
+            state.latest_snapshot(),
+            self._plan_inputs(state),
+        )
+
+    def closeout_gate(self) -> Dict[str, Any]:
+        """The 'migration complete' gate (AC-90.3) for the latest closeout.
+
+        Complete only with complete reads, a fresh Fabric check, no unverifiable field
+        and a person's recorded acceptance of the fields kept in Purview. It is never a
+        verdict that Purview can be retired, and checking it changes nothing.
+        """
+
+        from sempy_labs.migration._purview_to_fabric import _closeout as closeout
+
+        event = self._latest_event("closeout_generated")
+        if event is None:
+            return closeout.gate(None, ["no closeout was generated"], None, False)
+        record = event["properties"]
+        stale = self._closeout_stale(record)
+        accepted = self._latest_event("closeout_kept_accepted")
+        acceptance = None
+        if accepted and (accepted.get("properties") or {}).get(
+            "fingerprint"
+        ) == record.get("fingerprint"):
+            acceptance = dict(
+                accepted["properties"], actor=accepted.get("actor"), at=accepted["at"]
+            )
+        result = closeout.gate(
+            record, stale, acceptance, bool(record.get("fabric_checked_at"))
+        )
+        result["fingerprint"] = record.get("fingerprint")
+        result["counts"] = record.get("counts")
+        result["total"] = record.get("total")
+        result["generated_at"] = event.get("at")
+        result["generated_by"] = event.get("actor")
+        return result
+
+    def accept_kept(
+        self, fingerprint: str, note: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Record a person's acceptance of the fields the closeout keeps in Purview.
+
+        Only a person can accept (AC-54.3); the acceptance is bound to the closeout's
+        fingerprint and lapses when the closeout is STALE. It changes nothing in Fabric
+        or Purview.
+
+        Parameters
+        ----------
+        fingerprint : str
+            The fingerprint of the closeout being accepted (the latest one).
+        note : str, default=None
+            Why the kept fields are acceptable.
+        """
+
+        if (self.provenance or {}).get("via") == "agent":
+            raise MigrationBlockedError(
+                "Only a person can accept the fields kept in Purview; an agent cannot."
+            )
+        event = self._latest_event("closeout_generated")
+        if event is None:
+            raise MigrationBlockedError("Generate the closeout before accepting it.")
+        record = event["properties"]
+        if fingerprint != record.get("fingerprint"):
+            raise MigrationBlockedError(
+                "That is not the latest closeout; review the latest one and accept it."
+            )
+        stale = self._closeout_stale(record)
+        if stale:
+            raise MigrationBlockedError(
+                f"The closeout is STALE ({', '.join(stale)}); generate it again first."
+            )
+        self._event(
+            "closeout_kept_accepted",
+            {
+                "fingerprint": fingerprint,
+                "kept": (record.get("counts") or {}).get("kept", 0),
+                "note": safe_detail(str(note), 500) if note else None,
+            },
+        )
+        self._try_save("The acceptance of the kept fields")
+        return self.closeout_gate()
+
+    def _closeout_for_export(self) -> Dict[str, Any]:
+        held = getattr(self, "_closeout", None)
+        event = self._latest_event("closeout_generated")
+        if (
+            held is None
+            or event is None
+            or held["record"].get("fingerprint")
+            != event["properties"].get("fingerprint")
+        ):
+            self.closeout()
+            held = self._closeout
+        return self._closeout_view(held["record"], held["rows"], held["unread"])
+
+    def closeout_csv(self, full: bool = False) -> str:
+        """The closeout as CSV: counts by source kind, field and outcome; every field
+        (keys, outcomes and value hashes, never values) with ``full=True``."""
+
+        from sempy_labs.migration._purview_to_fabric import _closeout as closeout
+
+        return closeout.to_csv(self._closeout_for_export()["rows"], full=full)
+
+    def closeout_html(self) -> str:
+        """The closeout as a small, shareable HTML summary."""
+
+        from sempy_labs.migration._purview_to_fabric import _closeout as closeout
+
+        return closeout.to_html(self._closeout_for_export(), self.purview_account)
+
+    def assessment(self) -> Dict[str, Any]:
+        """The read-only assessment of the latest inventory snapshot (FR-91).
+
+        It reads the saved inventory and plans from it (planning only reads Fabric):
+        nothing is written to Fabric or Purview, and it makes no schedule or cost claim.
+        """
+
+        from sempy_labs.migration._purview_to_fabric import _assessment as assessment
+
+        state = self._require_connected()
+        snapshot = state.latest_snapshot()
+        if snapshot is None:
+            raise MigrationBlockedError("Run an inventory before the assessment.")
+        sid = snapshot["snapshot_id"]
+        # Planning reads Fabric and never writes to it (AC-11.1); the saved plan is
+        # reused when it still describes this snapshot.
+        plan = self.saved_plan()
+        if plan is None:
+            plan = self.plan()
+        operations = (plan or {}).get("operations") or []
+        prerequisites = {
+            str(b)
+            for op in operations
+            if op.get("included") is not False
+            for b in op.get("blockers") or []
+        }
+        return assessment.build(
+            snapshot,
+            state.records("extractions", snapshot_id=sid),
+            state.records("source_objects", snapshot_id=sid),
+            state.records("relationships", snapshot_id=sid),
+            plan,
+            sum(1 for op in operations if op.get("status") == "needs_decision"),
+            len(prerequisites),
+            self.purview_account,
+        )
+
+    def assessment_export(self, fmt: str = "html") -> str:
+        """The assessment as ``html``, ``json`` or ``csv`` text, without secrets."""
+
+        from sempy_labs.migration._purview_to_fabric import _assessment as assessment
+
+        report = self.assessment()
+        render = {
+            "html": assessment.to_html,
+            "json": assessment.to_json,
+            "csv": assessment.to_csv,
+        }.get(fmt)
+        if render is None:
+            raise ValueError("fmt must be 'html', 'json' or 'csv'.")
+        return render(report)
+
+    # ------------------------------------------------------------------
     # FR-11, FR-46 Approval
     # ------------------------------------------------------------------
     def _approvals(self, current_session: bool) -> Dict[str, Dict[str, Any]]:
