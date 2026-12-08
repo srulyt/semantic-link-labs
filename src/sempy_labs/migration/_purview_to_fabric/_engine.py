@@ -216,6 +216,7 @@ class MigrationSession:
         self.source_available = True
         # The last full plan, to patch after provably local decisions (_incremental.py).
         self._plan_cache: Optional[incremental.PlanCache] = None
+        self._held_plan: Optional[tuple] = None
         # "full" or "incremental": how the last plan was made (for tests and reports).
         self.last_plan_mode: Optional[str] = None
         self.last_plan_reason: Optional[str] = None
@@ -281,6 +282,7 @@ class MigrationSession:
         self.persistence_error = None
         # A new connection plans in full first (the cache holds the previous state).
         self._plan_cache = None
+        self._held_plan = None
         self._plan_indexes, self._held_plans, self._saved_ops = {}, set(), None
         self._index_ahead = None
         fabric_tenant = self.fabric.tenant_id()
@@ -566,6 +568,7 @@ class MigrationSession:
         self._try_save("The scrub record")
         self.read_cache.invalidate()
         self._plan_cache = None
+        self._held_plan = None
         self._plan_indexes, self._held_plans, self._saved_ops = {}, set(), None
         return {
             "applied": True,
@@ -1725,6 +1728,36 @@ class MigrationSession:
         plan["approved"] = self.approved_operations()
         plan["approved_now"] = self.approved_operations(current_session=True)
         plan["source_freshness"] = self.source_freshness(snapshot)
+        self._held_plan = (
+            plan,
+            self._plan_inputs(state),
+            snapshot["snapshot_id"],
+            state.migration["migration_id"],
+        )
+        return plan
+
+    def held_plan(self) -> Optional[Dict[str, Any]]:
+        """The plan this session built last, when no decision, task outcome or
+        inventory changed since (approving changes none of them), with its approvals
+        read again; else None. Execution still plans from fresh Fabric reads and
+        refuses what changed since approval (FR-11)."""
+
+        held = getattr(self, "_held_plan", None)
+        state = self.state
+        if held is None or state is None or state.migration is None:
+            return None
+        plan, inputs, snapshot_id, migration_id = held
+        snapshot = state.latest_snapshot()
+        if (
+            migration_id != state.migration["migration_id"]
+            or snapshot is None
+            or snapshot["snapshot_id"] != snapshot_id
+            or inputs != self._plan_inputs(state)
+        ):
+            return None
+        plan = dict(plan)
+        plan["approved"] = self.approved_operations()
+        plan["approved_now"] = self.approved_operations(current_session=True)
         return plan
 
     def source_freshness(
@@ -2225,11 +2258,18 @@ class MigrationSession:
         plan = self.plan()
         return wave_summaries(plan, plan["approved_now"])
 
-    def retirement_readiness(self) -> Dict[str, Any]:
+    def retirement_readiness(
+        self, plan: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         """The retirement-readiness checklist (FR-51).
 
         It reports known outcomes and outstanding customer checks; it never
         declares Purview safe to retire and changes nothing in Purview.
+
+        Parameters
+        ----------
+        plan : dict, default=None
+            A plan already built (see :meth:`held_plan`); by default the plan is built.
         """
 
         state = self._require_connected()
@@ -2247,8 +2287,7 @@ class MigrationSession:
             for subject, value in known.subjects("priority").items()
             if isinstance(value, dict) and value.get("level") == "critical"
         ]
-        plan = None
-        if state.latest_snapshot() is not None:
+        if plan is None and state.latest_snapshot() is not None:
             plan = self.plan()
         try:
             landing = self.landing_readiness()
@@ -2320,12 +2359,48 @@ class MigrationSession:
             for op in plan["operations"]
             if known.get(op["op_id"], "value") is not None
         ]
+        rows, unread = self._closeout_rows(
+            snapshot, plan["operations"], tasks, presence, overrides
+        )
+        tallies = closeout.counts(rows)
+        record = {
+            "fingerprint": closeout.fingerprint(rows, plan.get("fingerprint"), sid),
+            "plan_id": plan.get("plan_id"),
+            "plan_revision": plan.get("revision"),
+            "plan_fingerprint": plan.get("fingerprint"),
+            "snapshot_id": sid,
+            "inputs": self._plan_inputs(state),
+            "counts": tallies,
+            "total": len(rows),
+            "reads_complete": not unread,
+            "generated_at": contract.utc_now(),
+            "fabric_checked_at": contract.utc_now(),
+            "fabric_check_failures": failures,
+        }
+        # The summary counts travel with the record, so a summary export after a
+        # restart needs no new closeout (no Fabric re-read); the Fabric checks and the
+        # edited values let every field be listed again without re-reading Fabric.
+        record["summary"] = closeout.summary(rows)
+        record["presence"] = presence
+        record["overrides"] = overrides
+        self._event("closeout_generated", record)
+        self._try_save("The closeout record")
+        self._closeout = {"record": record, "rows": rows, "unread": unread}
+        return self._closeout_view(record, rows, unread)
+
+    def _closeout_rows(self, snapshot, operations, tasks, presence, overrides):
+        """``(rows, unread scopes)`` of a closeout."""
+
+        from sempy_labs.migration._purview_to_fabric import _closeout as closeout
+
+        state = self._require_connected()
+        sid = snapshot["snapshot_id"]
         extractions = state.records("extractions", snapshot_id=sid)
         rows = closeout.build_rows(
             state.records("source_objects", snapshot_id=sid),
             state.records("relationships", snapshot_id=sid),
             extractions,
-            plan["operations"],
+            operations,
             tasks,
             presence,
             overrides,
@@ -2346,28 +2421,42 @@ class MigrationSession:
                     "note": None,
                 }
             )
-        tallies = closeout.counts(rows)
-        record = {
-            "fingerprint": closeout.fingerprint(rows, plan.get("fingerprint"), sid),
-            "plan_id": plan.get("plan_id"),
-            "plan_revision": plan.get("revision"),
-            "plan_fingerprint": plan.get("fingerprint"),
-            "snapshot_id": sid,
-            "inputs": self._plan_inputs(state),
-            "counts": tallies,
-            "total": len(rows),
-            "reads_complete": not unread,
-            "generated_at": contract.utc_now(),
-            "fabric_checked_at": contract.utc_now(),
-            "fabric_check_failures": failures,
-        }
-        # The summary counts travel with the record, so a summary export after a
-        # restart needs no new closeout (no Fabric re-read).
-        record["summary"] = closeout.summary(rows)
-        self._event("closeout_generated", record)
-        self._try_save("The closeout record")
-        self._closeout = {"record": record, "rows": rows, "unread": unread}
-        return self._closeout_view(record, rows, unread)
+        return rows, unread
+
+    def _closeout_from_record(self, record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The rows of a saved closeout, rebuilt from its own Fabric checks and the
+        plan revision it was made from (no Fabric read, no planning), when they give
+        exactly its fingerprint; else None."""
+
+        from sempy_labs.migration._purview_to_fabric import _closeout as closeout
+
+        if record.get("presence") is None or record.get("overrides") is None:
+            return None  # recorded by an earlier release
+        state = self._require_connected()
+        snapshot = state.latest_snapshot()
+        if snapshot is None or snapshot["snapshot_id"] != record.get("snapshot_id"):
+            return None
+        try:
+            held = self.held_plan()
+            if held is not None and held.get("plan_id") == record.get("plan_id"):
+                operations = held["operations"]
+            else:
+                saved = state.get("plans", record.get("plan_id"))
+                if saved is None:
+                    return None
+                operations = self.saved_operations(plan=saved)
+            tasks = {t["task_id"]: t for t in state.records("tasks")}
+            rows, unread = self._closeout_rows(
+                snapshot, operations, tasks, record["presence"], record["overrides"]
+            )
+        except Exception:
+            return None
+        found = closeout.fingerprint(
+            rows, record.get("plan_fingerprint"), record.get("snapshot_id")
+        )
+        if found != record.get("fingerprint"):
+            return None
+        return {"record": record, "rows": rows, "unread": unread}
 
     def _closeout_view(self, record, rows, unread) -> Dict[str, Any]:
         from sempy_labs.migration._purview_to_fabric import _closeout as closeout
@@ -2485,8 +2574,12 @@ class MigrationSession:
             or held["record"].get("fingerprint")
             != event["properties"].get("fingerprint")
         ):
-            self.closeout()
-            held = self._closeout
+            held = self._closeout_from_record(event["properties"]) if event else None
+            if held is None:
+                self.closeout()
+                held = self._closeout
+            else:
+                self._closeout = held
         return self._closeout_view(held["record"], held["rows"], held["unread"])
 
     def closeout_csv(self, full: bool = False) -> str:
@@ -2612,6 +2705,7 @@ class MigrationSession:
         op_ids: Optional[Iterable[str]] = None,
         fingerprints: Optional[Dict[str, str]] = None,
         wave: Optional[str] = None,
+        plan: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Explicitly approve ready operations of the current plan.
 
@@ -2625,6 +2719,10 @@ class MigrationSession:
             approval never covers something that was not reviewed (FR-11).
         wave : str, default=None
             Approve only operations of this wave (AC-53.2).
+        plan : dict, default=None
+            The plan the reviewer was shown (see :meth:`held_plan`); by default the
+            plan is built again. Execution still plans from fresh Fabric reads and
+            refuses what changed since approval (FR-11).
 
         Returns
         -------
@@ -2633,7 +2731,8 @@ class MigrationSession:
             were not ready or had changed since they were reviewed.
         """
 
-        plan = self.plan()
+        if plan is None:
+            plan = self.plan()
         if wave is not None:
             plan = dict(
                 plan,

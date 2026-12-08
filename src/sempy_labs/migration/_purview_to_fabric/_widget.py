@@ -63,6 +63,9 @@ from sempy_labs.migration._purview_to_fabric._report import (
 
 # Operations written per kernel call; between calls the UI can pause or cancel (FR-18).
 EXECUTION_BATCH = 10
+# Above this many operations, the Worklist is built when Decide opens rather than with
+# every plan shown on Run.
+DEFER_WORKLIST_OPS = 1000
 # Outcomes counted for "This run" (summed over the run's batches).
 RUN_OUTCOMES = ("applied", "pending", "blocked", "uncertain", "failed")
 # Of those, the outcomes that need someone's attention. Checks of earlier work
@@ -627,6 +630,7 @@ function render({ model, el }) {
     // after a while that the notebook has not picked it up (seen live: a stopped
     // session left a click with no visible effect).
     const EXECUTE_ACTIONS = ["execute", "execute_continue", "execute_wave"];
+    const unfinished = () => (s.outbox || []).filter((a) => a.seq > Number((model.get("done") || {}).seq || 0));
     const dispatch = (action, payload = {}) => {
         if (typeof askTag === "function") payload = askTag(action, payload);
         s.pending = { action, at: Date.now() };
@@ -636,7 +640,13 @@ function render({ model, el }) {
         if (s.clicked && Date.now() - s.clicked.at < 1000) { s.working = s.clicked.sel; s.workingLabel = s.clicked.label; s.workingAction = action; s.workingResult = false; }
         s.clicked = null;
         s.seq = Number(model.get("run") || 0) + 1;
-        model.set("pending_action", { action, ...payload, seq: s.seq });
+        // While the notebook works, the browser merges unsent changes, so a later
+        // request would replace an earlier one (seen in Fabric: a sign-in clicked while
+        // the state opened was lost). Each request carries the ones not finished yet;
+        // the notebook runs each request once, in order.
+        const msg = { action, ...payload, seq: s.seq };
+        s.outbox = unfinished().concat([msg]);
+        model.set("pending_action", s.outbox.length > 1 ? Object.assign({}, msg, { _requests: s.outbox.slice(0, -1) }) : msg);
         model.set("run", Number(model.get("run") || 0) + 1);
         model.save_changes();
         if (typeof drawStatus === "function") drawStatus();
@@ -647,7 +657,7 @@ function render({ model, el }) {
     // not keep an unattended Spark session awake.
     const POLL_MIN_MS = 15000, POLL_EVERY_MS = 120000, POLL_ACTIVE_MS = 900000;
     const pollReviews = () => {
-        if (!connected() || model.get("busy") || s.pending || !plan().plan_id) return;
+        if (!connected() || model.get("busy") || s.pending || !plan().plan_id || unfinished().length) return;
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         if (Date.now() - (s.polledAt || 0) < POLL_MIN_MS) return;
         s.polledAt = Date.now();
@@ -2553,8 +2563,12 @@ function render({ model, el }) {
         if (tab && !tab.disabled) {
             if (K.tourClose) K.tourClose();
             s.tab = tab.dataset.tab; model.set("tab", s.tab); model.save_changes(); draw();
-            if (s.tab === "readiness" && !model.get("busy") && (!(model.get("readiness") || {}).generated_at || (model.get("closeout") || {}).generated_at)) dispatch("readiness");
+            if (s.tab === "readiness" && !model.get("busy")) {
+                if (!(model.get("readiness") || {}).generated_at) dispatch("readiness");
+                else if ((model.get("closeout") || {}).generated_at) dispatch("closeout_refresh");
+            }
             if (s.tab === "inventory" && plan().plan_id && !(model.get("explore") || {}).rows) dispatch("explore", { path: [] });
+            if (["decide", "inventory"].includes(s.tab) && plan().plan_id && (model.get("decide") || {}).stale) dispatch("view", { view: "groups" });
             if (["decide", "tasks", "execute"].includes(s.tab) && !plan().plan_id && (model.get("snapshot") || {}).snapshot_id && !model.get("busy")) dispatch("plan");
             pollReviews();
             return;
@@ -5804,6 +5818,8 @@ class MigrationController(DestinationsMixin):
             time_limit,
         )
 
+        if isinstance(data, dict) and "_requests" in data:
+            data = {k: v for k, v in data.items() if k != "_requests"}
         status_before = getattr(self.widget, "status", None)
         failed = False
         action = (data or {}).get("action")
@@ -5873,6 +5889,7 @@ class MigrationController(DestinationsMixin):
             "closeout": self.closeout,
             "closeout_accept": self.closeout_accept,
             "closeout_export": self.closeout_export,
+            "closeout_refresh": self.closeout_refresh,
             "assessment": self.assessment,
             "device_sign_in": self.device_sign_in,
             "suggestion_accept": self.suggestion_accept,
@@ -6338,6 +6355,15 @@ class MigrationController(DestinationsMixin):
             "source_freshness": plan.get("source_freshness"),
         }
         for name in ("groups", "items", "matches", "ready", "outcomes", "tasks"):
+            if (
+                name == "groups"
+                and getattr(self.widget, "tab", None) == "execute"
+                and len(operations) > DEFER_WORKLIST_OPS
+            ):
+                # Run does not show the Worklist (the largest view to build, seen in
+                # Fabric: most of opening Run); it is built when Decide opens.
+                self.widget.decide = dict(self.widget.decide or {}, stale=True)
+                continue
             self._publish_view(name)
         self._publish_destinations()
         self._publish_home()
@@ -6350,6 +6376,36 @@ class MigrationController(DestinationsMixin):
         self._publish_history()
         self._publish_handoff()
         self._refresh_closeout(plan)
+
+    def _publish_approvals(self) -> None:
+        """After approving: only the approval of each shown operation, the counts and
+        the views that show them change. Nothing is planned again (approving changes
+        no plan input); without the plan shown, it is published in full."""
+
+        session = self._require_session()
+        plan = session.held_plan()
+        if (
+            plan is None
+            or not self.rows
+            or (self.widget.plan or {}).get("plan_id") != plan.get("plan_id")
+        ):
+            self._publish_plan()
+            return
+        tasks = plan.get("tasks") or {}
+        approved, now = plan["approved"], plan["approved_now"]
+        for row in self.rows:
+            if (tasks.get(row["op_id"]) or {}).get("status") != contract.APPLIED:
+                row["approval"] = _approval_state(row, approved, now)
+        if self._ctx is not None and isinstance(getattr(self._ctx, "plan", None), dict):
+            self._ctx.plan["approved"], self._ctx.plan["approved_now"] = approved, now
+        # The counts first: they are what the person waits for.
+        self.widget.plan = dict(self.widget.plan, stats=plan_stats(self.rows))
+        # The Worklist does not show approvals; it is not rebuilt.
+        for name in ("ready", "items"):
+            self._publish_view(name)
+        self._publish_tasks(plan, self.rows)
+        self._publish_home()
+        self._publish_handoff()
 
     def _publish_history(self) -> None:
         session = self.session
@@ -6469,7 +6525,7 @@ class MigrationController(DestinationsMixin):
 
     def _publish_readiness(self) -> None:
         session = self._require_session()
-        readiness = session.retirement_readiness()
+        readiness = session.retirement_readiness(session.held_plan())
         for row in readiness["outstanding"]:
             row["scope_name"] = self._scope_name(row["scope"])
         self.widget.readiness_md = render_readiness(readiness, session.purview_account)
@@ -6709,8 +6765,9 @@ class MigrationController(DestinationsMixin):
                 if isinstance(fingerprints, dict)
                 else None
             ),
+            plan=session.held_plan(),
         )
-        self._publish_plan()
+        self._publish_approvals()
         changed = approval.get("not_approved") or []
         if changed:
             self._status(
@@ -6921,8 +6978,10 @@ class MigrationController(DestinationsMixin):
                 else None
             ),
             wave=wave,
+            # The plan shown (a full plan of a large estate takes minutes in Fabric).
+            plan=session.held_plan(),
         )
-        self._publish_plan()
+        self._publish_approvals()
         changed = approval.get("not_approved") or []
         self._status(
             f"Approved {len(approval['operations'])} operation(s) of '{wave}' as {approval['actor']}"
@@ -6940,7 +6999,7 @@ class MigrationController(DestinationsMixin):
 
     def readiness(self, data: Dict[str, Any]) -> None:
         self._publish_readiness()
-        self._refresh_closeout()
+        self._refresh_closeout(self._require_session().held_plan())
         self._status(
             "Checklist refreshed. It reports known outcomes only and changed nothing in Purview."
         )
@@ -7018,6 +7077,12 @@ class MigrationController(DestinationsMixin):
             "and the time. It is not a verdict that Purview can be retired.",
             "success",
         )
+
+    def closeout_refresh(self, data: Dict[str, Any]) -> None:
+        """Recheck the closeout's gate only (opening Readiness): light, so an export
+        clicked right after does not wait for a whole readiness refresh."""
+
+        self._refresh_closeout(self._require_session().held_plan())
 
     def closeout_export(self, data: Dict[str, Any]) -> None:
         from sempy_labs.migration._purview_to_fabric import _closeout as closeout
@@ -7151,6 +7216,31 @@ def _widget_class():
     return _WIDGET_CLASS
 
 
+def queued_actions(data: Dict[str, Any], seen: Dict[str, int]) -> List[Dict[str, Any]]:
+    """The requests in a browser message not run yet, in order. A message carries the
+    requests the browser has not seen finish (``_requests``), because the browser merges
+    unsent changes while the notebook works and a later request would otherwise replace
+    an earlier one. ``seen["last"]`` is the last request number started."""
+
+    items = list(data.get("_requests") or []) + [
+        {k: v for k, v in data.items() if k != "_requests"}
+    ]
+    result = []
+    for position, item in enumerate(items):
+        if not isinstance(item, dict) or not item.get("action"):
+            continue
+        seq = item.get("seq")
+        if seq is None:
+            if position == len(items) - 1:
+                result.append(item)  # requests without a number (review polls)
+            continue
+        if int(seq) <= seen.get("last", 0):
+            continue
+        seen["last"] = int(seq)
+        result.append(item)
+    return result
+
+
 def create_widget(
     controller_factory: Callable[[Any], MigrationController], **traits: Any
 ) -> Any:
@@ -7158,11 +7248,11 @@ def create_widget(
 
     widget = _widget_class()(**traits)
     controller = controller_factory(widget)
+    seen: Dict[str, int] = {"last": 0}
 
     def on_run(_change):
-        data = dict(widget.pending_action or {})
-        if data.get("action"):
-            _run_widget_task(controller.handle, (data,))
+        for item in queued_actions(dict(widget.pending_action or {}), seen):
+            _run_widget_task(controller.handle, (item,))
 
     widget.observe(on_run, names=["run"])
     widget._controller = controller

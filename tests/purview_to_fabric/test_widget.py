@@ -886,3 +886,70 @@ def test_this_run_never_counts_checks_of_earlier_work(monkeypatch):
     ctl.handle({"action": "execute"})
     run = widget.execution["run"]
     assert run["applied"] == 1 and sum(run.values()) == 1
+
+
+def test_a_request_merged_away_while_the_notebook_works_still_runs():
+    # Seen in Fabric: Sign in clicked while the state opened; the browser then sent
+    # home_summary, merged over it. Each message carries the unfinished requests.
+    seen = {"last": 0}
+    connect = {"action": "connect", "seq": 1}
+    assert _widget.queued_actions(connect, seen) == [connect]
+    merged = {
+        "action": "home_summary",
+        "seq": 3,
+        "_requests": [connect, {"action": "device_sign_in", "seq": 2}],
+    }
+    assert [a["action"] for a in _widget.queued_actions(merged, seen)] == [
+        "device_sign_in",
+        "home_summary",
+    ]
+    assert _widget.queued_actions(merged, seen) == []  # each runs once
+    assert _widget.queued_actions({"action": "poll_reviews"}, seen) == [
+        {"action": "poll_reviews"}
+    ]
+
+
+def _no_more_planning(monkeypatch, session):
+    def refused(*args, **kwargs):
+        raise AssertionError("planned again")
+
+    monkeypatch.setattr(session, "plan", refused)
+
+
+def test_approving_publishes_the_counts_without_planning_again(monkeypatch):
+    from tests.purview_to_fabric import happy_path
+
+    ctl, widget, _ = happy_path.controller()
+    ready = next(r for r in ctl.rows if r["status"] == "ready")
+    before = widget.plan["stats"]["to_approve"]
+    _no_more_planning(monkeypatch, ctl.session)
+    ctl.handle(
+        {
+            "action": "approve",
+            "op_ids": [ready["op_id"]],
+            "fingerprints": {ready["op_id"]: ready["fingerprint"]},
+        }
+    )
+    assert widget.status["kind"] == "success", widget.status
+    stats = widget.plan["stats"]
+    assert stats["to_approve"] == before - 1 and stats["approved"] == 1
+    assert next(r for r in ctl.rows if r["op_id"] == ready["op_id"])["approval"] == (
+        "approved"
+    )
+    # Readiness, and opening it again, reuse the plan shown too.
+    ctl.handle({"action": "readiness"})
+    ctl.handle({"action": "closeout_refresh"})
+
+
+def test_a_large_plan_shown_on_run_builds_the_worklist_when_decide_opens(
+    monkeypatch,
+):
+    from tests.purview_to_fabric import happy_path
+
+    ctl, widget, _ = happy_path.controller()
+    monkeypatch.setattr(_widget, "DEFER_WORKLIST_OPS", 0)
+    widget.tab = "execute"
+    ctl.handle({"action": "plan"})
+    assert widget.decide["stale"]
+    ctl.handle({"action": "view", "view": "groups"})
+    assert not widget.decide.get("stale") and widget.decide["worklist"]

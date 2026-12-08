@@ -236,7 +236,8 @@ def test_a_closeout_from_an_older_build_is_regenerated_once_for_its_summary():
     session = ctl.session
     # As saved by an older build: no summary counts with the record.
     event = session._latest_event("closeout_generated")
-    event["properties"].pop("summary")
+    for key in ("summary", "presence", "overrides"):
+        event["properties"].pop(key)
     session._closeout = None
     calls = []
     real = session.closeout
@@ -250,3 +251,18 @@ def test_a_closeout_from_an_older_build_is_regenerated_once_for_its_summary():
     assert calls == [1]
     session._closeout = None  # a new kernel
     assert session.closeout_csv() == first and calls == [1]
+
+
+def test_every_field_after_a_restart_reads_neither_fabric_nor_plans(monkeypatch):
+    ctl, widget, fabric = controller()
+    ctl.handle({"action": "closeout"})
+    session = ctl.session
+    expected = session.closeout_csv(full=True)
+    events = len(session.state.records("events", kind="closeout_generated"))
+    session._closeout = None  # a new kernel
+    for name in ("plan", "refresh_fabric_reads", "closeout"):
+        monkeypatch.setattr(
+            session, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError(name))
+        )
+    assert session.closeout_csv(full=True) == expected
+    assert len(session.state.records("events", kind="closeout_generated")) == events
