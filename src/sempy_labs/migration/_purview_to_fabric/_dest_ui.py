@@ -208,8 +208,29 @@ class DestinationsMixin(GlanceMixin):
         self._apply_template(g, hints, rec, directory)
         if g["family"] == "shortcut" and rec.get("workspace"):
             lakehouses = self._dest_lakehouses(rec["workspace"]["id"])
-            rec["lakehouse"] = next(
-                iter(destinations.best_matches(hints, lakehouses, 1, ignore)), None
+            wanted = self._template().lakehouse(
+                hints[0] if hints else (g.get("label") or "")
+            )
+            named = next(
+                (
+                    lh
+                    for lh in lakehouses
+                    if str(lh.get("name") or "").casefold() == wanted.casefold()
+                ),
+                None,
+            )
+            rec["lakehouse"] = (
+                {
+                    "id": named.get("id"),
+                    "name": named.get("name"),
+                    "score": 1.0,
+                    "confidence": destinations.HIGH,
+                    "reason": f"Template: the lakehouse is named '{wanted}' (it exists)",
+                }
+                if named is not None
+                else next(
+                    iter(destinations.best_matches(hints, lakehouses, 1, ignore)), None
+                )
             )
             if rec["lakehouse"] is None and len(lakehouses) == 1:
                 only = lakehouses[0]
@@ -286,8 +307,8 @@ class DestinationsMixin(GlanceMixin):
             rec["_new_name"] = wanted
             rec["_new_reason"] = rule
 
-    @staticmethod
     def _plan_new_parts(
+        self,
         g: Dict[str, Any],
         hints: List[str],
         rec: Dict[str, Any],
@@ -334,7 +355,7 @@ class DestinationsMixin(GlanceMixin):
             }
         if g["family"] == "shortcut" and rec.get("lakehouse") is None:
             ws = rec["workspace"]
-            name = destinations.lakehouse_name(collection)
+            name = self._template().lakehouse(collection)
             rec["lakehouse"] = {
                 "id": None,
                 "name": name,
@@ -343,9 +364,11 @@ class DestinationsMixin(GlanceMixin):
                     ws["confidence"], destinations.MEDIUM
                 ),
                 "reason": (
-                    f"No lakehouse in '{ws['name']}' resembles it; plan a new one"
+                    f"No lakehouse in '{ws['name']}' resembles it; plan a new one, "
+                    f"named by the template '{name}'"
                     if ws.get("id")
-                    else "A new workspace starts with a new lakehouse"
+                    else f"A new workspace starts with a new lakehouse, named by the "
+                    f"template '{name}'"
                 ),
             }
 
@@ -475,48 +498,85 @@ class DestinationsMixin(GlanceMixin):
         }
 
     _template_offset = 0
+    # Unsaved rule edits being previewed (AC-86.4); never recorded until Save.
+    _template_draft: Optional[Dict[str, Any]] = None
 
     def _template_row(
         self, rows: List[Dict[str, Any]], groups: List[Dict[str, Any]]
     ) -> Optional[Dict[str, Any]]:
         """The target architecture, first in the Worklist: its fields (defaults
-        marked) and the tree it produces, bounded and paged (AC-86.1, AC-86.4)."""
+        marked) and the tree it produces, bounded and paged (AC-86.1, AC-86.4).
+
+        With unsaved edits, the tree shows what they would produce: planned creates
+        take the edited names, and an existing (or decided) workspace or lakehouse is
+        kept and shown with the name the rule gives."""
 
         from sempy_labs.migration._purview_to_fabric import _template as template
 
         if self._ctx is None:
             return None
         current = template.Template.of(self._ctx.decisions)
+        draft = self._template_draft
+        effective = (
+            template.Template(
+                {k: v for k, v in draft.items() if template.DEFAULTS.get(k) != v}
+            )
+            if draft is not None
+            else current
+        )
         recorded = self._ctx.decisions.record(template.SUBJECT, template.ASPECT)
-        domains = template.domain_entries(list(self._ctx.ops.values()))
+        domains = template.domain_entries(list(self._ctx.ops.values()), effective)
         recs = {r["gid"]: r.get("rec") for r in rows if r.get("type") == "dest"}
         tree_groups = []
         for g in groups:
+            collection = g.get("collection") or g.get("source") or g["label"]
+            stage = effective.stage_of(collection)
             value = g.get("entry")
             if value:
-                tree_groups.append(
-                    {
-                        "label": g["label"],
-                        "domain": value.get("domain"),
-                        "workspace": value.get("workspace"),
-                        "workspace_new": value.get("workspace_new"),
-                        "lakehouse": value.get("lakehouse"),
-                        "lakehouse_new": value.get("lakehouse_new"),
-                    }
-                )
-                continue
-            rec = recs.get(g["gid"]) or {}
-            ws, lh = rec.get("workspace") or {}, rec.get("lakehouse") or {}
-            tree_groups.append(
-                {
+                item = {
                     "label": g["label"],
-                    "domain": (rec.get("domain") or {}).get("name"),
+                    "domain": value.get("domain"),
+                    "workspace": value.get("workspace"),
+                    "workspace_new": value.get("workspace_new"),
+                    "lakehouse": value.get("lakehouse"),
+                    "lakehouse_new": value.get("lakehouse_new"),
+                    "decided": True,
+                }
+                templated = bool(item["domain"])
+            else:
+                rec = recs.get(g["gid"]) or {}
+                ws, lh = rec.get("workspace") or {}, rec.get("lakehouse") or {}
+                dom = rec.get("domain") or {}
+                item = {
+                    "label": g["label"],
+                    "domain": dom.get("name"),
                     "workspace": ws.get("name"),
                     "workspace_new": ws.get("new"),
                     "lakehouse": lh.get("name"),
                     "lakehouse_new": lh.get("new"),
                 }
+                templated = bool(dom.get("name")) and dom.get("confidence") != (
+                    destinations.LOW
+                )
+            rule_ws = (
+                effective.functional_workspace(item["domain"], stage)
+                if templated
+                else None
             )
+            rule_lh = (
+                effective.lakehouse(collection) if g["family"] == "shortcut" else None
+            )
+            if not item.get("decided"):
+                # A planned create takes the name the (edited) rule gives.
+                if rule_ws and item["workspace_new"]:
+                    item["workspace"] = rule_ws
+                if rule_lh and item["lakehouse_new"]:
+                    item["lakehouse"] = rule_lh
+            item.update(rule_workspace=rule_ws, rule_lakehouse=rule_lh, stage=stage)
+            tree_groups.append(item)
+        view = effective.view()
+        if draft is not None:
+            view["edited_by"] = current.provenance.get("actor")
         return {
             "id": "template",
             "type": "template",
@@ -527,9 +587,11 @@ class DestinationsMixin(GlanceMixin):
             "title": "Target architecture: how Purview lands in Fabric",
             "count": 0,
             "done": recorded is not None,
-            "template": current.view(),
+            "draft": draft is not None,
+            "template": view,
+            "saved": current.values if draft is not None else None,
             "preview": template.preview(
-                current, domains, tree_groups, offset=self._template_offset
+                effective, domains, tree_groups, offset=self._template_offset
             ),
             "from": {
                 "i": "purview_domain",
@@ -564,6 +626,7 @@ class DestinationsMixin(GlanceMixin):
             return
         # Only what differs from the defaults is recorded as an edit.
         edits = {k: v for k, v in value.items() if template.DEFAULTS.get(k) != v}
+        self._template_draft = None
         plan = self.session.decide(template.SUBJECT, template.ASPECT, edits)
         self._publish_plan(plan)
         self._status(
@@ -571,6 +634,24 @@ class DestinationsMixin(GlanceMixin):
             "applied until you accept it.",
             "success",
         )
+
+    def template_preview(self, data: Dict[str, Any]) -> None:
+        """Show the tree that unsaved rule edits would produce (AC-86.4). Nothing is
+        recorded and no recommendation changes until the rules are saved."""
+
+        from sempy_labs.migration._purview_to_fabric import _template as template
+
+        if data.get("clear"):
+            self._template_draft = None
+            self._publish_view("groups")
+            return
+        value = {} if data.get("reset") else dict(data.get("value") or {})
+        problem = template.validate(value)
+        if problem:
+            self._status(f"The preview was not updated: {problem}", "error")
+            return
+        self._template_draft = dict(template.DEFAULTS, **value)
+        self._publish_view("groups")
 
     def template_page(self, data: Dict[str, Any]) -> None:
         self._template_offset = max(0, int(data.get("offset") or 0))

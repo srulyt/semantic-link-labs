@@ -616,6 +616,11 @@ class Planner:
                 ],
             )
             self._apply_edits(op)
+            # What the target architecture reads, so its preview can re-apply edited
+            # rules without a new plan (AC-86.4).
+            op["source_level"] = level
+            op["source_certifiers"] = _has_certifiers(payload)
+            op["source_status"] = payload.get("status")
             ops[obj["source_id"]] = op
             self.ops.append(op)
             if self._template_leaves_out(op, obj, template):
@@ -727,6 +732,13 @@ class Planner:
                 while (ancestor.get("payload") or {}).get("parentId") in by_id:
                     ancestor = by_id[(ancestor.get("payload") or {}).get("parentId")]
                 parent_obj = None if hierarchy == "promote" else ancestor
+            elif level == 2:
+                # AC-86.2: the template decides whether level 2 is a subdomain or a
+                # top-level domain.
+                rule, why = template.domain_rule(level, _has_certifiers(payload))
+                op["template_reason"] = why
+                if rule == "domain":
+                    parent_obj = None
             if parent_obj is not None and parent_obj is not obj:
                 parent_op = ops.get(parent_obj["source_id"])
                 if parent_op is not None:

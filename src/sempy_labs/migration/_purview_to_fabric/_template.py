@@ -133,13 +133,10 @@ class Template:
         """``(rule, reason)``: ``domain``, ``subdomain``, ``promote``, ``tag``,
         ``folder`` or ``defer`` for a governance domain at ``level``."""
 
-        if level <= 1:
-            return self.values["level1"], "Template: level 1 becomes a Fabric domain"
-        if level == 2:
-            return (
-                self.values["level2"],
-                "Template: level 2 becomes a Fabric subdomain",
-            )
+        if level <= 2:
+            rule = self.values["level1" if level <= 1 else "level2"]
+            what = "a Fabric subdomain" if rule == "subdomain" else "a Fabric domain"
+            return rule, f"Template: level {max(level, 1)} becomes {what}"
         if has_certifiers and self.values["promote_certified"]:
             return (
                 "promote",
@@ -201,11 +198,14 @@ def preview(
     page: int = 25,
 ) -> Dict[str, Any]:
     """The resulting tree, Fabric domain > workspace > lakehouse, bounded and paged
-    with totals (AC-86.4). ``domains``: ``{name, rule, reason, planned}``; ``groups``:
-    ``{label, domain, workspace, workspace_new, lakehouse, lakehouse_new}``."""
+    with totals (AC-86.4). ``domains``: ``{name, rule, reason, planned, level}``;
+    ``groups``: ``{label, domain, workspace, workspace_new, lakehouse, lakehouse_new,
+    rule_workspace, rule_lakehouse, stage}``, where ``rule_*`` is what the template
+    names; an existing workspace or lakehouse that differs is kept and shown with it."""
 
     tree: Dict[str, Dict[str, Any]] = {}
     left_out = []
+    stages = 0
     for d in domains:
         if d["rule"] in ("left_out", "defer"):
             left_out.append({"name": d["name"], "reason": d["reason"]})
@@ -242,11 +242,35 @@ def preview(
                 "planned": bool(g.get("workspace_new")),
                 "lakehouses": {},
                 "sources": [],
+                "rules": set(),
             },
         )
+        # A rule's name that differs from an existing (or decided) workspace: the
+        # existing one is kept, and the preview says what the rule would produce.
+        rule_ws = g.get("rule_workspace")
+        if (
+            rule_ws
+            and not ws["planned"]
+            and rule_ws.casefold() != ws["name"].casefold()
+        ):
+            ws["rules"].add(rule_ws)
         if g.get("lakehouse"):
-            ws["lakehouses"][g["lakehouse"]] = bool(g.get("lakehouse_new"))
+            rule_lh = g.get("rule_lakehouse")
+            kept = (
+                rule_lh
+                if rule_lh
+                and not g.get("lakehouse_new")
+                and rule_lh.casefold() != g["lakehouse"].casefold()
+                else None
+            )
+            prev = ws["lakehouses"].get(g["lakehouse"])
+            ws["lakehouses"][g["lakehouse"]] = (
+                bool(g.get("lakehouse_new")),
+                kept or (prev[1] if prev else None),
+            )
         ws["sources"].append(g.get("label"))
+        if g.get("stage"):
+            stages += 1
     nodes = sorted(tree.values(), key=lambda n: (n["name"] == "No domain", n["name"]))
     shown = []
     for node in nodes[offset:][:page]:
@@ -257,9 +281,10 @@ def preview(
                     dict(
                         w,
                         lakehouses=[
-                            {"name": k, "planned": v}
+                            {"name": k, "planned": v[0], "rule": v[1]}
                             for k, v in sorted(w["lakehouses"].items())
                         ][:10],
+                        rules=sorted(w["rules"])[:3],
                         sources=w["sources"][:5],
                         sources_total=len(w["sources"]),
                     )
@@ -270,6 +295,7 @@ def preview(
                 workspaces_total=len(node["workspaces"]),
             )
         )
+    levels = [d.get("level") or 0 for d in domains]
     return {
         "domains": shown,
         "domains_total": len(nodes),
@@ -279,12 +305,44 @@ def preview(
         "left_out_total": len(left_out),
         "planned_creates": sum(1 for n in nodes if n.get("planned"))
         + sum(1 for n in nodes for w in n["workspaces"].values() if w["planned"]),
+        # What the rules apply to, so a rule with nothing to act on says so.
+        "applies": {
+            "level2": sum(1 for x in levels if x == 2),
+            "level3": sum(1 for x in levels if x > 2),
+            "stage": stages,
+            "sources": len(groups),
+        },
     }
 
 
-def domain_entries(ops: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _rule_of(op: Dict[str, Any], template: "Template") -> Optional[str]:
+    """What ``template`` makes of a domain operation the person has not decided, or
+    None when the operation does not carry what the template reads."""
+
+    level = op.get("source_level")
+    if not level:
+        return None
+    choice = op.get("choice")
+    if op.get("choice_aspect") == "template_rule" and choice == "leave_out":
+        return None
+    if choice not in (None, "", "migrate"):
+        return None
+    if choice != "migrate" and template.left_out(
+        {"name": op.get("source_label"), "payload": {"status": op.get("source_status")}}
+    ):
+        return "left_out"
+    rule = template.domain_rule(level, bool(op.get("source_certifiers")))[0]
+    return {"folder": "defer", "flatten": "subdomain", "promote": "domain"}.get(
+        rule, rule
+    )
+
+
+def domain_entries(
+    ops: List[Dict[str, Any]], template: Optional["Template"] = None
+) -> List[Dict[str, Any]]:
     """What each planned governance domain becomes, from the plan's domain operations:
-    ``{name, rule, reason, planned, op_id}``."""
+    ``{name, rule, reason, planned, level}``. With ``template``, what the person has
+    not decided follows that template's rules (an unsaved preview, AC-86.4)."""
 
     entries = []
     for op in ops:
@@ -304,11 +362,25 @@ def domain_entries(ops: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             rule = "subdomain" if dest.get("parent") else "domain"
         if rule == "migrate":
             rule = "subdomain" if dest.get("parent") else "domain"
+        reason = rec.get("reason") or op.get("template_reason")
+        recomputed = _rule_of(op, template) if template is not None else None
+        if recomputed is not None and (
+            op.get("kind") == "create_domain" or recomputed == "left_out"
+        ):
+            if recomputed != rule:
+                reason = None
+            rule = recomputed
+        if rule == "left_out" and not reason:
+            reason = "Template: draft and test domains are not migrated"
+        if not reason and rule in ("domain", "subdomain", "tag", "defer"):
+            reason = (template or Template()).domain_rule(
+                op.get("source_level") or (2 if rule == "subdomain" else 1), False
+            )[1]
         entries.append(
             {
                 "name": name,
                 "rule": rule,
-                "reason": rec.get("reason")
+                "reason": reason
                 or (
                     "Template: level 2 becomes a Fabric subdomain"
                     if rule == "subdomain"
@@ -317,6 +389,7 @@ def domain_entries(ops: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "planned": op.get("kind") == "create_domain"
                 and rule in ("domain", "subdomain"),
                 "decided": bool(choice) or aspect not in ("template_rule", "hierarchy"),
+                "level": op.get("source_level"),
                 "op_id": op.get("op_id"),
             }
         )

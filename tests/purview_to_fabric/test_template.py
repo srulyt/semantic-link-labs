@@ -89,6 +89,63 @@ def test_the_template_comes_first_with_defaults_and_records_edits_as_decisions()
     assert widget.status["kind"] == "error"
 
 
+def test_level_two_follows_the_level_two_rule():
+    session = _session()
+    l2 = f"domain|unified_catalog:governance_domain:{fakes.DOMAIN_EMEA}"
+    op = _ops(session)[l2]
+    assert op["destination"]["parent"] and op["source_level"] == 2
+    session.decide(template.SUBJECT, template.ASPECT, {"level2": "domain"})
+    ops = _ops(session)
+    assert ops[l2]["destination"]["parent"] is None
+    assert ops[l2]["template_reason"] == "Template: level 2 becomes a Fabric domain"
+    entry = next(
+        e for e in template.domain_entries(list(ops.values())) if e["op_id"] == l2
+    )
+    assert entry["rule"] == "domain"
+
+
+def test_unsaved_edits_preview_the_tree_and_save_applies_them():
+    ctl, widget, _ = happy_path.controller()
+
+    def tree():
+        row = widget.decide["worklist"]["template"]
+        workspaces = [w for d in row["preview"]["domains"] for w in d["workspaces"]]
+        return row, workspaces, [lh for w in workspaces for lh in w["lakehouses"]]
+
+    row, workspaces, lakehouses = tree()
+    assert not row["draft"] and "ws-sales" in workspaces[-1]["rules"]
+    ctl.handle(
+        {
+            "action": "template_preview",
+            "value": {
+                "lakehouse": "lake_{source}",
+                "functional_workspace": "d-{domain}",
+            },
+        }
+    )
+    row, workspaces, lakehouses = tree()
+    assert row["draft"] and not row["done"]
+    # A planned lakehouse takes the edited name; an existing one is kept, with the
+    # name the rule gives beside it.
+    assert {"name": "lake_manufacturing", "planned": True, "rule": None} in lakehouses
+    assert {"name": "lh_sales", "planned": False, "rule": "lake_sales"} in lakehouses
+    assert any("d-sales" in w["rules"] for w in workspaces)
+    lakehouse = next(f for f in row["template"]["fields"] if f["key"] == "lakehouse")
+    assert lakehouse["value"] == "lake_{source}" and not lakehouse["is_default"]
+    recs = [r["rec"] for r in widget.decide["worklist"]["rows"] if r["type"] == "dest"]
+    assert all(not r["lakehouse"]["name"].startswith("lake_") for r in recs)
+    ctl.handle({"action": "template_set", "value": {"lakehouse": "lake_{source}"}})
+    row, _, _ = tree()
+    assert not row["draft"] and row["done"]
+    recs = [r["rec"] for r in widget.decide["worklist"]["rows"] if r["type"] == "dest"]
+    assert "lake_manufacturing" in {r["lakehouse"]["name"] for r in recs}
+    ctl.handle({"action": "template_preview", "reset": True})
+    row, _, _ = tree()
+    assert row["draft"] and all(f["is_default"] for f in row["template"]["fields"])
+    ctl.handle({"action": "template_preview", "clear": True})
+    assert not widget.decide["worklist"]["template"]["draft"]
+
+
 def test_recommendations_state_the_template_rule_and_fall_back_to_names():
     ctl, widget, _ = happy_path.controller()
     rows = [r for r in widget.decide["worklist"]["rows"] if r["type"] == "dest"]
