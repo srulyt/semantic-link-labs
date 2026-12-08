@@ -2455,7 +2455,7 @@ function render({ model, el }) {
         if (tab && !tab.disabled) {
             if (K.tourClose) K.tourClose();
             s.tab = tab.dataset.tab; model.set("tab", s.tab); model.save_changes(); draw();
-            if (s.tab === "readiness" && !(model.get("readiness") || {}).generated_at && !model.get("busy")) dispatch("readiness");
+            if (s.tab === "readiness" && !model.get("busy") && (!(model.get("readiness") || {}).generated_at || (model.get("closeout") || {}).generated_at)) dispatch("readiness");
             if (s.tab === "inventory" && plan().plan_id && !(model.get("explore") || {}).rows) dispatch("explore", { path: [] });
             if (["decide", "tasks", "execute"].includes(s.tab) && !plan().plan_id && (model.get("snapshot") || {}).snapshot_id && !model.get("busy")) dispatch("plan");
             pollReviews();
@@ -6191,6 +6191,7 @@ class MigrationController(DestinationsMixin):
         self.widget.events = _event_rows(session.state)
         self._publish_history()
         self._publish_handoff()
+        self._refresh_closeout()
 
     def _publish_history(self) -> None:
         session = self.session
@@ -6747,6 +6748,7 @@ class MigrationController(DestinationsMixin):
 
     def readiness(self, data: Dict[str, Any]) -> None:
         self._publish_readiness()
+        self._refresh_closeout()
         self._status(
             "Checklist refreshed. It reports known outcomes only and changed nothing in Purview."
         )
@@ -6767,6 +6769,19 @@ class MigrationController(DestinationsMixin):
         self._status("Evidence recorded with your name and the time.", "success")
 
     # -- FR-90 closeout and FR-91 assessment ----------------------------------------
+    def _refresh_closeout(self) -> None:
+        """Recheck a generated closeout's gate, so it shows STALE as soon as the plan,
+        inventory or decisions change (AC-90.4). Never fails what called it."""
+
+        try:
+            if not (getattr(self.widget, "closeout", None) or {}).get(
+                "generated_at"
+            ) and not self._require_session()._latest_event("closeout_generated"):
+                return
+            self._publish_closeout()
+        except Exception:
+            pass
+
     def _publish_closeout(self, view: Optional[Dict[str, Any]] = None) -> None:
         """A small closeout trait: counts, gate and the first unread scopes only."""
 

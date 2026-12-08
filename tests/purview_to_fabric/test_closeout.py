@@ -198,3 +198,23 @@ def test_the_widget_generates_accepts_and_exports_the_closeout():
     assert widget.export["name"].startswith("purview-to-fabric-closeout-")
     ctl.handle({"action": "closeout_accept", "fingerprint": card["fingerprint"]})
     assert widget.closeout["accepted"]
+
+
+def test_an_accepted_closeout_shows_stale_after_a_curation_defer_and_refresh():
+    # The Fabric repro (AC-90.4): accept, defer what nobody curates, Refresh plan.
+    from tests.purview_to_fabric.happy_path import with_uncurated
+
+    ctl, widget, _ = with_uncurated()
+    ctl.handle({"action": "closeout"})
+    ctl.handle(
+        {"action": "closeout_accept", "fingerprint": widget.closeout["fingerprint"]}
+    )
+    assert not widget.closeout["stale"]
+    row = next(r for r in widget.decide["worklist"]["rows"] if r["type"] == "curate")
+    ctl.handle({"action": "curation_defer", "gid": row["gid"], "digest": row["digest"]})
+    ctl.handle({"action": "plan"})
+    assert widget.closeout["stale"] and not widget.closeout["complete"]
+    # Opening Readiness rechecks it too.
+    widget.closeout = dict(widget.closeout, stale=False)
+    ctl.handle({"action": "readiness"})
+    assert widget.closeout["stale"]

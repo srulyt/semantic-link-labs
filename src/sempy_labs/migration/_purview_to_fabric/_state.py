@@ -26,6 +26,7 @@ from uuid import UUID
 from sempy_labs.migration._purview_to_fabric._contract import (
     COLLECTIONS,
     CONTRACT_NAME,
+    SOURCE_COLLECTIONS,
     CONTRACT_VERSION,
     LAZY_COLLECTIONS,
     MigrationState,
@@ -298,6 +299,19 @@ class StateStore:
 
         return []
 
+    def rewrite_history(
+        self,
+        migration_id: str,
+        transform: Callable[[str, Dict[str, Any]], Optional[Dict[str, Any]]],
+        apply: bool = False,
+    ) -> Dict[str, int]:
+        """Rewrite saved rows of the migration in place, earlier revisions included,
+        outside source data: ``transform(collection, record)`` returns the new record
+        or None to keep it. Returns ``{collection: rows}`` that change (or would,
+        with ``apply=False``). Used only by explicit admin requests."""
+
+        raise NotImplementedError(f"The {self.description} cannot rewrite its rows.")
+
     def latest_record(
         self, migration_id: str, collection: str, record_id: str
     ) -> Optional[Dict[str, Any]]:
@@ -456,6 +470,23 @@ class MemoryStateStore(StateStore):
         with self._lock:
             return [dict(v) for (m, _), v in self._leases.items() if m == migration_id]
 
+    def rewrite_history(self, migration_id, transform, apply=False):
+        counts: Dict[str, int] = {}
+        with self._lock:
+            document = self.documents.get(migration_id) or {}
+            superseded = document.get("superseded") or {}
+            for name in COLLECTIONS:
+                if name in SOURCE_COLLECTIONS:
+                    continue
+                for rows in (document.get(name) or [], superseded.get(name) or []):
+                    for i, record in enumerate(rows):
+                        new = transform(name, record)
+                        if new is not None:
+                            counts[name] = counts.get(name, 0) + 1
+                            if apply:
+                                rows[i] = new
+        return counts
+
     def list_migrations(self) -> List[Dict[str, Any]]:
         return [
             copy.deepcopy(doc["migration"][0])
@@ -582,6 +613,49 @@ class JsonFileStateStore(StateStore):
                     except (OSError, ValueError):
                         continue
         return result
+
+    def rewrite_history(self, migration_id, transform, apply=False):
+        path = self._path(_safe_id(migration_id))
+        counts: Dict[str, int] = {}
+        if not os.path.exists(path):
+            return counts
+
+        def rewrite(name, rows):
+            changed = False
+            for i, record in enumerate(rows):
+                new = transform(name, record)
+                if new is not None:
+                    counts[name] = counts.get(name, 0) + 1
+                    rows[i], changed = new, True
+            return changed
+
+        with _file_lock(path + ".lock"):
+            document = self._read(path)
+            changed = False
+            for name in COLLECTIONS:
+                if name in SOURCE_COLLECTIONS or name in LAZY_COLLECTIONS:
+                    continue
+                side = self._sidecar(path, name)
+                if name in SIDECAR_COLLECTIONS and os.path.exists(side):
+                    rows = self._read(side)
+                    if rewrite(name, rows) and apply:
+                        self._write(side, rows, None)
+                else:
+                    changed = rewrite(name, document.get(name) or []) or changed
+                changed = (
+                    rewrite(name, (document.get("superseded") or {}).get(name) or [])
+                    or changed
+                )
+            if changed and apply:
+                self._write(path, document, 1)
+            folder = path[: -len(".json")] + ".plan_operations"
+            if os.path.isdir(folder):
+                for file in sorted(os.listdir(folder)):
+                    plan_file = os.path.join(folder, file)
+                    rows = self._read(plan_file)
+                    if rewrite("plan_operations", rows) and apply:
+                        self._write(plan_file, rows, None)
+        return counts
 
     def __init__(self, folder: str):
         self.folder = folder
@@ -1797,6 +1871,93 @@ class LakehouseStateStore(StateStore):
                 if "does not exist" not in str(exc):
                     raise
         raise RuntimeError("DeltaLog.update has an unknown signature.")
+
+    def rewrite_history(self, migration_id, transform, apply=False):
+        """Rewrites matching rows in place with a Delta MERGE on the row's identity
+        and its old ``record_json`` (and, for plan operations, ``op_hash``). Earlier
+        Delta versions keep the old rows until the table is vacuumed; this never
+        vacuums."""
+
+        counts: Dict[str, int] = {}
+        for name in COLLECTIONS:
+            if name in SOURCE_COLLECTIONS:
+                continue
+            path = self._path(name)
+            changes = []
+            for row in self._read_rows_uncached(path, migration_id):
+                try:
+                    record = json.loads(row["record_json"])
+                except (TypeError, ValueError):
+                    continue
+                new = transform(name, record)
+                if new is None:
+                    continue
+                change = {
+                    "migration_id": row["migration_id"],
+                    "record_id": row["record_id"],
+                    "revision": int(row["revision"]),
+                    "saved_at": str(row["saved_at"]),
+                    "old_json": row["record_json"],
+                    "record_json": json.dumps(new, ensure_ascii=False, default=str),
+                }
+                if name == "plan_operations":
+                    change["op_hash"] = new.get("op_hash")
+                changes.append(change)
+            if changes:
+                counts[name] = len(changes)
+                if apply:
+                    self._merge_rewrite(name, path, changes)
+        return counts
+
+    def _merge_rewrite(self, name: str, path: str, changes: List[Dict[str, Any]]):
+        import pandas as pd
+        from sempy_labs._helper_functions import _pure_python_notebook
+
+        predicate = (
+            "t.migration_id = s.migration_id AND t.record_id = s.record_id AND "
+            "t.revision = s.revision AND t.saved_at = s.saved_at AND "
+            "t.record_json = s.old_json"
+        )
+        updates = {"record_json": "s.record_json"}
+        if name == "plan_operations":
+            updates["op_hash"] = "s.op_hash"
+        frame = pd.DataFrame(changes)
+        if self._direct or _pure_python_notebook():
+            import pyarrow as pa
+            from deltalake import DeltaTable
+
+            table = DeltaTable(path, storage_options=self._storage_options())
+            if _reader_features(table):
+                raise StateCompatibilityError(
+                    f"The table of '{name}' uses Delta features this Python notebook "
+                    "cannot rewrite (deletion vectors); run it in a PySpark notebook."
+                )
+            types = {"revision": pa.int64()}
+            schema = pa.schema([(c, types.get(c, pa.string())) for c in frame.columns])
+            (
+                table.merge(
+                    source=pa.Table.from_pandas(
+                        frame, schema=schema, preserve_index=False
+                    ),
+                    predicate=predicate,
+                    source_alias="s",
+                    target_alias="t",
+                )
+                .when_matched_update(updates=updates)
+                .execute()
+            )
+            return
+        from delta.tables import DeltaTable
+        from sempy_labs._helper_functions import _create_spark_session
+
+        spark = _create_spark_session()
+        (
+            DeltaTable.forPath(spark, path)
+            .alias("t")
+            .merge(spark.createDataFrame(frame).alias("s"), predicate)
+            .whenMatchedUpdate(set=updates)
+            .execute()
+        )
 
     def save(self, state: MigrationState) -> None:
         migration = state.migration

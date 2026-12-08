@@ -444,6 +444,25 @@ class PurviewToFabricSession:
         self._ctx, self._saved_ctx, self._objects = None, None, None
         return self._run(self._session.connect) and self.connection
 
+    def scrub_tenant_ids(self, apply: bool = False) -> Dict[str, Any]:
+        """Remove tenant IDs that earlier releases kept in clear from the saved
+        history (an opt-in admin step, AC-42.10). By default a dry run that counts
+        the rows per collection; ``apply=True`` rewrites them in place under the
+        migration's exclusive lease. It never vacuums: older Delta versions keep the
+        earlier rows until the tables are vacuumed under your retention policy.
+        Rewriting is a person's step: a session opened for an AI agent can only
+        count."""
+
+        if apply and (self._session.provenance or {}).get("agent"):
+            raise PermissionError(
+                "Rewriting the saved state is a person's step; an AI agent session can "
+                "only run the dry run (apply=False)."
+            )
+        result = self._run(lambda: self._session.scrub_tenant_ids(apply=apply))
+        if apply:
+            self._ctx, self._saved_ctx = None, None
+        return result
+
     def inventory(
         self, resume: bool = True, refresh_read_models: bool = False
     ) -> Dict[str, Any]:

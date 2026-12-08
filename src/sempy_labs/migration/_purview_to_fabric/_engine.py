@@ -78,7 +78,10 @@ from sempy_labs.migration._purview_to_fabric._purview import (
 )
 from sempy_labs.migration._purview_to_fabric._redaction import safe_detail
 from sempy_labs.migration._purview_to_fabric._report import build_report
-from sempy_labs.migration._purview_to_fabric._state import StateStore
+from sempy_labs.migration._purview_to_fabric._state import (
+    LeaseUnavailableError,
+    StateStore,
+)
 from sempy_labs.migration._purview_to_fabric._undo import UndoPlanner, undo_candidates
 
 # Operations that write into an existing workspace or one of its items: the actor
@@ -471,6 +474,110 @@ class MigrationSession:
                 self._bind_assignee_names(self.state)
         return self.connection
 
+    SCRUB_LEASE = "state|scrub_tenant_ids"
+
+    def scrub_tenant_ids(self, apply: bool = False) -> Dict[str, Any]:
+        """Remove tenant IDs kept in clear by earlier releases from the saved state's
+        history (AC-42.10): an explicit, opt-in admin step.
+
+        Every new revision already keeps tenant IDs only as ``sha256:`` keys, but
+        the state is append-only, so earlier revision rows still hold them. By
+        default this is a dry run that counts those rows per collection. With
+        ``apply=True`` the rows are rewritten in place (``record_json``, and the
+        ``op_hash`` of plan operations, so plans still read back exactly) under the
+        migration's exclusive lease; refused while any other lease is held, such as
+        a running execution. Source data (snapshots, extractions, source objects and
+        relationships) is kept exactly as Purview reported it. Nothing is vacuumed:
+        older Delta versions keep the earlier rows until the tables are vacuumed
+        under your data-retention policy. Object IDs stay clear for matching.
+
+        Parameters
+        ----------
+        apply : bool, default=False
+            Rewrite the rows; by default only count them.
+
+        Returns
+        -------
+        dict
+            ``applied``, ``rows`` (``{collection: count}``), ``total`` and ``message``.
+        """
+
+        import time
+
+        state = self._require_connected()
+        migration_id = state.migration["migration_id"]
+        if self._rekey_tenant_ids(state):
+            if not self._try_save("The re-keyed records"):
+                raise MigrationBlockedError(self.persistence_error)
+        transform = contract.scrub_tenant_record
+        if not apply:
+            rows = self.store.rewrite_history(migration_id, transform, apply=False)
+            total = sum(rows.values())
+            return {
+                "applied": False,
+                "rows": rows,
+                "total": total,
+                "message": (
+                    f"Dry run: {total:,} saved row(s) hold a tenant ID in clear; "
+                    "nothing was changed. Run scrub_tenant_ids(apply=True) to rewrite "
+                    "them."
+                    if total
+                    else "No saved row holds a tenant ID in clear; nothing to do."
+                ),
+            }
+        owner = f"scrub|{self.session_id}"
+        now = time.time()
+        busy = [
+            lease
+            for lease in self.store.leases(migration_id)
+            if lease.get("owner") != owner and float(lease.get("expires_at") or 0) > now
+        ]
+        if busy:
+            raise MigrationBlockedError(
+                "Another session holds the migration's lease (for example a running "
+                f"execution by {busy[0].get('actor') or 'someone'}); nothing was "
+                "rewritten. Try again when it is done."
+            )
+        try:
+            lease = self.store.claim(
+                migration_id, self.SCRUB_LEASE, owner, self._actor_name(), 1800
+            )
+        except LeaseUnavailableError as exc:
+            raise MigrationBlockedError(
+                "The migration's exclusive lease could not be established "
+                f"({safe_detail(str(exc), 300)}); nothing was rewritten. Run it in a Fabric "
+                "notebook that can write to the migration state's lakehouse."
+            ) from exc
+        if lease.get("owner") != owner:
+            raise MigrationBlockedError(
+                f"{lease.get('actor') or 'Another session'} is already rewriting the "
+                "saved state; nothing was rewritten."
+            )
+        try:
+            rows = self.store.rewrite_history(migration_id, transform, apply=True)
+        finally:
+            self.store.release(migration_id, self.SCRUB_LEASE, owner)
+        # Earlier revisions this session holds are saved with the next save by
+        # stores that rewrite whole documents: they are scrubbed too.
+        for name, records in state.superseded.items():
+            state.superseded[name] = [transform(name, r) or r for r in records]
+        total = sum(rows.values())
+        self._event("tenant_ids_scrubbed", {"rows": rows, "total": total})
+        self._try_save("The scrub record")
+        self.read_cache.invalidate()
+        self._plan_cache = None
+        self._plan_indexes, self._held_plans, self._saved_ops = {}, set(), None
+        return {
+            "applied": True,
+            "rows": rows,
+            "total": total,
+            "message": (
+                f"{total:,} saved row(s) were rewritten with keys. Older Delta versions "
+                "of the tables keep the earlier rows until the tables are vacuumed "
+                "(VACUUM) under your data-retention policy; this tool never vacuums."
+            ),
+        }
+
     @staticmethod
     def _rekey_tenant_ids(state: contract.MigrationState) -> int:
         """Put again, as a new revision with keys, every loaded record (other than
@@ -499,7 +606,12 @@ class MigrationSession:
 
         use = getattr(self.fabric, "use_graph_credential", None)
         if callable(use):
-            use(getattr(provider, "credential", None))
+            kind = (
+                "notebook identity"
+                if getattr(provider, "notebook_identity", False)
+                else getattr(provider, "description", None)
+            )
+            use(getattr(provider, "credential", None), kind)
 
     def _require_connected(self) -> contract.MigrationState:
         if self.blocked_reason:

@@ -177,8 +177,7 @@ def test_groups_are_looked_up_with_the_purview_sign_in_without_a_service_princip
             return type("T", (), {"token": "t"})()
 
     class Response:
-        def raise_for_status(self):
-            pass
+        status_code = 200
 
         def json(self):
             return {"value": [{"id": "g-1", "displayName": "gov-sales-admins"}]}
@@ -189,3 +188,50 @@ def test_groups_are_looked_up_with_the_purview_sign_in_without_a_service_princip
         {"id": "g-1", "name": "gov-sales-admins"}
     ]
     assert adapter.groups_problem is None
+
+
+def test_a_failed_group_lookup_names_the_identity_kind_and_status(monkeypatch):
+    import requests
+
+    from sempy_labs.migration._purview_to_fabric._fabric import (
+        SemanticLinkFabricAdapter,
+    )
+
+    adapter = SemanticLinkFabricAdapter()
+    adapter.use_graph_credential(None, "notebook identity")
+    assert adapter.find_groups(["g"]) is None
+    assert "notebook identity, which is also the Purview sign-in" in (
+        adapter.groups_problem
+    )
+
+    class Credential:
+        def get_token(self, scope):
+            return type("T", (), {"token": "t"})()
+
+    class Refused:
+        status_code = 403
+        text = '{"error": {"code": "Authorization_RequestDenied"}}'
+
+        def json(self):
+            return {
+                "error": {
+                    "code": "Authorization_RequestDenied",
+                    "message": "Insufficient privileges to complete the operation.",
+                }
+            }
+
+    monkeypatch.setattr(requests, "get", lambda url, **kw: Refused())
+    adapter.use_graph_credential(Credential(), "device code sign-in")
+    assert adapter.find_groups(["g"]) is None
+    problem = adapter.groups_problem
+    assert "the Purview device code sign-in (denied, HTTP 403" in problem
+    assert "Insufficient privileges" in problem and "Group.Read.All" in problem
+
+    class NoToken:
+        def get_token(self, scope):
+            raise RuntimeError("AADSTS50076: MFA required")
+
+    adapter.use_graph_credential(NoToken(), "device code sign-in")
+    assert adapter.find_groups(["g"]) is None
+    assert "could not get a Microsoft Graph token" in adapter.groups_problem
+    assert "AADSTS50076" in adapter.groups_problem

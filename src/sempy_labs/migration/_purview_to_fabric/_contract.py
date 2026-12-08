@@ -189,6 +189,27 @@ def has_clear_tenant_id(value: Any) -> bool:
     return False
 
 
+def scrub_tenant_record(collection: str, record: Any) -> Any:
+    """A saved row's record with its tenant IDs as keys, or None when it has none in
+    clear or is source data (see ``scrub_tenant_ids``). A plan operation row keeps a
+    matching ``op_hash``: only the identifier changed."""
+
+    if (
+        collection in SOURCE_COLLECTIONS
+        or not isinstance(record, dict)
+        or not has_clear_tenant_id(record)
+    ):
+        return None
+    scrubbed = key_tenant_ids(record)
+    if (
+        collection == "plan_operations"
+        and isinstance(scrubbed.get("operation"), dict)
+        and scrubbed.get("op_hash")
+    ):
+        scrubbed["op_hash"] = payload_hash(scrubbed["operation"])
+    return scrubbed
+
+
 def same_identity_key(a: Any, b: Any) -> bool:
     """Whether two identifiers, clear or hashed, name the same identity."""
 
@@ -715,8 +736,10 @@ class MigrationState:
         if not record_id:
             raise ValueError("A state record needs a 'record_id'.")
         record = _copy(record)
-        if collection not in SOURCE_COLLECTIONS and has_clear_tenant_id(record):
-            record = key_tenant_ids(record)
+        # Tenant IDs only as keys (AC-42.10); a plan operation keeps its op_hash.
+        scrubbed = scrub_tenant_record(collection, record)
+        if scrubbed is not None:
+            record = scrubbed
         current = self.collections[collection].get(record_id)
         if current is not None:
             if canonical_json(_comparable(current)) == canonical_json(

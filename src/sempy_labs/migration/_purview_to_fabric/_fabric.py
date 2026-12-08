@@ -137,6 +137,25 @@ def service_message(exc: BaseException) -> Optional[str]:
     return text + (f" ({'; '.join(details)})" if details else "")
 
 
+def graph_problem(exc: "FabricOperationError", via: str) -> str:
+    """Why a Microsoft Graph group lookup failed: the identity tried, the kind and
+    HTTP status, Graph's message and what would help (FR-88)."""
+
+    if exc.kind == "token":
+        return f"{via} could not get a Microsoft Graph token: {exc.detail}"
+    status = f", HTTP {exc.status}" if exc.status else ""
+    hint = ""
+    if exc.kind == "denied":
+        hint = (
+            "; a service principal needs the Microsoft Graph application permission "
+            "Group.Read.All, and a person's account needs to be allowed to read groups"
+        )
+    return (
+        f"Microsoft Graph refused the group lookup with {via} ({exc.kind}{status}: "
+        f"{safe_detail(exc.detail, 200)}){hint}"
+    )
+
+
 def http_status_of(exc: BaseException) -> Optional[int]:
     status = getattr(exc, "status_code", None)
     if status is None:
@@ -434,11 +453,15 @@ class FabricAdapter:
     # A credential for Microsoft Graph when Semantic Link Labs has no service
     # principal (the Purview sign-in; see use_graph_credential).
     graph_credential: Any = None
+    # How the Purview sign-in was made, to name it in messages ("device code
+    # sign-in", "service principal (Azure Key Vault)", "notebook identity", ...).
+    graph_credential_kind: Optional[str] = None
 
-    def use_graph_credential(self, credential: Any) -> None:
+    def use_graph_credential(self, credential: Any, kind: Optional[str] = None) -> None:
         """Look up Entra groups with ``credential`` (kept in memory only)."""
 
         self.graph_credential = credential
+        self.graph_credential_kind = kind
 
     def find_groups(self, names: List[str]) -> Optional[List[Dict[str, Any]]]:
         """Entra groups with exactly these display names (``{"id", "name"}``); None
@@ -922,14 +945,29 @@ class SemanticLinkFabricAdapter(FabricAdapter):
         # Semantic Link Labs reaches Microsoft Graph only through a service
         # principal; the notebook identity gets no Graph token. The Purview sign-in
         # (for example a device code sign-in) is used instead when there is one.
+        kind = self.graph_credential_kind or "Purview sign-in"
         if token_provider.get() is not None:
-            get, via = self._graph_by_sll, "the service principal"
+            get = self._graph_by_sll
+            via = "the service principal of service_principal_authentication"
         elif self.graph_credential is not None:
-            get, via = self._graph_by_credential, "the Purview sign-in"
+            get, via = self._graph_by_credential, f"the Purview {kind}"
         else:
+            if self.graph_credential_kind == "notebook identity":
+                who = (
+                    "the notebook identity, which is also the Purview sign-in, gets "
+                    "no Microsoft Graph token in a notebook"
+                )
+            elif self.graph_credential_kind:
+                who = (
+                    "Microsoft Graph is not available to the notebook identity, and "
+                    f"the Purview sign-in ({self.graph_credential_kind}) offers no "
+                    "credential for it"
+                )
+            else:
+                who = "Microsoft Graph is not available to the notebook identity"
             self.groups_problem = (
-                "Microsoft Graph is not available to the notebook identity; sign in "
-                "to Purview with a device code or a service principal to look up groups"
+                who + "; sign in to Purview with a device code or a service principal "
+                "(with Group.Read.All) so groups can be looked up"
             )
             return None
         found = []
@@ -947,9 +985,7 @@ class SemanticLinkFabricAdapter(FabricAdapter):
                     if g.get("id")
                 )
         except FabricOperationError as exc:
-            self.groups_problem = (
-                f"Microsoft Graph refused the group lookup through {via} ({exc.kind})"
-            )
+            self.groups_problem = graph_problem(exc, via)
             return None
         self.groups_problem = None
         return found
@@ -963,9 +999,16 @@ class SemanticLinkFabricAdapter(FabricAdapter):
     def _graph_by_credential(self, request):
         import requests
 
-        token = self.graph_credential.get_token(
-            "https://graph.microsoft.com/.default"
-        ).token
+        try:
+            token = self.graph_credential.get_token(
+                "https://graph.microsoft.com/.default"
+            ).token
+        except Exception as exc:
+            raise FabricOperationError(
+                "token",
+                f"no Microsoft Graph token ({type(exc).__name__}: "
+                f"{safe_detail(str(exc), 200)})",
+            ) from exc
         response = requests.get(
             f"https://graph.microsoft.com/v1.0/{request}",
             headers={
@@ -974,7 +1017,12 @@ class SemanticLinkFabricAdapter(FabricAdapter):
             },
             timeout=30,
         )
-        response.raise_for_status()
+        if response.status_code >= 400:
+            error = requests.HTTPError(
+                f"{response.status_code} {response.text[:300]}", response=response
+            )
+            error.status_code = response.status_code
+            raise error
         return response.json()
 
     def assign_domain_role(self, domain_id, role, principals):
