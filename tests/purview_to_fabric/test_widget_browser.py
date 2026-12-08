@@ -121,3 +121,17 @@ def test_uncurated_assets_are_deferred_from_one_card_in_the_real_widget():
         "curate.js",
         P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":with_uncurated",
     )
+
+
+def test_the_migration_closeout_in_the_real_widget():
+    _run(
+        "closeout.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
+    )
+
+
+def test_the_read_only_assessment_in_the_real_widget():
+    _run(
+        "assessment.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
+    )

@@ -48,6 +48,8 @@ VIEWS = (
     "destinations",
     "worklist",
     "object_map",
+    "closeout",
+    "assessment",
 )
 _HUMAN_ONLY = (
     "approve",
@@ -57,6 +59,7 @@ _HUMAN_ONLY = (
     "accept",
     "accept_changes",
     "reject_changes",
+    "accept_kept",
 )
 
 # Flattened, derived tables an agent (or a person) can query with SQL or Spark.
@@ -775,8 +778,11 @@ class PurviewToFabricSession:
             ``objects`` (every inventoried object), ``assets`` (technical assets
             with their coverage outcome), ``operations`` (the plan), ``matches``
             (asset-to-Fabric-item matching), ``proposals`` (suggested changes),
-            ``comments``, ``events`` or ``object_map`` (each Purview asset with what it
-            becomes in Fabric, where it lands and what happens to its curation).
+            ``comments``, ``events``, ``object_map`` (each Purview asset with what it
+            becomes in Fabric, where it lands and what happens to its curation),
+            ``closeout`` (every populated source field with its closeout outcome;
+            generating it re-reads Fabric and writes nothing) or ``assessment`` (the
+            read-only assessment: reconciliation, coverage and effort counts).
         filters : dict, default=None
             ``{column: value}`` equality filters; a list value matches any of its
             values, e.g. ``{"status": ["needs_decision", "blocked"]}``.
@@ -837,6 +843,20 @@ class PurviewToFabricSession:
         elif view == "object_map":
             rows = self._object_map_rows()
             fields = ("name", "collection", "location_path", "object_key")
+        elif view == "closeout":
+            closeout = self._run(self._session.closeout)
+            rows = [
+                {
+                    k: r.get(k)
+                    for k in ("source_key", "name", "field", "outcome", "note")
+                }
+                | {"fingerprint": closeout["fingerprint"]}
+                for r in closeout["rows"]
+            ]
+            fields = ("name", "source_key", "note")
+        elif view == "assessment":
+            rows = _assessment_rows(self._run(self._session.assessment))
+            fields = ("section", "item")
         elif view == "proposals":
             rows = self._proposal_rows()
             fields = ("title", "rationale", "op_id", "source_key")
@@ -1793,3 +1813,54 @@ def purview_to_fabric_session(
                 summary.get("message") or "The migration cannot be opened."
             )
     return session
+
+
+def _assessment_rows(report: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The assessment flattened to ``section, item, metric, value`` rows."""
+
+    rows = [
+        {
+            "section": "snapshot",
+            "item": report.get("snapshot_id"),
+            "metric": "status",
+            "value": report.get("snapshot_status"),
+        }
+    ]
+    for r in report["reconciliation"]:
+        rows.append(
+            {
+                "section": "reconciliation",
+                "item": r["entity"],
+                "metric": "read",
+                "value": r["read"],
+                "status": r["status"],
+                "lower_bound": r["lower_bound"],
+                "next_action": r["next_action"],
+            }
+        )
+    for r in report["coverage"]["fields"]:
+        for metric in ("go", "later", "kept"):
+            rows.append(
+                {
+                    "section": "coverage",
+                    "item": r["field"],
+                    "metric": metric,
+                    "value": r[metric],
+                }
+            )
+    for metric, value in report["effort"].items():
+        if metric == "operations_by_kind":
+            for kind, n in value.items():
+                rows.append(
+                    {
+                        "section": "effort",
+                        "item": kind,
+                        "metric": "operations",
+                        "value": n,
+                    }
+                )
+        else:
+            rows.append(
+                {"section": "effort", "item": None, "metric": metric, "value": value}
+            )
+    return rows

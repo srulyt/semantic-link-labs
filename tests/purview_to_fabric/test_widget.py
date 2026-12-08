@@ -80,6 +80,8 @@ def _stand_in():
         tasks={},
         readiness={},
         readiness_md="",
+        closeout={},
+        assessment={},
         device_code={},
     )
 

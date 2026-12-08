@@ -1032,7 +1032,8 @@ function render({ model, el }) {
         const nba = top ? K.nba(`<b>${esc(num(top[1]))}</b> ${esc(top[0])}`, top[2], `data-home-go="decide" data-home-queue="${top[3]}"`) : "";
         const visual = `<div class="slls-p2f-home-top">${K.svg.donut(parts, { label: "Operations by status", center: num((h.operations || 0)), sub: "operations" })}<div style="flex:1;min-width:0">${K.svg.stack(parts, { h: 14, label: "Operations by status" })}${K.legend(parts.map((p) => [p.tone, p.label]))}</div></div>`;
         const savedNote = h.saved && !plan().plan_id ? `<div class="slls-p2f-hint" data-testid="home-saved">${I.info} From the saved plan (revision ${esc(h.saved.revision)}); it is checked against Fabric when you open Decide.</div>` : "";
-        box.innerHTML = agents + savedNote + nba + visual + funnel + `<div class="slls-p2f-grid"><div>${blockers}${card(I.workflow, "Progress by Purview source", legend + table(["Source", "Operations by status", "Total"], bars, "Build the plan to see progress."))}</div><div>${since}</div></div>`;
+        const assess = `<div class="slls-p2f-row" data-testid="home-assessment"><span class="slls-p2f-muted">Share a read-only assessment (writes nothing to Fabric):</span><button class="slls-p2f-btn" style="flex:none" data-assessment="html" ${busyAttr()}>${I.download}<span>Assessment report</span></button><button class="slls-p2f-link" data-assessment="json">JSON</button><button class="slls-p2f-link" data-assessment="csv">CSV</button></div>`;
+        box.innerHTML = agents + savedNote + nba + assess + visual + funnel + `<div class="slls-p2f-grid"><div>${blockers}${card(I.workflow, "Progress by Purview source", legend + table(["Source", "Operations by status", "Total"], bars, "Build the plan to see progress."))}</div><div>${since}</div></div>`;
         homeTour(h);
     }
     // The first-visit tour, except for someone arriving to answer a request: they see
@@ -2030,7 +2031,7 @@ function render({ model, el }) {
         const r = model.get("readiness") || {};
         const refresh = `<button class="slls-p2f-btn" data-readiness-refresh ${busyAttr()}>${I.refresh}<span>${r.generated_at ? "Refresh" : "Build checklist"}</span></button>`;
         if (!r.generated_at) {
-            box.innerHTML = card(I.check, "Retirement readiness", `<p class="slls-p2f-hint">Collects the known migration outcomes and the checks the customer still owns before deciding anything about Purview. It reads saved state and Fabric only.</p>` + (model.get("busy") ? K.skeleton(4) : ""), refresh);
+            box.innerHTML = card(I.check, "Retirement readiness", `<p class="slls-p2f-hint">Collects the known migration outcomes and the checks the customer still owns before deciding anything about Purview. It reads saved state and Fabric only.</p>` + (model.get("busy") ? K.skeleton(4) : ""), refresh) + closeoutCard();
             return;
         }
         const src = r.source || {};
@@ -2053,7 +2054,26 @@ function render({ model, el }) {
         const checksCard = card(I.shield, "Customer continuity checks", `<p class="slls-p2f-hint">Record what the customer has confirmed. Without evidence a check stays unknown; the tool does not test these itself.</p>` +
             table(["Check", "Status", "Evidence", "Source", "Record evidence"], checks, ""));
         box.innerHTML = banner("", I.info, esc(r.statement)) + card(I.check, "Retirement readiness checklist", facts([["Generated", r.generated_at], ["All known tasks complete", r.all_known_tasks_complete ? "yes (not a retirement verdict)" : "no"]]),
-            refresh + `<button class="slls-p2f-btn" data-readiness-download>${I.download}<span>Download</span></button>`) + sourceCard + gapsCard + workCard + checksCard;
+            refresh + `<button class="slls-p2f-btn" data-readiness-download>${I.download}<span>Download</span></button>`) + closeoutCard() + sourceCard + gapsCard + workCard + checksCard;
+    }
+    // FR-90: the closeout account, its STALE state and the 'migration complete' gate.
+    const CLOSEOUT_OUTCOMES = [["migrated", "Migrated", "good"], ["transformed", "Transformed", "good"], ["kept", "Kept in Purview", "warn"], ["unverifiable", "Unverifiable", "bad"], ["intentionally_excluded", "Intentionally excluded", ""]];
+    function closeoutCard() {
+        const c = model.get("closeout") || {};
+        const gen = `<button class="slls-p2f-btn${c.fingerprint ? "" : " primary"}" data-closeout ${busyAttr()}>${I.refresh}<span>${c.fingerprint ? "Generate again" : "Generate closeout"}</span></button>`;
+        if (!c.fingerprint) return card(I.check, "Migration closeout", `<p class="slls-p2f-hint">Accounts for every populated Purview field: migrated, kept, transformed, unverifiable or intentionally excluded. Fabric is read again; nothing is changed.</p>`, gen);
+        const n = c.counts || {};
+        const stale = c.stale ? `<div data-testid="closeout-stale">${banner("warning", I.alert, `<b>STALE</b>: ${esc((c.stale_reasons || []).join(", "))}. Generate the closeout again.`)}</div>` : "";
+        const checks = (c.checks || []).map((x) => `<tr data-closeout-check="${esc(x.key)}"><td>${esc(x.title)}</td><td>${x.ok ? pill("yes", "good") : pill("no", "bad")}</td></tr>`);
+        const acc = c.accepted ? `<p class="slls-p2f-hint">Kept fields accepted by ${esc(c.accepted.actor || "")}, ${esc(c.accepted.at || "")}.</p>` : "";
+        const canAccept = !c.stale && !c.accepted && c.fingerprint;
+        const accept = canAccept ? `<div class="slls-p2f-row"><input class="slls-p2f-input" data-closeout-note placeholder="Why the kept fields are acceptable (optional)" aria-label="Acceptance note"><button class="slls-p2f-btn primary" style="flex:none" data-closeout-accept="${esc(c.fingerprint)}" ${busyAttr()}>Accept kept fields</button></div>` : "";
+        const unread = (c.unread || []).map((m) => `<div class="slls-p2f-note warn">${esc(m)}</div>`).join("") + (c.unread_total > (c.unread || []).length ? `<p class="slls-p2f-hint">${esc(num(c.unread_total - c.unread.length))} more in the export.</p>` : "");
+        const exports = ["summary", "full", "html"].map((f) => `<button class="slls-p2f-btn" data-closeout-export="${f}" ${busyAttr()}>${I.download}<span>${f === "summary" ? "Summary CSV" : f === "full" ? "Every field CSV" : "HTML"}</span></button>`).join("");
+        return `<div data-testid="closeout-card">` + card(I.check, "Migration closeout", stale +
+            statCards(CLOSEOUT_OUTCOMES.map(([k, l]) => [l, num(n[k] || 0)]).concat([["Total fields", num(c.total || 0)]])) +
+            `<p data-testid="closeout-gate">${c.complete ? pill("Migration complete", "good") : pill("Not complete", "warn")} <span class="slls-p2f-muted">${esc(c.statement || "")}</span></p>` +
+            table(["Check", "Met"], checks, "") + acc + accept + unread, gen + exports) + `</div>`;
     }    function drawLater() { drawDecide(); drawTasks(); drawExecute(); drawHistory(); }
     const PROVENANCE = { original: ["Original", ""], superseding: ["Superseding", "warn"], undo: ["Undo", "bad"] };
     const statCards = (pairs) => `<div class="slls-p2f-cards">${pairs.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(v)}</div></div>`).join("")}</div>`;
@@ -2914,7 +2934,14 @@ function render({ model, el }) {
             setTimeout(() => URL.revokeObjectURL(a.href), 1000);
             return;
         }
-        if (event.target.closest("[data-readiness]")) { dispatch("landing_readiness"); return; }        const inputSave = event.target.closest("[data-input-save]");
+        if (event.target.closest("[data-readiness]")) { dispatch("landing_readiness"); return; }
+        if (event.target.closest("[data-closeout]")) { dispatch("closeout"); return; }
+        const closeoutAccept = event.target.closest("[data-closeout-accept]");
+        if (closeoutAccept) { const note = root.querySelector("[data-closeout-note]"); dispatch("closeout_accept", { fingerprint: closeoutAccept.dataset.closeoutAccept, note: note ? note.value : "" }); return; }
+        const closeoutExport = event.target.closest("[data-closeout-export]");
+        if (closeoutExport) { dispatch("closeout_export", { format: closeoutExport.dataset.closeoutExport }); return; }
+        const assessmentBtn = event.target.closest("[data-assessment]");
+        if (assessmentBtn) { dispatch("assessment", { format: assessmentBtn.dataset.assessment || "html" }); return; }        const inputSave = event.target.closest("[data-input-save]");
         if (inputSave) {
             const subject = inputSave.dataset.inputSave, aspect = inputSave.dataset.aspect;
             const input = root.querySelector(`[data-input="${CSS.escape(subject)}"][data-aspect="${CSS.escape(aspect)}"]`);
@@ -3075,7 +3102,7 @@ function render({ model, el }) {
     // the update that ends the step; the controls can then be unlocked here. A step
     // that is still running keeps its order: the notebook runs one action at a time.
     s.heardAt = Date.now();
-    ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "dest_view", "dest_pick", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
+    ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "closeout", "assessment", "device_code", "suggestions", "decide", "detail", "dest_view", "dest_pick", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
     s.exportParts = {};
     model.on("change:export", () => {
         const x = model.get("export") || {};
@@ -3084,7 +3111,8 @@ function render({ model, el }) {
         parts[x.index] = x.data;
         if (parts.filter((p) => p !== undefined).length !== x.total) return;
         delete s.exportParts[x.id];
-        const blob = new Blob(["\ufeff" + parts.join("")], { type: "text/csv" });
+        const ext = String(x.name || "").split(".").pop();
+        const blob = new Blob([(ext === "csv" ? "\ufeff" : "") + parts.join("")], { type: ext === "html" ? "text/html" : ext === "json" ? "application/json" : "text/csv" });
         const a = document.createElement("a");
         a.href = URL.createObjectURL(blob);
         a.download = x.name || "export.csv";
@@ -3099,7 +3127,7 @@ function render({ model, el }) {
         draw();
     });
     model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
-    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "device_code", "suggestions", "decide", "detail", "dest_view", "dest_pick", "connections", "home", "explore", "wl_card", "objects", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => scheduleDraw(name)));
+    ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "closeout", "device_code", "suggestions", "decide", "detail", "dest_view", "dest_pick", "connections", "home", "explore", "wl_card", "objects", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => scheduleDraw(name)));
     draw();
     if (model.get("auto_connect") && !connected()) {
         model.set("auto_connect", false);
@@ -3455,10 +3483,14 @@ UNLIMITED_ACTIONS = frozenset(
         "readiness",
         "continuity",
         "export",
+        "closeout",
+        "closeout_export",
+        "assessment",
     }
 )
 # Bulk review changes whose operations Undo can still reopen.
 UNDO_KEPT = 20
+CLOSEOUT_UNREAD_SHOWN = 20
 COMMENTS_SHOWN = 5
 
 
@@ -5608,6 +5640,10 @@ class MigrationController(DestinationsMixin):
             "execute_wave": self.execute_wave,
             "readiness": self.readiness,
             "continuity": self.continuity,
+            "closeout": self.closeout,
+            "closeout_accept": self.closeout_accept,
+            "closeout_export": self.closeout_export,
+            "assessment": self.assessment,
             "device_sign_in": self.device_sign_in,
             "suggestion_accept": self.suggestion_accept,
             "bulk": self.bulk,
@@ -6606,6 +6642,95 @@ class MigrationController(DestinationsMixin):
         self._publish_readiness()
         self._status("Evidence recorded with your name and the time.", "success")
 
+    # -- FR-90 closeout and FR-91 assessment ----------------------------------------
+    def _publish_closeout(self, view: Optional[Dict[str, Any]] = None) -> None:
+        """A small closeout trait: counts, gate and the first unread scopes only."""
+
+        gate = self._require_session().closeout_gate()
+        previous = getattr(self.widget, "closeout", None) or {}
+        unread = (
+            view.get("unread_scopes") if view is not None else previous.get("unread")
+        ) or []
+        self.widget.closeout = dict(
+            gate,
+            unread=[u.get("message") for u in unread[:CLOSEOUT_UNREAD_SHOWN]],
+            unread_total=len(unread),
+            fabric_check_failures=(
+                view.get("fabric_check_failures")
+                if view is not None
+                else previous.get("fabric_check_failures")
+            ),
+        )
+
+    def closeout(self, data: Dict[str, Any]) -> None:
+        view = self._require_session().closeout()
+        self._publish_closeout(view)
+        self._status(
+            f"Closeout generated: {view['total']:,} field(s) accounted for. Fabric was "
+            "read again; nothing was changed in Fabric or Purview.",
+            "success",
+        )
+
+    def closeout_accept(self, data: Dict[str, Any]) -> None:
+        self._require_session().accept_kept(
+            str(data.get("fingerprint") or ""),
+            note=(data.get("note") or "").strip() or None,
+        )
+        self._publish_closeout()
+        self._status(
+            "Your acceptance of the fields kept in Purview is recorded with your name "
+            "and the time. It is not a verdict that Purview can be retired.",
+            "success",
+        )
+
+    def closeout_export(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric import _closeout as closeout
+
+        session = self._require_session()
+        fmt = data.get("format") or "summary"
+        if fmt == "html":
+            text, ext = session.closeout_html(), "html"
+        else:
+            text, ext = session.closeout_csv(full=fmt == "full"), "csv"
+        self._publish_closeout()
+        # Named by its content, so two exports of the same closeout are one file.
+        self._send_csv(text, closeout.evidence_name(text, ext))
+        self._status(
+            "Closeout exported. It holds keys, outcomes and hashes, never values."
+        )
+
+    def assessment(self, data: Dict[str, Any]) -> None:
+        from sempy_labs.migration._purview_to_fabric import _assessment as assessment
+
+        session = self._require_session()
+        report = session.assessment()
+        fmt = data.get("format") or "html"
+        render = {
+            "html": assessment.to_html,
+            "json": assessment.to_json,
+            "csv": assessment.to_csv,
+        }[fmt if fmt in ("html", "json", "csv") else "html"]
+        self.widget.assessment = {
+            "snapshot_id": report["snapshot_id"],
+            "generated_at": report["generated_at"],
+            "reads_complete": report["reads_complete"],
+            "lower_bounds": sum(
+                1 for r in report["reconciliation"] if r["lower_bound"]
+            ),
+            "coverage": report["coverage"]["totals"],
+            "effort": {
+                k: v for k, v in report["effort"].items() if k != "operations_by_kind"
+            },
+        }
+        text = render(report)
+        name = f"purview-assessment-{str(report['snapshot_id'])[:8]}.{fmt if fmt in ('json', 'csv') else 'html'}"
+        self._send_csv(text, name)
+        self._status(
+            "Assessment downloaded. It is read-only: nothing was written to Fabric or "
+            "Purview. It covers what this account can read only.",
+            "success",
+        )
+
     def cancel(self, data: Dict[str, Any]) -> None:
         result = self._require_session().cancel()
         self.widget.execution = dict(
@@ -6659,6 +6784,8 @@ def _widget_class():
             tasks = traitlets.Dict(default_value={}).tag(sync=True)
             readiness = traitlets.Dict(default_value={}).tag(sync=True)
             readiness_md = traitlets.Unicode("").tag(sync=True)
+            closeout = traitlets.Dict(default_value={}).tag(sync=True)
+            assessment = traitlets.Dict(default_value={}).tag(sync=True)
             device_code = traitlets.Dict(default_value={}).tag(sync=True)
             suggestions = traitlets.Dict(default_value={}).tag(sync=True)
             decide = traitlets.Dict(default_value={}).tag(sync=True)
