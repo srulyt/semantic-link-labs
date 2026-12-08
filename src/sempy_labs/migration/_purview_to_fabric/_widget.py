@@ -139,6 +139,12 @@ _GLANCE_CSS = """
 .slls-p2f details.gl-why summary { cursor:pointer; color:var(--ui-text-secondary); font-size:12.5px; }
 .slls-p2f details.gl-why p { margin:8px 0 0; color:var(--ui-text-secondary); line-height:1.5; }
 .slls-p2f .gl-note { display:flex; gap:8px; align-items:flex-start; margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--ui-bg-secondary); color:var(--ui-text-secondary); font-size:12.5px; line-height:1.45; }
+.slls-p2f .gl-tpl { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:8px 14px; margin-top:12px; } .slls-p2f .gl-tpl-f { display:flex; flex-direction:column; gap:3px; font-size:12px; } .slls-p2f .gl-tpl-f .k { color:var(--ui-text-secondary); }
+.slls-p2f .gl-tpl-def, .slls-p2f .gl-tpl-ed { font-size:10.5px; padding:0 6px; border-radius:999px; background:var(--ui-bg-secondary); color:var(--ui-text-tertiary); margin-left:4px; } .slls-p2f .gl-tpl-ed { color:var(--ui-accent); background:var(--ui-accent-soft); }
+.slls-p2f .gl-tpl-tree { margin-top:12px; border:1px solid var(--ui-border); border-radius:8px; padding:8px 10px; } .slls-p2f .gl-tpl-dom { padding:6px 0; border-top:1px solid var(--ui-border); font-size:12.5px; } .slls-p2f .gl-tpl-dom:first-of-type { border-top:none; }
+.slls-p2f .gl-tpl-ws { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin:4px 0 0 22px; font-size:12px; } .slls-p2f .gl-tpl-ws svg, .slls-p2f .gl-tpl-lh svg { width:13px; height:13px; } .slls-p2f .gl-tpl-ws.gov { color:var(--ui-text-secondary); } .slls-p2f .gl-tpl-lh { display:inline-flex; align-items:center; gap:3px; }
+.slls-p2f .gl-tpl-left { margin-top:8px; font-size:12px; }
+.slls-p2f .gl-tpl-card { margin-bottom:12px; padding:10px 14px; } .slls-p2f .gl-tpl-bar { display:flex; align-items:center; gap:12px; } .slls-p2f .gl-tpl-bar .k { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; } .slls-p2f .gl-tpl-bar .k svg { width:15px; height:15px; } .slls-p2f .gl-tpl-bar .s { flex:1; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .slls-p2f .gl-signals { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:10px; font-size:12px; } .slls-p2f .gl-signals .k { color:var(--ui-text-secondary); margin-right:2px; }
 .slls-p2f .gl-sig { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; background:var(--ui-bg-secondary); color:var(--ui-text-secondary); } .slls-p2f .gl-sig svg { width:11px; height:11px; }
 .slls-p2f .gl-note svg { width:15px; height:15px; color:var(--ui-accent); flex:none; margin-top:1px; } .slls-p2f .gl-note b { color:var(--ui-text); }
@@ -1521,7 +1527,7 @@ function render({ model, el }) {
                 html += `<div role="group" aria-label="${esc(name)}" data-testid="${tier === "mine" ? "wl-assigned-tier" : `wl-tier-${esc(tier)}`}"><div class="slls-p2f-wl-stage gl-rhead"><span class="gl-dot t-${esc(tier)}"></span><span>${esc(name)}</span>${note ? `<span class="note">\u00b7 ${esc(note)}</span>` : ""}</div>`;
             }
             const f = r.from || {}, to = r.to || {};
-            const n = r.type === "review" ? "Review" : r.done ? "\u2713" : r.type === "defer" || r.type === "curate" ? "Defer" : num(r.count);
+            const n = r.type === "review" ? "Review" : r.done ? "\u2713" : r.type === "template" ? (r.done ? "\u2713" : "Set") : r.type === "defer" || r.type === "curate" ? "Defer" : num(r.count);
             html += `<button class="slls-p2f-wl-row gl-rrow ${r.done ? "done" : ""}" data-wl-pick="${esc(r.id)}" data-i="${i}" aria-current="${i === at}" ${i === at ? "" : 'tabindex="-1"'} title="${esc(r.label)}"${r.title && r.type === "group" && !String(r.label).endsWith(r.title) ? ` data-object="${esc(r.title)}"` : ""}><span class="t">${esc(r.title || r.label)}${r.request && !r.request.mine ? `<span class="gl-ava sm" title="Waiting on ${esc(r.request.to)}" data-testid="wl-waiting-chip">${esc(r.request.initials)}</span>` : ""}</span><span class="n">${esc(n)}</span><span class="m">${K.mini(gi(f.i), f.name, gi(to.i), to.short || to.name, ARROW)}</span></button>`;
         });
         const more = (w.rows_total || rows.length) > rows.length ? `<div class="slls-p2f-muted" style="padding:8px">The first ${esc(num(rows.length))} of ${esc(num(w.rows_total))} decisions are listed; the rest are in All items.</div>` : "";
@@ -1586,7 +1592,7 @@ function render({ model, el }) {
     }
     function whereBlock(r) {
         const parts = crumbParts(r.where);
-        if (r.type === "defer" || r.type === "curate" || r.where_is === "none") return "";
+        if (r.type === "defer" || r.type === "curate" || r.type === "template" || r.where_is === "none") return "";
         if (!parts.length) return `<div class="gl-where">${K.crumb([], r.type === "group" && r.lands ? `${r.lands.label}: place not chosen yet` : "Place not chosen yet")}</div>`;
         const head = r.where_is === "recommended" ? "Recommended place" : "Lands in";
         return `<div class="gl-where"><div class="gl-where-k">${esc(head)}</div>${K.crumb(parts)}</div>`;
@@ -1621,7 +1627,7 @@ function render({ model, el }) {
     const whyHtml = (r, text) => text ? `<details class="gl-why" data-testid="wl-why"><summary>Why this is ${esc((TIER_TEXT[r.conf || r.tier] || "").replace(" confidence", "") || "the suggestion")}${r.conf && r.conf !== "guided" ? " confidence" : ""}</summary><p>${esc(text)}</p></details>` : "";
     function wlHeading(r) {
         if (r.type === "dest") return `Where it lands: ${r.title || r.label}`;
-        if (r.type === "defer" || r.type === "curate") return r.title;
+        if (r.type === "defer" || r.type === "curate" || r.type === "template") return r.title;
         if (r.type === "review") return `Review: ${r.title}`;
         if (r.guided) return `Land by hand: ${r.title || r.label}`;
         if ((r.decisions || []).some((d) => d.aspect === "connection")) return `Connection for ${r.title || r.label}`;
@@ -1641,7 +1647,7 @@ function render({ model, el }) {
         const note = !apply ? `<div class="gl-note">${gi("sparkles")}<span>${esc(hint)}</span></div>` : "";
         return wlMapping(r) + itemsHtml(r) + note + confirm
             + `<div class="slls-p2f-wl-actions">${btn}<button class="slls-p2f-btn ${apply ? "" : "primary"}" data-dest-choose="${esc(r.gid)}" data-label="${esc(r.label)}" data-family="${esc(r.family)}" data-wl-keep>${has || r.entry ? "Change\u2026" : "Choose\u2026"}</button><button class="slls-p2f-btn gl-ghost" data-wl-later>Decide later</button>${askBtn(r)}</div>`
-            + whyHtml(r, [reason, apply ? "" : hint].filter(Boolean).join(". "));
+            + whyHtml(r, [reason, apply ? "" : hint, r.grouping].filter(Boolean).join(". "));
     }
     // A request about something already decided or applied.
     function wlReviewCard(r) {
@@ -1650,6 +1656,48 @@ function render({ model, el }) {
             : r.op_id ? `<button class="slls-p2f-btn" data-detail="${esc(r.op_id)}">Open its details</button>` : "";
         return `<div class="gl-note" data-testid="wl-review">${G.check}<span>Already decided${a.value_label ? `: <b>${esc(a.value_label)}</b>` : ""}. ${a.mine ? "Confirm it, or change it; either answers the request." : "Nothing is decided again unless it is changed."}</span></div>
             <div class="slls-p2f-wl-actions">${change}<button class="slls-p2f-btn gl-ghost" data-wl-skip>Later</button></div>`;
+    }
+    // The target architecture (FR-86): editable rules with defaults, and the tree they produce.
+    const TPL_RULE = { domain: "Fabric domain", subdomain: "subdomain", tag: "tag", folder: "folder", promote: "promoted domain", defer: "kept", left_out: "left out", none: "" };
+    function wlTemplateCard(r) {
+        const t = r.template || {};
+        const field = (f) => {
+            const mark = f.is_default ? '<span class="gl-tpl-def">default</span>' : '<span class="gl-tpl-ed">edited</span>';
+            const v = f.value;
+            const input = f.kind === "choice" ? `<select class="slls-p2f-input" data-tpl="${esc(f.key)}" aria-label="${esc(f.label)}">${f.choices.map((c) => option(c, label(c), v)).join("")}</select>`
+                : f.kind === "bool" ? `<input type="checkbox" data-tpl="${esc(f.key)}" aria-label="${esc(f.label)}" ${v ? "checked" : ""}>`
+                : `<input class="slls-p2f-input" data-tpl="${esc(f.key)}" data-kind="${esc(f.kind)}" aria-label="${esc(f.label)}" value="${esc(Array.isArray(v) ? v.join(", ") : v)}">`;
+            return `<label class="gl-tpl-f"><span class="k">${esc(f.label)} ${mark}</span>${input}</label>`;
+        };
+        const p = r.preview || {};
+        const doms = (p.domains || []).map((d) => `<div class="gl-tpl-dom" data-testid="tpl-domain">${K.ico(gi("fabric_domain"), "fab", "sm")}<b>${esc(d.name)}</b>${d.rule && TPL_RULE[d.rule] ? ` <span class="gl-pill o-go">${esc(TPL_RULE[d.rule])}</span>` : ""}${d.planned ? ' <span class="gl-pill t-medium">planned</span>' : ""}
+            ${d.governance ? `<div class="gl-tpl-ws gov" data-testid="tpl-gov">${gi("workspace")}<span>${esc(d.governance)}</span><span class="slls-p2f-muted">\u00b7 intended home of ${esc((t.governance_home || []).join(", "))}: kept, nothing written (coming later)</span></div>` : ""}
+            ${(d.workspaces || []).map((w) => `<div class="gl-tpl-ws">${gi("workspace")}<span>${esc(w.name)}</span>${w.planned ? ' <span class="gl-pill t-medium">planned</span>' : ""}${(w.lakehouses || []).map((l) => ` <span class="gl-tpl-lh">${gi("lakehouse")}${esc(l.name)}${l.planned ? " (planned)" : ""}</span>`).join("")}<span class="slls-p2f-muted"> \u00b7 ${esc((w.sources || []).join(", "))}${w.sources_total > (w.sources || []).length ? ` and ${esc(num(w.sources_total - w.sources.length))} more` : ""}</span></div>`).join("")}</div>`).join("");
+        const pager = (p.domains_total || 0) > (p.page || 25) ? `<div class="gl-colpager"><button class="slls-p2f-btn" data-tpl-page="${(p.offset || 0) - (p.page || 25)}" ${(p.offset || 0) ? "" : "disabled"}>Previous</button><span class="slls-p2f-muted">${esc(num((p.offset || 0) + 1))}\u2013${esc(num(Math.min(p.domains_total, (p.offset || 0) + (p.page || 25))))} of ${esc(num(p.domains_total))} domains</span><button class="slls-p2f-btn" data-tpl-page="${(p.offset || 0) + (p.page || 25)}" ${(p.offset || 0) + (p.page || 25) < p.domains_total ? "" : "disabled"}>Next</button></div>` : "";
+        const left = (p.left_out || []).length ? `<div class="gl-tpl-left" data-testid="tpl-left-out"><b>Left out (${esc(num(p.left_out_total))}):</b> ${(p.left_out || []).map((x) => `${esc(x.name)} <span class="slls-p2f-muted">(${esc(x.reason)})</span>`).join(" \u00b7 ")}</div>` : "";
+        const note = `<div class="gl-note">${gi("sparkles")}<span><b>These rules drive the recommendations below.</b> Each one is only a recommendation and states the rule behind it; nothing is applied until you accept it, and editing the rules applies nothing either.${t.edited_by ? ` Last edited by ${esc(t.edited_by)}.` : ""}</span></div>`;
+        const actions = `<div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-tpl-save data-testid="tpl-save" ${busyAttr()}>${G.check}<span>${r.done ? "Save the rules" : "Use these rules"}</span></button><button class="slls-p2f-btn" data-tpl-reset ${busyAttr()}>Reset to defaults</button></div>`;
+        return note + `<div class="gl-tpl" data-testid="tpl-form">${(t.fields || []).map(field).join("")}</div>${actions}<div class="gl-tpl-tree" data-testid="tpl-preview"><div class="gl-colh"><span>Resulting tree</span><span class="n">${esc(num(p.domains_total || 0))} domains \u00b7 ${esc(num(p.planned_creates || 0))} planned creates</span></div>${doms || '<div class="slls-p2f-muted gl-pad">No domains yet.</div>'}${pager}${left}</div>`;
+    }
+    // The target architecture, first above the Worklist: a one-line summary that opens.
+    function templateBar(r) {
+        if (!r) return "";
+        const v = {};
+        ((r.template || {}).fields || []).forEach((f) => { v[f.key] = f.value; });
+        const edited = ((r.template || {}).fields || []).filter((f) => !f.is_default).length;
+        const summary = `Level 1 \u2192 ${esc(TPL_RULE[v.level1] || v.level1)} \u00b7 level 2 \u2192 ${esc(TPL_RULE[v.level2] || v.level2)} \u00b7 level 3+ \u2192 ${esc(TPL_RULE[v.level3] || v.level3)} \u00b7 data in ${esc(v.functional_workspace)} \u00b7 governance in ${esc(v.governance_workspace)} \u00b7 ${esc(v.lakehouse)}`;
+        const head = `<div class="gl-tpl-bar"><span class="k">${gi("fabric_domain")}<b>Target architecture</b>${r.done ? (edited ? ` <span class="gl-tpl-ed">${esc(num(edited))} edited</span>` : ' <span class="gl-tpl-def">defaults</span>') : ' <span class="gl-pill t-medium">review first</span>'}</span><span class="s slls-p2f-muted">${summary}</span><button class="slls-p2f-btn" data-tpl-open aria-expanded="${!!s.tplOpen}" data-testid="tpl-open">${s.tplOpen ? "Close" : r.done ? "Edit rules" : "Review the rules"}</button></div>`;
+        return `<div class="slls-p2f-card gl-tpl-card" data-testid="tpl-card">${head}${s.tplOpen ? `<h2>${esc(r.title)}</h2>` + wlTemplateCard(r) : ""}</div>`;
+    }
+    function templateValue() {
+        const value = {};
+        root.querySelectorAll("[data-tpl]").forEach((el) => {
+            const key = el.dataset.tpl;
+            if (el.type === "checkbox") value[key] = el.checked;
+            else if (el.dataset.kind === "list") value[key] = el.value.split(",").map((x) => x.trim()).filter(Boolean);
+            else value[key] = el.value;
+        });
+        return value;
     }
     // Scope by curation (FR-89): what nobody owns, curates or uses is deferred.
     function wlCurateCard(r) {
@@ -1672,7 +1720,7 @@ function render({ model, el }) {
         const lower = r.label.toLowerCase();
         const code = CUR_CODE[r.kind];
         const onAssets = r.assets ? `<button class="slls-p2f-btn" data-obj-curation="${esc(code)}">See them on assets</button>` : "";
-        const note = `<div class="gl-note" data-testid="wl-defer-note">${gi("sparkles")}<span><b>Recommended: keep for later \u2014 ${esc(r.missing.replace(/^Fabric/, "Fabric"))}.</b> They are kept with their Purview IDs and configuration, ready to migrate later. Each asset shows its ${esc(lower)} in its details.</span></div>`;
+        const note = `<div class="gl-note" data-testid="wl-defer-note">${gi("sparkles")}<span><b>Recommended: keep for later \u2014 ${esc(r.missing.replace(/^Fabric/, "Fabric"))}.</b> They are kept with their Purview IDs and configuration, ready to migrate later. Each asset shows its ${esc(lower)} in its details.${r.home ? ` <span data-testid="wl-defer-home">${esc(r.home)}</span>` : ""}</span></div>`;
         const action = r.done
             ? `<div class="gl-doneband" data-testid="wl-deferred-band">${gi("later")}<span>Deferred \u2014 coming later. Nothing is written to Fabric.</span><span class="sp"></span><button class="slls-p2f-link" data-wl-defer-undo="${esc(r.kind)}" ${busyAttr()}>Undo</button></div><div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-wl-next>Next decision</button>${onAssets}${askBtn(r)}</div>`
             : `<div class="slls-p2f-wl-actions"><button class="slls-p2f-btn primary" data-wl-defer="${esc(r.kind)}" data-testid="wl-defer" ${busyAttr()}>${gi("later")}<span>Defer ${esc(num(r.concepts_total))} ${esc(lower)}</span></button>${onAssets}<button class="slls-p2f-btn gl-ghost" data-wl-skip>Decide later</button>${askBtn(r)}</div>`;
@@ -1742,14 +1790,14 @@ function render({ model, el }) {
         const { rows, at, row } = wlCurrent();
         const w = wlData();
         if (!row) {
-            return `<div class="slls-p2f-card" data-testid="wl-empty">${K.empty("check", "No decisions waiting", w.items ? "Every item has the decisions it needs. Review and approve is next." : "Build a plan to see the decisions it needs.")}</div>`;
+            return templateBar(w.template) + `<div class="slls-p2f-card" data-testid="wl-empty">${K.empty("check", "No decisions waiting", w.items ? "Every item has the decisions it needs. Review and approve is next." : "Build a plan to see the decisions it needs.")}</div>`;
         }
         const confirm = s.confirm ? banner("", I.alert, `${esc(s.confirm.text)} <button class="slls-p2f-btn primary" data-confirm ${busyAttr()}>Confirm</button> <button class="slls-p2f-btn" data-confirm-cancel>Cancel</button>`) : "";
         const tierName = ((w.tiers || []).find((x) => x[0] === row.tier) || [0, TIER_TEXT[row.tier] || ""])[1];
         const eyebrow = `<div class="slls-p2f-wl-eyebrow gl-eyebrow"><span class="gl-dot t-${esc(row.tier)}"></span><span>${esc(tierName)} \u00b7 decision ${esc(num(at + 1))} of ${esc(num(w.rows_total || rows.length))}${s.wlSkip && s.wlSkip[row.id] ? " \u00b7 postponed" : ""}</span>${row.done ? '<span class="gl-pill o-later">Deferred</span>' : tierPill(row.conf)}</div>`;
-        const body = row.type === "dest" ? wlDestCard(row) : row.type === "defer" ? wlDeferCard(row) : row.type === "curate" ? wlCurateCard(row) : row.type === "review" ? wlReviewCard(row) : wlGroupCard(row);
+        const body = row.type === "dest" ? wlDestCard(row) : row.type === "defer" ? wlDeferCard(row) : row.type === "curate" ? wlCurateCard(row) : row.type === "template" ? wlTemplateCard(row) : row.type === "review" ? wlReviewCard(row) : wlGroupCard(row);
         const side = s.side ? (detailHtml() || `<aside class="slls-p2f-detail slls-p2f-detail-empty" aria-label="Operation details">${K.empty("inbox", "Details", "Open an item to see its details, its curation, comments and agent suggestions here.")}</aside>`) : "";
-        return `<div class="slls-p2f-wl gl-wl ${side ? "with-side" : ""}">${wlRail(rows, at)}<div class="slls-p2f-card slls-p2f-wl-card gl-card" data-testid="wl-card">${confirm}${eyebrow}<h2>${esc(wlHeading(row))}</h2>${askBandHtml(row)}${body}${askFormHtml(row)}</div>${side}</div>${pickerHtml()}`;
+        return templateBar(w.template) + `<div class="slls-p2f-wl gl-wl ${side ? "with-side" : ""}">${wlRail(rows, at)}<div class="slls-p2f-card slls-p2f-wl-card gl-card" data-testid="wl-card">${confirm}${eyebrow}<h2>${esc(wlHeading(row))}</h2>${askBandHtml(row)}${body}${askFormHtml(row)}</div>${side}</div>${pickerHtml()}`;
     }
     // ---------------------------------------------------------------- Objects and concepts (All items, Explore)
     const objView = () => model.get("objects") || {};
@@ -2610,7 +2658,12 @@ function render({ model, el }) {
             }
             return;
         }
-        if (event.target.matches("[data-pick-scrim]")) { s.pickGid = null; s.createForm = null; drawDecide(); return; }        const curate = event.target.closest("[data-wl-curate]");
+        if (event.target.matches("[data-pick-scrim]")) { s.pickGid = null; s.createForm = null; drawDecide(); return; }        if (event.target.closest("[data-tpl-open]")) { s.tplOpen = !s.tplOpen; drawDecide(); return; }
+        if (event.target.closest("[data-tpl-save]")) { dispatch("template_set", { value: templateValue() }); s.tplOpen = false; return; }
+        if (event.target.closest("[data-tpl-reset]")) { dispatch("template_set", { reset: true }); return; }
+        const tplPage = event.target.closest("[data-tpl-page]");
+        if (tplPage) { dispatch("template_page", { offset: Number(tplPage.dataset.tplPage) || 0 }); return; }
+        const curate = event.target.closest("[data-wl-curate]");
         if (curate) {
             const cur = wlCurrent().row || {};
             dispatch("curation_defer", { gid: curate.dataset.wlCurate, digest: curate.dataset.digest, confirm: s.wlConfirm === cur.id, undo_key: `u${Date.now().toString(36)}${++undoSeq}` });
@@ -5628,6 +5681,8 @@ class MigrationController(DestinationsMixin):
             "dest_accept": self.dest_accept,
             "concept_defer": self.concept_defer,
             "curation_defer": self.curation_defer,
+            "template_set": self.template_set,
+            "template_page": self.template_page,
             "curation_undo": self.curation_undo,
             "ask": self.ask,
             "ask_answer": self.ask_answer,

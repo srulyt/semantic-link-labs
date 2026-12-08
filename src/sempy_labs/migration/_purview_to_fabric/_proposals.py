@@ -45,6 +45,7 @@ INTENTS = (
     "review",
     "rule",
     "destination",
+    "template",
 )
 REVIEW_STATUSES = ("deferred", "excluded", "acknowledged")
 MAX_TEXT = 4000
@@ -301,6 +302,24 @@ def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
             aspect=dest.ASPECT,
             value=value,
             current=dest.summarize(current) if current else None,
+        )
+        return result
+
+    if intent == "template":
+        # AC-56.10: a change of the target architecture template (FR-86), only as
+        # the fields it names; validated like any intent.
+        from sempy_labs.migration._purview_to_fabric import _template as template
+
+        problem = template.validate(value)
+        if problem:
+            raise _Invalid(problem)
+        current = template.Template.of(ctx.decisions)
+        result.update(
+            source_key=template.SUBJECT,
+            subject=template.SUBJECT,
+            aspect=template.ASPECT,
+            value=dict(current.recorded, **value),
+            current=current.recorded or None,
         )
         return result
 

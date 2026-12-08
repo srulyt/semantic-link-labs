@@ -1,0 +1,28 @@
+// The target architecture (FR-86): first in the Worklist, defaults marked, a tree preview.
+const live = require("./live.js");
+(async () => {
+  const t = await live();
+  const { $, $$, click, errors } = t;
+  const doc = t.dom.window.document;
+  const results = [];
+  const out = (ok, what) => { results.push(ok); console.log((ok ? "OK   " : "BUG  ") + what); };
+  const text = (s) => (($(s) || {}).textContent || "");
+  [...doc.querySelectorAll("button")].filter((b) => /Skip tour/.test(b.textContent)).forEach((b) => b.click());
+  await click($('[data-tab="decide"]'));
+  await click($('[data-dtab="worklist"]'));
+  const bar = $('[data-testid="tpl-card"]');
+  const wl = $(".gl-wl");
+  out(!!bar && !!wl && (bar.compareDocumentPosition(wl) & 4) && /review first/.test(bar.textContent), "the target architecture comes first, above the decisions: " + (bar ? bar.textContent.trim().slice(0, 90) : ""));
+  out(/Level 1 \u2192 Fabric domain/.test(text('[data-testid="tpl-card"]')), "its rules read in one line");
+  await click($('[data-testid="tpl-open"]'));
+  out(!!$('[data-testid="tpl-form"]') && $$('[data-testid="tpl-form"] .gl-tpl-def').length >= 8, "its rules are an input, with the defaults marked");
+  out(/ws-gov-sales/.test(text('[data-testid="tpl-preview"]')) && /nothing written/.test(text('[data-testid="tpl-preview"]')), "the preview shows the governance workspace as the intended home, nothing written");
+  out(/Sales/.test(text('[data-testid="tpl-preview"]')) && /lh_sales/.test(text('[data-testid="tpl-preview"]')), "and where the data lands");
+  const level3 = $('[data-tpl="level3"]');
+  level3.value = "folder";
+  await click($('[data-testid="tpl-save"]'));
+  const sent = t.sent.filter((m) => m.action === "template_set").pop() || {};
+  out((sent.value || {}).level3 === "folder" && Array.isArray((sent.value || {}).stage_tokens), "saving sends the edited rules: " + JSON.stringify(sent.value || {}).slice(0, 80));
+  console.log(errors.length ? "ERRORS:\n" + errors.join("\n") : "no errors");
+  t.close(); process.exit(results.every(Boolean) && !errors.length ? 0 : 1);
+})().catch((e) => { console.log("HARNESS", e.stack); process.exit(1); });

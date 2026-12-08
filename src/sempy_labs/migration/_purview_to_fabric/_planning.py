@@ -190,6 +190,16 @@ def _block(op: Dict[str, Any], status: str, reason: str) -> None:
     op["blockers"].append(reason)
 
 
+def _has_certifiers(payload: Dict[str, Any]) -> bool:
+    """Whether a governance domain names its own stewards or experts (certifiers)."""
+
+    contacts = payload.get("contacts") or {}
+    return isinstance(contacts, dict) and any(
+        str(role).casefold() in ("steward", "stewards", "expert", "experts") and entries
+        for role, entries in contacts.items()
+    )
+
+
 def _tag_key(name: str) -> str:
     return re.sub(r"[\s_\-]+", "", str(name).casefold())
 
@@ -574,6 +584,9 @@ class Planner:
             ).append(domain)
         ops: Dict[str, Dict[str, Any]] = {}
         seen_names: Dict[Tuple[str, str], str] = {}
+        from sempy_labs.migration._purview_to_fabric._template import Template
+
+        template = Template.of(self.decisions)
         for obj in sorted(sources, key=lambda o: (depth(o), o.get("name") or "")):
             payload = obj.get("payload") or {}
             op_id = f"domain|{obj['object_key']}"
@@ -605,6 +618,8 @@ class Planner:
             self._apply_edits(op)
             ops[obj["source_id"]] = op
             self.ops.append(op)
+            if self._template_leaves_out(op, obj, template):
+                continue
             if error is not None:
                 _block(
                     op,
@@ -663,7 +678,16 @@ class Planner:
                 )
             hierarchy = self.decisions.get(op_id, "hierarchy")
             if level > 2:
+                rule, why = template.domain_rule(level, _has_certifiers(payload))
                 op["choices"] = [
+                    {
+                        "value": "tag",
+                        "label": f"Represent it as the Fabric tag '{name}'",
+                    },
+                    {
+                        "value": "promote",
+                        "label": "Promote it to a top-level domain",
+                    },
                     {
                         "value": "flatten",
                         "label": "Create under the top-level ancestor",
@@ -672,19 +696,37 @@ class Planner:
                 ]
                 op["choice"] = hierarchy
                 op["choice_aspect"] = "hierarchy"
+                recommended = {"folder": "defer"}.get(rule, rule)
+                op["recommendation"] = {
+                    "value": recommended,
+                    "label": next(
+                        c["label"] for c in op["choices"] if c["value"] == recommended
+                    ),
+                    "confidence": "high",
+                    "reason": why
+                    + (
+                        "; a folder is made by hand in the domain's workspace"
+                        if rule == "folder"
+                        else ""
+                    ),
+                }
                 if hierarchy == "defer":
                     _block(op, DEFERRED, "Deferred by decision.")
-                elif hierarchy != "flatten":
+                elif hierarchy == "tag":
+                    # AC-86.2: an accepted level-3 tag; the tag follows FR-49.
+                    _block(op, DEFERRED, f"Represented as the Fabric tag '{name}'.")
+                    self._tag_definition(name)
+                elif hierarchy not in ("flatten", "promote"):
                     _block(
                         op,
                         NEEDS_DECISION,
                         f"Purview hierarchy depth {level} exceeds Fabric's domain + subdomain; "
-                        "choose to flatten or defer.",
+                        "choose a tag, promotion, flattening or deferral.",
                     )
                 ancestor = obj
                 while (ancestor.get("payload") or {}).get("parentId") in by_id:
                     ancestor = by_id[(ancestor.get("payload") or {}).get("parentId")]
-                parent_obj = ancestor
+                parent_obj = None if hierarchy == "promote" else ancestor
             if parent_obj is not None and parent_obj is not obj:
                 parent_op = ops.get(parent_obj["source_id"])
                 if parent_op is not None:
@@ -715,6 +757,38 @@ class Planner:
                 )
             seen_names[scope_key] = op_id
         return ops
+
+    def _template_leaves_out(self, op, obj, template) -> bool:
+        """A draft or test domain: recommended to be left out (AC-86.2), applied only
+        by the person's decision. True when it is left out."""
+
+        why = template.left_out(obj)
+        if not why:
+            return False
+        choice = self.decisions.get(op["op_id"], "template_rule")
+        op["choices"] = [
+            {"value": "leave_out", "label": "Leave it out (draft or test domain)"},
+            {"value": "migrate", "label": "Migrate it"},
+        ]
+        op["choice"], op["choice_aspect"] = choice, "template_rule"
+        op["recommendation"] = {
+            "value": "leave_out",
+            "label": "Leave it out (draft or test domain)",
+            "confidence": "high",
+            "reason": f"Template: draft and test domains are not migrated ({why}).",
+        }
+        if choice == "migrate":
+            return False
+        if choice == "leave_out":
+            _block(op, DEFERRED, f"Left out by the target architecture: {why}.")
+        else:
+            _block(
+                op,
+                NEEDS_DECISION,
+                f"The target architecture leaves draft and test domains out ({why}); "
+                "leave it out or migrate it.",
+            )
+        return True
 
     @staticmethod
     def _reuse_hierarchy_warning(chosen, parent_obj, ops, fabric_domains):

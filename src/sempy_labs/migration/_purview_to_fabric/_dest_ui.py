@@ -205,6 +205,7 @@ class DestinationsMixin(GlanceMixin):
         rec = destinations.recommend(
             hints, directory["domains"], directory["workspaces"], ignore=ignore
         )
+        self._apply_template(g, hints, rec, directory)
         if g["family"] == "shortcut" and rec.get("workspace"):
             lakehouses = self._dest_lakehouses(rec["workspace"]["id"])
             rec["lakehouse"] = next(
@@ -224,6 +225,67 @@ class DestinationsMixin(GlanceMixin):
             rec["confidence"] = rec["workspace"]["confidence"]
         return rec
 
+    def _template(self):
+        from sempy_labs.migration._purview_to_fabric._template import Template
+
+        ctx = getattr(self, "_ctx", None)
+        return Template.of(ctx.decisions) if ctx is not None else Template()
+
+    def _apply_template(self, g, hints, rec, directory) -> None:
+        """Derive the workspace from the target architecture (AC-86.3, AC-87.1): the
+        domain's functional workspace (a stage workspace for Dev and Test collections),
+        an existing one first; name matching remains the fallback when no domain is
+        known. Each recommendation states the template rule that produced it."""
+
+        template = self._template()
+        domain = rec.get("domain")
+        collection = hints[0] if hints else (g.get("label") or "")
+        if not domain or domain.get("confidence") == destinations.LOW:
+            if rec.get("workspace"):
+                rec["workspace"]["reason"] = (
+                    "No template rule applies (no domain matches); by name: "
+                    + rec["workspace"]["reason"]
+                )
+            rec["rule"] = "name matching (no template rule)"
+            return
+        stage = template.stage_of(collection)
+        wanted = template.functional_workspace(domain["name"], stage)
+        existing = next(
+            (
+                w
+                for w in directory["workspaces"]
+                if str(w.get("name") or "").casefold() == wanted.casefold()
+            ),
+            None,
+        )
+        rule = (
+            f"Template: Dev and Test collections land in the stage workspace '{wanted}'"
+            if stage
+            else f"Template: data lands in the functional workspace of the domain "
+            f"'{domain['name']}'"
+        )
+        rec["rule"] = rule
+        current = rec.get("workspace")
+        if existing is not None:
+            rec["workspace"] = {
+                "id": existing["id"],
+                "name": existing["name"],
+                "score": 1.0,
+                "confidence": destinations.HIGH,
+                "reason": f"{rule} ('{existing['name']}' exists)",
+            }
+            if not destinations.writable(existing):
+                rec["workspace"]["view_only"] = True
+                rec["workspace"]["reason"] += f"; {destinations.VIEW_ONLY_NOTE.lower()}"
+        elif current and not stage and current.get("confidence") != destinations.LOW:
+            # An existing workspace of the domain that matches by name is its
+            # functional workspace.
+            current["reason"] = f"{rule}: {current['reason']}"
+        else:
+            rec["workspace"] = None
+            rec["_new_name"] = wanted
+            rec["_new_reason"] = rule
+
     @staticmethod
     def _plan_new_parts(
         g: Dict[str, Any],
@@ -240,6 +302,8 @@ class DestinationsMixin(GlanceMixin):
         plan is approved."""
 
         collection = hints[0] if hints else (g.get("label") or "landing")
+        new_name = rec.pop("_new_name", None)
+        new_reason = rec.pop("_new_reason", None)
         if rec.get("workspace") is None:
             capacity = next((c for c in directory["capacities"] if c.get("id")), None)
             if capacity is None:
@@ -248,12 +312,14 @@ class DestinationsMixin(GlanceMixin):
             conf = destinations.MEDIUM if domain else destinations.LOW
             cap_name = capacity.get("displayName") or capacity["id"]
             new = {
-                "name": collection,
+                "name": new_name or collection,
                 "capacity_id": capacity["id"],
                 "capacity_name": capacity.get("displayName") or "",
             }
             reason = (
-                f"Nothing in Fabric resembles it; plan a new workspace on '{cap_name}'"
+                f"{new_reason}: plan it on '{cap_name}'"
+                if new_reason
+                else f"Nothing in Fabric resembles it; plan a new workspace on '{cap_name}'"
             )
             if domain:
                 new["domain_id"] = domain["id"]
@@ -261,7 +327,7 @@ class DestinationsMixin(GlanceMixin):
                 reason += f" in the domain '{domain['name']}'"
             rec["workspace"] = {
                 "id": None,
-                "name": collection,
+                "name": new["name"],
                 "new": new,
                 "confidence": conf,
                 "reason": reason,
@@ -337,6 +403,10 @@ class DestinationsMixin(GlanceMixin):
                     {"name": a["name"], "items": a["items"]} for a in g["accounts"][:8]
                 ],
                 "accounts_total": len(g["accounts"]),
+                # AC-87.3: why these items are one group, and how to regroup.
+                "grouping": "Grouped by collection: Purview collections decide who "
+                "sees this metadata (metadata visibility); scan owners are not read. "
+                "Give an account its own place with Override.",
             }
             self._describe_dest_row(row, g, index)
             members[row["id"]] = g.get("_members") or []
@@ -368,6 +438,8 @@ class DestinationsMixin(GlanceMixin):
         curation = self._curation_rows(index, by_gid, members)
         rows.extend(curation["rows"])
         glance.order_rows(rows)
+        # The target architecture comes first, above the decisions it drives.
+        template_row = self._template_row(rows, groups)
         asks = self._wl_asks(rows, members)
         self._attach_items(rows[:WORKLIST_CAP], members)
         keys = set().union(*(k for _, k in keysets)) if keysets else set()
@@ -399,7 +471,110 @@ class DestinationsMixin(GlanceMixin):
             "rows_total": len(rows),
             "asks": asks,
             "curation": curation["summary"],
+            "template": template_row,
         }
+
+    _template_offset = 0
+
+    def _template_row(
+        self, rows: List[Dict[str, Any]], groups: List[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """The target architecture, first in the Worklist: its fields (defaults
+        marked) and the tree it produces, bounded and paged (AC-86.1, AC-86.4)."""
+
+        from sempy_labs.migration._purview_to_fabric import _template as template
+
+        if self._ctx is None:
+            return None
+        current = template.Template.of(self._ctx.decisions)
+        recorded = self._ctx.decisions.record(template.SUBJECT, template.ASPECT)
+        domains = template.domain_entries(list(self._ctx.ops.values()))
+        recs = {r["gid"]: r.get("rec") for r in rows if r.get("type") == "dest"}
+        tree_groups = []
+        for g in groups:
+            value = g.get("entry")
+            if value:
+                tree_groups.append(
+                    {
+                        "label": g["label"],
+                        "domain": value.get("domain"),
+                        "workspace": value.get("workspace"),
+                        "workspace_new": value.get("workspace_new"),
+                        "lakehouse": value.get("lakehouse"),
+                        "lakehouse_new": value.get("lakehouse_new"),
+                    }
+                )
+                continue
+            rec = recs.get(g["gid"]) or {}
+            ws, lh = rec.get("workspace") or {}, rec.get("lakehouse") or {}
+            tree_groups.append(
+                {
+                    "label": g["label"],
+                    "domain": (rec.get("domain") or {}).get("name"),
+                    "workspace": ws.get("name"),
+                    "workspace_new": ws.get("new"),
+                    "lakehouse": lh.get("name"),
+                    "lakehouse_new": lh.get("new"),
+                }
+            )
+        return {
+            "id": "template",
+            "type": "template",
+            "tier": "high",
+            "conf": None,
+            "stage": "Target architecture",
+            "label": "Target architecture",
+            "title": "Target architecture: how Purview lands in Fabric",
+            "count": 0,
+            "done": recorded is not None,
+            "template": current.view(),
+            "preview": template.preview(
+                current, domains, tree_groups, offset=self._template_offset
+            ),
+            "from": {
+                "i": "purview_domain",
+                "type": "Purview estate",
+                "name": f"{len(domains):,} governance domains, {len(groups):,} source groups",
+                "sub": "",
+            },
+            "to": {
+                "i": "fabric_domain",
+                "type": "Fabric",
+                "name": "Domains, workspaces, lakehouses",
+                "sub": "recommendations only; nothing is applied",
+                "tone": "fab",
+            },
+            "where": [],
+        }
+
+    def template_set(self, data: Dict[str, Any]) -> None:
+        """Record the target architecture (a person's decision; AC-86.1, AC-86.5):
+        recommendations are recomputed and none is applied."""
+
+        from sempy_labs.migration._purview_to_fabric import _template as template
+
+        value = data.get("value") or {}
+        if data.get("reset"):
+            value = {}
+        problem = template.validate(value)
+        if problem:
+            self._status(
+                f"The target architecture was not recorded: {problem}", "error"
+            )
+            return
+        # Only what differs from the defaults is recorded as an edit.
+        edits = {k: v for k, v in value.items() if template.DEFAULTS.get(k) != v}
+        plan = self.session.decide(template.SUBJECT, template.ASPECT, edits)
+        self._publish_plan(plan)
+        self._status(
+            "Target architecture recorded. Recommendations were recomputed; none is "
+            "applied until you accept it.",
+            "success",
+        )
+
+    def template_page(self, data: Dict[str, Any]) -> None:
+        self._template_offset = max(0, int(data.get("offset") or 0))
+        self._publish_view("groups")
 
     def _curation_rows(
         self,

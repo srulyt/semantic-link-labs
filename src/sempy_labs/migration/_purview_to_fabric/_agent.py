@@ -48,6 +48,7 @@ VIEWS = (
     "destinations",
     "worklist",
     "object_map",
+    "template",
 )
 _HUMAN_ONLY = (
     "approve",
@@ -834,6 +835,9 @@ class PurviewToFabricSession:
         elif view == "worklist":
             rows = self._worklist_rows()
             fields = ("kind", "source", "account")
+        elif view == "template":
+            rows = self._template_rows()
+            fields = ("name", "kind")
         elif view == "object_map":
             rows = self._object_map_rows()
             fields = ("name", "collection", "location_path", "object_key")
@@ -920,6 +924,19 @@ class PurviewToFabricSession:
         rows = glance.object_map(index, operations, decisions, sources)
         for row in rows:
             row["snapshot_id"] = sid
+        return rows
+
+    def _template_rows(self) -> List[Dict[str, Any]]:
+        """The target architecture template (its fields, defaults marked) and what
+        each governance domain becomes under it (AC-86.6)."""
+
+        from sempy_labs.migration._purview_to_fabric import _template as template
+
+        ctx = self._context()
+        current = template.Template.of(ctx.decisions)
+        rows = [dict(f, name=f["key"]) for f in current.view()["fields"]]
+        for entry in template.domain_entries(list(ctx.ops.values())):
+            rows.append(dict(entry, kind="domain"))
         return rows
 
     def _worklist_rows(self) -> List[Dict[str, Any]]:

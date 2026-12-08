@@ -514,6 +514,11 @@ class GlanceMixin:
                     "deferred": done,
                     "missing": spec["missing"],
                     "why": spec["why"],
+                    # AC-87.2: kept today; the governance workspace is its intended home.
+                    "home": (
+                        "Intended home in Fabric: the governance workspace of each "
+                        "domain (ws-gov-<domain>); nothing is written for it today."
+                    ),
                     "assets": index.assets_carrying(spec["kind"]),
                     "concepts": [
                         glance.concept_config(o) for o in concepts[: glance.CONCEPT_CAP]
