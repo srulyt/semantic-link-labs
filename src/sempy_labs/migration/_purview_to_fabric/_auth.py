@@ -140,7 +140,11 @@ def credential_token_provider(credential: Any, description: str) -> CachedTokenP
         access = credential.get_token(PURVIEW_SCOPE)
         return access.token, getattr(access, "expires_on", None)
 
-    return CachedTokenProvider(fetch, description)
+    provider = CachedTokenProvider(fetch, description)
+    # Kept in memory so other audiences (Microsoft Graph for Entra groups) can use
+    # the same sign-in when Semantic Link Labs has no service principal.
+    provider.credential = credential
+    return provider
 
 
 NOTEBOOK_TOKEN_TIMEOUT_SECONDS = 20.0

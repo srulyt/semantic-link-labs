@@ -127,3 +127,65 @@ def test_an_approved_default_label_is_set_after_approval():
     session.execute()
     writes = [w for w in fabric.writes if w[0] == "set_domain_default_label"]
     assert writes and writes[0][2] == value
+
+
+FINANCE = "unified_catalog:governance_domain:" + fakes.DOMAIN_FIN
+
+
+def test_without_a_recommendation_the_setting_is_kept_with_why():
+    # Finance names no owners or stewards and already exists in Fabric (undecided).
+    session, _ = _session()
+    ops = _ops(session)
+    assert ops[f"domain|{FINANCE}"]["status"] == "needs_decision"
+    admins = ops[f"domain_admins|{FINANCE}"]
+    assert admins["status"] == "deferred" and not admins["after"]["principals"]
+    assert "Entra groups could not be looked up" in admins["blockers"][0]
+    assert "gov-finance-admins" in admins["note"]
+    fabric = fakes.FakeFabric(admin=True)
+    fabric.groups = []
+    session, _ = _session(fabric)
+    admins = _ops(session)[f"domain_admins|{FINANCE}"]
+    assert "no Entra group named 'gov-finance-admins' exists" in admins["note"]
+
+
+def test_a_matching_group_is_recommended_for_an_existing_undecided_domain():
+    fabric = fakes.FakeFabric(admin=True)
+    fabric.groups = [{"id": "g-fin", "name": "gov-finance-admins"}]
+    session, _ = _session(fabric)
+    admins = _ops(session)[f"domain_admins|{FINANCE}"]
+    assert admins["status"] == "needs_decision"
+    assert admins["recommendation"]["confidence"] == "high"
+    assert admins["after"]["principals"][0]["id"] == "g-fin"
+
+
+def test_groups_are_looked_up_with_the_purview_sign_in_without_a_service_principal(
+    monkeypatch,
+):
+    import requests
+
+    from sempy_labs.migration._purview_to_fabric._fabric import (
+        SemanticLinkFabricAdapter,
+    )
+
+    adapter = SemanticLinkFabricAdapter()
+    assert adapter.find_groups(["gov-sales-admins"]) is None
+    assert "notebook identity" in adapter.groups_problem
+
+    class Credential:
+        def get_token(self, scope):
+            assert scope == "https://graph.microsoft.com/.default"
+            return type("T", (), {"token": "t"})()
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"value": [{"id": "g-1", "displayName": "gov-sales-admins"}]}
+
+    monkeypatch.setattr(requests, "get", lambda url, **kw: Response())
+    adapter.use_graph_credential(Credential())
+    assert adapter.find_groups(["gov-sales-admins"]) == [
+        {"id": "g-1", "name": "gov-sales-admins"}
+    ]
+    assert adapter.groups_problem is None

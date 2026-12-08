@@ -799,3 +799,39 @@ def test_large_plans_and_inventories_reach_the_browser_in_small_pages():
         }
     )
     assert len(assigned) == matching["count"] > _widget.PAGE_ROWS
+
+
+def test_a_selection_is_approved_with_the_ready_operations_it_depends_on():  # AC-46
+    widget = _stand_in()
+    fabric = fakes.FakeFabric()
+
+    def factory(form):
+        session, _ = fakes.make_session(fabric=fabric, fabric_assets=True)
+        return session
+
+    controller = _widget.MigrationController(widget, factory, lambda: [], lambda ws: [])
+    controller.handle(
+        {
+            "action": "connect",
+            "form": {"purview_account": fakes.ACCOUNT, "lakehouse_id": "lh"},
+        }
+    )
+    controller.handle({"action": "inventory"})
+    controller.handle({"action": "plan"})
+    ready = {op["op_id"]: op for op in controller.rows if op["status"] == "ready"}
+    child = next(
+        op for op in ready.values() if set(op.get("depends_on") or []) & set(ready)
+    )
+    controller.handle(
+        {
+            "action": "approve",
+            "op_ids": [child["op_id"]],
+            "fingerprints": {child["op_id"]: child["fingerprint"]},
+            "with_dependencies": True,
+        }
+    )
+    approved = {op["op_id"] for op in controller.rows if op["approval"] == "approved"}
+    assert child["op_id"] in approved and approved < set(ready)
+    assert set(child["depends_on"]) & set(ready) <= approved
+    assert "they depend on" in widget.status["message"]
+    assert fabric.writes == []

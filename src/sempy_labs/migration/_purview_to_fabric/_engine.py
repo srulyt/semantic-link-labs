@@ -188,6 +188,7 @@ class MigrationSession:
         # Planning reads only; execution and undo always read Fabric directly.
         self._planning_fabric = CachedReadsFabric(fabric, self.read_cache)
         self.token_provider = purview_token_provider
+        self._share_graph_credential(purview_token_provider)
         if purview_client is None:
             if purview_http_session is None:
                 import requests
@@ -476,6 +477,15 @@ class MigrationSession:
 
         self.token_provider = provider
         self.client.token_provider = provider
+        self._share_graph_credential(provider)
+
+    def _share_graph_credential(self, provider: Any) -> None:
+        """Entra groups (FR-88) are looked up with the Purview sign-in when Semantic
+        Link Labs has no service principal for Microsoft Graph."""
+
+        use = getattr(self.fabric, "use_graph_credential", None)
+        if callable(use):
+            use(getattr(provider, "credential", None))
 
     def _require_connected(self) -> contract.MigrationState:
         if self.blocked_reason:

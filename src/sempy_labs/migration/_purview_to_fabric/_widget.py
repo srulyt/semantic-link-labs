@@ -1921,7 +1921,8 @@ function render({ model, el }) {
         const ex = model.get("execution") || {};
         const running = !!ex.running && !s.paused;
         const outcomes = viewRows("outcomes").map((o) => `<tr><td>${objLine(o)}<div class="slls-p2f-muted">${esc(KIND_LABEL[o.kind] || o.kind)}</div></td><td>${pill(label(o.outcome), OUTCOME_CLASS[o.outcome])}</td><td>${esc(o.outcome_detail)}</td><td>${esc(o.outcome_actor)}</td><td>${esc(o.outcome_at)}</td></tr>`);
-        const readyRows = viewRows("ready").map((o) => `<tr><td>${objLine(o)}<div class="slls-p2f-muted">${esc(KIND_LABEL[o.kind] || label(o.kind))}</div></td><td>${esc(o.destination_label)}</td><td><span class="slls-p2f-muted">${esc(fmt(o.before))}</span> \u2192 ${esc(fmt(o.after))}</td><td>${esc(o.requires || "No write")}</td><td>${o.wave ? esc(o.wave) : '<span class="slls-p2f-muted">&ndash;</span>'}</td><td>${approvalPill(o)}</td></tr>`);
+        s.readySel = s.readySel || {};
+        const readyRows = viewRows("ready").map((o) => `<tr><td><input type="checkbox" data-ready-pick="${esc(o.op_id)}" data-fp="${esc(o.fingerprint)}" data-testid="ready-pick" aria-label="Select ${esc(o.title || o.op_id)}" ${s.readySel[o.op_id] ? "checked" : ""}></td><td>${objLine(o)}<div class="slls-p2f-muted">${esc(KIND_LABEL[o.kind] || label(o.kind))}</div></td><td>${esc(o.destination_label)}</td><td><span class="slls-p2f-muted">${esc(fmt(o.before))}</span> \u2192 ${esc(fmt(o.after))}</td><td>${esc(o.requires || "No write")}</td><td>${o.wave ? esc(o.wave) : '<span class="slls-p2f-muted">&ndash;</span>'}</td><td>${approvalPill(o)}</td></tr>`);
         const progress = approved + done ? `<div class="slls-p2f-progress"><div class="slls-p2f-track"><div class="slls-p2f-fill" style="width:${Math.round(100 * done / (approved + done))}%"></div></div><div class="slls-p2f-progress-label">${esc(num(done))} applied, ${esc(num(approved))} approved and waiting${running ? " \u2013 running" : ""}</div></div>` : "";
         const cards = [["Ready to approve", ready], ["Approved", approved], ["Changed since approval", stale], ["Applied", done], ["Changed in Fabric", st.drifted || 0], ["Need attention", st.attention || 0]];
         box.innerHTML = handoffHtml() + (s.askTarget && s.tab === "execute" ? askModalHtml() : "") + card(I.play, "Review, approve and execute",
@@ -1929,11 +1930,12 @@ function render({ model, el }) {
             (earlier ? banner("", I.info, `${esc(num(earlier))} operation(s) were approved in an earlier session. A saved approval authorizes nothing by itself: review them and approve again in this session.`) : "") +
             `<div class="slls-p2f-cards">${cards.map(([k, v]) => `<div class="slls-p2f-stat"><div class="slls-p2f-stat-label">${esc(k)}</div><div class="slls-p2f-stat-value">${esc(num(v))}</div></div>`).join("")}</div>` + progress +
             `<div class="slls-p2f-toolbar"><button class="slls-p2f-btn" data-approve ${ready && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(num(ready))} ready operation(s)</span></button>` +
+            `<button class="slls-p2f-btn" data-approve-selected data-testid="approve-selected" ${Object.keys(s.readySel).length && !running ? busyAttr() : "disabled"}>${I.check}<span>Approve ${esc(num(Object.keys(s.readySel).length))} selected</span></button>` +
             `<button class="slls-p2f-btn primary" data-execute ${approved && !running ? busyAttr() : "disabled"}>${I.play}<span>Execute approved</span></button>` +
             `<button class="slls-p2f-btn" data-pause ${running ? "" : "disabled"}>Pause</button><button class="slls-p2f-btn" data-cancel ${approved || running ? "" : "disabled"}>Cancel</button></div>`,
             planButtons()) +
-            (ready ? card(I.check, `What 'Approve ${num(ready)}' covers`, `<p class="slls-p2f-hint">It covers all ${esc(num(ready))} ready operations listed below, exactly as listed (a search only narrows what is shown). If the plan changes before you approve, nothing is approved and the list is refreshed for another review.</p>` +
-                pager("ready", true, "Search ready operations") + table(["Operation", "Destination", "Before \u2192 after", "Requires", "Wave", "Approval"], readyRows, "No ready operations match the search.")) : "") +
+            (ready ? card(I.check, `What 'Approve ${num(ready)}' covers`, `<p class="slls-p2f-hint">It covers all ${esc(num(ready))} ready operations listed below, exactly as listed (a search only narrows what is shown). If the plan changes before you approve, nothing is approved and the list is refreshed for another review. To approve fewer, for a small first run, tick them (or search, then <button class="slls-p2f-link" data-ready-page data-testid="ready-pick-page">select this page</button>) and use <b>Approve selected</b>; the ready operations they depend on are added.</p>` +
+                pager("ready", true, "Search ready operations") + table(["", "Operation", "Destination", "Before \u2192 after", "Requires", "Wave", "Approval"], readyRows, "No ready operations match the search.")) : "") +
             card(I.history, "Outcomes", (st.outcomes ? pager("outcomes", true, "Search outcomes") : "") + table(["Operation", "Outcome", "Detail", "Actor", "When"], outcomes, "Nothing has been executed yet.")) +
             landingReadinessCard();
     }
@@ -2465,6 +2467,26 @@ function render({ model, el }) {
         if (event.target.closest("[data-inventory]")) { dispatch("inventory"); return; }
         if (event.target.closest("[data-preflight-run]")) { dispatch("preflight"); return; }
         if (event.target.closest("[data-plan]")) { dispatch("plan"); return; }
+        if (event.target.closest("[data-approve-selected]")) {
+            const fingerprints = Object.assign({}, s.readySel || {});
+            s.readySel = {};
+            dispatch("approve", { op_ids: Object.keys(fingerprints), fingerprints, with_dependencies: true });
+            return;
+        }
+        if (event.target.closest("[data-ready-page]")) {
+            s.readySel = s.readySel || {};
+            root.querySelectorAll("[data-ready-pick]").forEach((el) => { s.readySel[el.dataset.readyPick] = el.dataset.fp; });
+            draw();
+            return;
+        }
+        const readyPick = event.target.closest("[data-ready-pick]");
+        if (readyPick) {
+            s.readySel = s.readySel || {};
+            if (readyPick.checked) s.readySel[readyPick.dataset.readyPick] = readyPick.dataset.fp;
+            else delete s.readySel[readyPick.dataset.readyPick];
+            draw();
+            return;
+        }
         if (event.target.closest("[data-approve]")) {
             // Approve exactly the ready operations summarized and listed on screen; the
             // notebook refuses if they changed since (FR-11).
@@ -6501,6 +6523,10 @@ class MigrationController(DestinationsMixin):
     def approve(self, data: Dict[str, Any]) -> None:
         session = self._require_session()
         fingerprints = data.get("fingerprints")
+        added = 0
+        if data.get("with_dependencies") and isinstance(fingerprints, dict):
+            fingerprints, added = self._with_ready_dependencies(fingerprints)
+            data = dict(data, op_ids=list(fingerprints))
         if not isinstance(fingerprints, dict) and "ready_digest" in data:
             fingerprints = self._shown_fingerprints(
                 [r for r in self.rows if is_ready(r)], data.get("ready_digest")
@@ -6527,10 +6553,37 @@ class MigrationController(DestinationsMixin):
             )
             return
         self._status(
-            f"Approved {len(approval['operations'])} operation(s) as {approval['actor']}. "
-            "Nothing has been changed yet.",
+            f"Approved {len(approval['operations'])} operation(s) as {approval['actor']}"
+            + (
+                f", including {added} ready operation(s) they depend on"
+                if added
+                else ""
+            )
+            + ". Nothing has been changed yet.",
             "success",
         )
+
+    def _with_ready_dependencies(
+        self, fingerprints: Dict[str, Any]
+    ) -> Tuple[Dict[str, str], int]:
+        """A selection plus the ready operations it depends on (transitively), so a
+        small approved run is complete (AC-46). Operations shown to the person keep
+        the fingerprint they saw; added ones are as they are now."""
+
+        by_id = {r["op_id"]: r for r in self.rows}
+        chosen = {str(k): str(v) for k, v in fingerprints.items()}
+        todo = list(chosen)
+        added = 0
+        while todo:
+            row = by_id.get(todo.pop())
+            for dep in (row or {}).get("depends_on") or []:
+                dep_row = by_id.get(dep)
+                if dep in chosen or dep_row is None or not is_ready(dep_row):
+                    continue
+                chosen[dep] = dep_row["fingerprint"]
+                added += 1
+                todo.append(dep)
+        return chosen, added
 
     def execute(self, data: Dict[str, Any]) -> None:
         session = self._require_session()

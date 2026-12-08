@@ -415,7 +415,8 @@ DEFINITION_ROWS = [
                 {"id": "dom-a1", "name": "Alpha Retail", "parentId": "dom-a"},
             ]
         ),
-        {"create_domain"},
+        # FR-88: with nothing to recommend, domain settings are kept with why.
+        {"create_domain", "assign_domain_role", "set_domain_certifiers"},
         {"Governance domains": EXECUTE},
         set(),
         set(),
@@ -608,7 +609,12 @@ DEFINITION_ROWS = [
             entities=[_carrier()],
             data_assets=[_uc_twin(domain="dom-s")],
         ),
-        {"create_domain", "assign_workspace_domain"},
+        {
+            "create_domain",
+            "assign_workspace_domain",
+            "assign_domain_role",
+            "set_domain_certifiers",
+        },
         {"Domain membership": EXECUTE},
         set(),
         set(),

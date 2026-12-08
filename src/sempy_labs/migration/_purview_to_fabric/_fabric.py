@@ -429,10 +429,23 @@ class FabricAdapter:
         raise NotImplementedError
 
     # -- domain settings (FR-88) ---------------------------------------------------------
+    # Why Entra groups could not be listed last time, for the person (or None).
+    groups_problem: Optional[str] = None
+    # A credential for Microsoft Graph when Semantic Link Labs has no service
+    # principal (the Purview sign-in; see use_graph_credential).
+    graph_credential: Any = None
+
+    def use_graph_credential(self, credential: Any) -> None:
+        """Look up Entra groups with ``credential`` (kept in memory only)."""
+
+        self.graph_credential = credential
+
     def find_groups(self, names: List[str]) -> Optional[List[Dict[str, Any]]]:
         """Entra groups with exactly these display names (``{"id", "name"}``); None
-        when groups cannot be listed. Nothing is created."""
+        when groups cannot be listed (``groups_problem`` says why). Nothing is
+        created."""
 
+        self.groups_problem = "this Fabric connection does not look up Entra groups"
         return None
 
     def assign_domain_role(self, domain_id, role, principals) -> None:
@@ -904,27 +917,65 @@ class SemanticLinkFabricAdapter(FabricAdapter):
         return [v for r in responses for v in r.get("value", [])]
 
     def find_groups(self, names):
-        from sempy_labs._helper_functions import _base_api
+        from sempy_labs._authentication import token_provider
 
+        # Semantic Link Labs reaches Microsoft Graph only through a service
+        # principal; the notebook identity gets no Graph token. The Purview sign-in
+        # (for example a device code sign-in) is used instead when there is one.
+        if token_provider.get() is not None:
+            get, via = self._graph_by_sll, "the service principal"
+        elif self.graph_credential is not None:
+            get, via = self._graph_by_credential, "the Purview sign-in"
+        else:
+            self.groups_problem = (
+                "Microsoft Graph is not available to the notebook identity; sign in "
+                "to Purview with a device code or a service principal to look up groups"
+            )
+            return None
         found = []
         try:
             for name in names:
                 text = str(name).replace("'", "''")
                 payload = self._call(
-                    lambda: _base_api(
-                        request=f"/v1.0/groups?$filter=displayName eq '{text}'"
-                        "&$select=id,displayName",
-                        client="graph",
-                    ).json()
+                    lambda: get(
+                        f"groups?$filter=displayName eq '{text}'&$select=id,displayName"
+                    )
                 )
                 found.extend(
                     {"id": g["id"], "name": g.get("displayName") or name}
                     for g in (payload or {}).get("value", [])
                     if g.get("id")
                 )
-        except FabricOperationError:
-            return None  # groups cannot be listed with this identity
+        except FabricOperationError as exc:
+            self.groups_problem = (
+                f"Microsoft Graph refused the group lookup through {via} ({exc.kind})"
+            )
+            return None
+        self.groups_problem = None
         return found
+
+    @staticmethod
+    def _graph_by_sll(request):
+        from sempy_labs._helper_functions import _base_api
+
+        return _base_api(request=f"/v1.0/{request}", client="graph").json()
+
+    def _graph_by_credential(self, request):
+        import requests
+
+        token = self.graph_credential.get_token(
+            "https://graph.microsoft.com/.default"
+        ).token
+        response = requests.get(
+            f"https://graph.microsoft.com/v1.0/{request}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "ConsistencyLevel": "eventual",
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        return response.json()
 
     def assign_domain_role(self, domain_id, role, principals):
         self._domain_roles(domain_id, role, principals, "bulkAssign")

@@ -163,6 +163,8 @@ class DomainSettingsPlanner:
                 rec = recommend_principals(role, payload, groups, names)
                 if rec is not None:
                     self._plan_role(domain_op, obj, name, role, rec)
+                else:
+                    self._plan_unrecommended(domain_op, obj, name, role, groups, names)
             self._plan_label(domain_op, obj, name, labels_by_domain.get(source_id))
 
     # -- reads --------------------------------------------------------------------------
@@ -282,6 +284,49 @@ class DomainSettingsPlanner:
                 f"open Domains > '{name}' > Domain settings > Certification and add "
                 f"{_who(rec['principals'])}."
             )
+
+    def _plan_unrecommended(self, domain_op, obj, name, role, groups, names) -> None:
+        """Nothing to recommend: the setting is kept, with why, so it is never silently
+        missing (AC-88.2). Nothing is granted."""
+
+        certifiers = role == "certifiers"
+        wanted = names["admins" if role == "admins" else "certifiers"]
+        if groups is None:
+            problem = getattr(self.p.fabric, "groups_problem", None) or (
+                "Entra groups cannot be listed with this identity"
+            )
+            why = f"Entra groups could not be looked up ({problem})"
+        else:
+            why = f"no Entra group named '{wanted}' exists"
+        reason = (
+            f"Domain settings: nothing to recommend for the "
+            f"{'certifiers' if certifiers else 'administrators'} of '{name}': {why}, "
+            "and the Purview domain names no "
+            + ("stewards, experts or owners" if certifiers else "owners")
+            + f". Create the group '{wanted}' (this tool creates none) and refresh "
+            "the plan."
+        )
+        op = _op(
+            f"domain_{role}|{obj['object_key']}",
+            "set_domain_certifiers" if certifiers else "assign_domain_role",
+            PHASE_DEFINITIONS,
+            f"{'Certifiers' if certifiers else 'Administrators'} of domain '{name}'",
+            source_keys=[obj["object_key"]],
+            source_hashes=[obj["payload_hash"]],
+            source_label=obj.get("name"),
+            destination={
+                "domain": _domain_target(domain_op),
+                "role": "Certifiers" if certifiers else "Admins",
+                "principals": [],
+            },
+            destination_label=name,
+            after={"principals": []},
+            depends_on=[domain_op["op_id"]],
+        )
+        op["note"] = reason
+        self.p._apply_edits(op)
+        self.p.ops.append(op)
+        _block(op, DEFERRED, reason)
 
     # -- default label -------------------------------------------------------------------
     def _plan_label(self, domain_op, obj, name, counter: Optional[Counter]) -> None:

@@ -116,6 +116,13 @@ def test_the_person_asked_decides_what_was_left_then_runs_it_in_the_real_widget(
     )
 
 
+def test_a_selection_of_ready_operations_is_approved_in_the_real_widget():
+    _run(
+        "approve_selected.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
+    )
+
+
 def test_uncurated_assets_are_deferred_from_one_card_in_the_real_widget():
     _run(
         "curate.js",
