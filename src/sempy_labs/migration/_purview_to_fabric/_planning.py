@@ -423,6 +423,7 @@ class Planner:
         self.include_defaults: Dict[str, bool] = {}
         self.included_read: set = set()
         self.pre_propagation: Dict[str, Tuple[str, List[str], List[str], bool]] = {}
+        self.definition_ids: set = set()
         self._reads: Dict[str, Any] = {}
         self.tasks = {t["task_id"]: t for t in state.records("tasks")}
         # Generations of each operation: the original, then superseding ones.
@@ -527,8 +528,10 @@ class Planner:
         return [to_key for _, to_key in sorted(found)]
 
     # -- build ------------------------------------------------------------------
-    def build(self) -> Dict[str, Any]:
-        self.__dict__.pop("_tags", None)
+    def build_definitions(self) -> None:
+        """The planning steps before landing: domains and their settings, workspace
+        domains, descriptions, tags and labels of matched items."""
+
         domain_ops = self._plan_domains()
         from sempy_labs.migration._purview_to_fabric._domain_settings import (
             DomainSettingsPlanner,
@@ -540,6 +543,12 @@ class Planner:
         self._plan_descriptions(item_matches)
         self._plan_tags(item_matches, workspace_ops)
         self._plan_labels(item_matches)
+        # What incremental planning may plan again without landing (_incremental.py).
+        self.definition_ids = {op["op_id"] for op in self.ops}
+
+    def build(self) -> Dict[str, Any]:
+        self.__dict__.pop("_tags", None)
+        self.build_definitions()
         from sempy_labs.migration._purview_to_fabric._landing import LandingPlanner
 
         LandingPlanner(

@@ -60,6 +60,16 @@ class PolicyMixin:
             summary = session.policy_summary(plan)
         except Exception as exc:  # noqa: BLE001 - the view says why, Decide still works
             summary = {"adopted": False, "problem": str(exc), "counts": {}, "rules": []}
+        counts = summary.get("counts") or {}
+        worklist = (getattr(self.widget, "decide", None) or {}).get("worklist") or {}
+        if (
+            counts
+            and worklist.get("rows") is not None
+            and not (getattr(self.widget, "decide", None) or {}).get("stale")
+        ):
+            # One source for "decisions left": the Worklist's open cards when it is
+            # current for this plan, so the strip, Home and Decide always agree.
+            counts["decisions"] = worklist.get("left", counts.get("decisions", 0))
         value = session.policy_value()
         known = session.state.records("decisions")
         ever = any(d.get("choice") == policy_rules.ASPECT for d in known)
@@ -127,7 +137,16 @@ class PolicyMixin:
             "landing_targets": list(LANDING_TARGETS),
             "families": families,
             "sim": self._policy_sim,
-            "byrule": self._policy_byrule,
+            "byrule": (
+                self._byrule_page(
+                    self._policy_byrule["rule"],
+                    self._policy_byrule["offset"],
+                    self._policy_byrule.get("query") or "",
+                )
+                if self._policy_byrule
+                else None
+            ),
+            "exceptions": summary.get("exceptions") or {"count": 0, "rows": []},
         }
         for key in ("update_diff", "approve", "new_rule", "imported_draft"):
             if key in current:
@@ -176,7 +195,16 @@ class PolicyMixin:
             "rules": [
                 {
                     k: r[k]
-                    for k in ("id", "matches", "applies", "exceptions", "conflicts")
+                    for k in (
+                        "id",
+                        "matches",
+                        "applies",
+                        "wins",
+                        "groups",
+                        "also",
+                        "exceptions",
+                        "conflicts",
+                    )
                 }
                 for r in sim["rules"]
             ],
@@ -322,28 +350,37 @@ class PolicyMixin:
     def policy_byrule(self, data: Dict[str, Any]) -> None:
         """One rule's operations, paged, each with why (light, AC-94.4)."""
 
-        rule_id = str(data.get("rule") or "")
-        offset = max(0, int(data.get("offset") or 0))
-        query = str(data.get("query") or "").casefold()
+        self._policy_byrule = self._byrule_page(
+            str(data.get("rule") or ""),
+            max(0, int(data.get("offset") or 0)),
+            str(data.get("query") or ""),
+        )
+        self._publish_policy()
+
+    def _byrule_page(self, rule_id: str, offset: int, query: str) -> Dict[str, Any]:
+        """The operations a rule decided (it won), and how many more it matched that a
+        higher-ranked rule decided instead."""
+
+        folded = query.casefold()
         found = []
+        also = 0
         for row in self.rows or []:
             note = row.get("policy") or {}
             hidden = (row.get("review") or {}).get("rule")
-            if (
-                rule_id not in (note.get("rules") or [note.get("rule")])
-                and hidden != rule_id
-            ):
-                if not (note.get("rule") == rule_id or hidden == rule_id):
-                    continue
-            if query and query not in str(row.get("title") or "").casefold():
+            won = note.get("rule") == rule_id or hidden == rule_id
+            if not won:
+                also += rule_id in (note.get("rules") or [])
+                continue
+            if folded and folded not in str(row.get("title") or "").casefold():
                 continue
             found.append(row)
         page = found[offset : offset + BY_RULE_PAGE]  # noqa: E203
-        self._policy_byrule = {
+        return {
             "rule": rule_id,
             "offset": offset,
             "total": len(found),
-            "query": data.get("query") or "",
+            "also": also,
+            "query": query,
             "rows": [
                 {
                     "op_id": r["op_id"],
@@ -359,7 +396,6 @@ class PolicyMixin:
                 for r in page
             ],
         }
-        self._publish_policy()
 
     def policy_rule_from(self, data: Dict[str, Any]) -> None:
         """A draft rule from a Worklist card no rule covers (light, AC-94.3)."""

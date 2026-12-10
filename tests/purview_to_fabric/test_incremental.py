@@ -183,11 +183,43 @@ def test_only_the_changed_operations_lose_their_approval():
     assert valid == approved - {op}
 
 
+def test_a_definition_decision_is_patched_like_a_full_plan():
+    """A decision only planning before landing reads (a domain's name, reuse or level,
+    its settings, a description) plans those steps again and keeps landing as is."""
+
+    session = _session()
+    domain = _first(session, kind="create_domain")["op_id"]
+    _same_as_full(session, session.decide(domain, "value", "Renamed"))
+    _same_as_full(session, session.decide(domain, "value", None))
+    plan = session.plan()
+    for op in plan["operations"]:
+        if (
+            op.get("choice_aspect")
+            and op["op_id"] in session._plan_cache.planner.definition_ids
+        ):
+            value = (op.get("recommendation") or {}).get("value")
+            if value is None:
+                value = next(
+                    (c["value"] for c in op.get("choices") or [] if c.get("value")),
+                    None,
+                )
+            if value is not None:
+                _same_as_full(
+                    session, session.decide(op["op_id"], op["choice_aspect"], value)
+                )
+
+
+def test_a_definition_decision_after_applied_work_plans_in_full():
+    session = _session()
+    session.approve()
+    session.execute(max_ops=1)
+    session.plan()
+    domain = _first(session, kind="create_domain")["op_id"]
+    _same_as_full(session, session.decide(domain, "value", "Renamed"), expect="full")
+
+
 def test_changes_that_are_not_local_plan_in_full():
     session = _session()
-    needs = _first(session, kind="create_domain")["op_id"]
-    # A value another planning step reads.
-    _same_as_full(session, session.decide(needs, "value", "Renamed"), expect="full")
     # An include on an operation whose 'included' other planning reads.
     cache = session._plan_cache
     for op_id in cache.planner.included_read:

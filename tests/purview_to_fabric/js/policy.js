@@ -61,6 +61,16 @@ const live = require("./live.js");
   await click($('[data-testid="policy-save"]'));
   out(/^Policy saved/.test((t.traits.status || {}).message || ""), "Save records the policy: " + ((t.traits.status || {}).message || "").slice(0, 80));
 
+  // The deferred count opens why (by rule or reason); the profile cards count rules.
+  out(/^Rules: /.test((($('[data-testid="policy-profile-rules"]') || {}).textContent || "").trim()), "profile cards count their rules, not operations");
+  const openDeferred = $('[data-testid="policy-open-deferred"]');
+  out(!!openDeferred, "the deferred count opens its reasons");
+  if (openDeferred) {
+    await click(openDeferred);
+    out($$('[data-testid="policy-out-reason"]').length >= 1, "deferred because: " + $$('[data-testid="policy-out-reason"]').map((r) => r.textContent.replace(/\s+/g, " ").trim()).join(" | ").slice(0, 160));
+    await click($('[data-testid="policy-open-deferred"]'));
+  }
+  out(/exception\(s\)/.test((($('[data-testid="policy-exceptions-count"]') || {}).textContent) || ""), "the policy header counts exceptions");
   // Mappings and Structure are part of the policy.
   await click($('[data-pol-tab="mappings"]'));
   out(!!$('[data-testid="policy-mappings"]') && !!$('[data-pol-concept="glossary_term"]'), "Mappings: concepts and sources");
@@ -74,6 +84,25 @@ const live = require("./live.js");
   const counted = Number(lead.replace(/,/g, "").match(/\d+/)[0]);
   out(hero === counted, `the Worklist lists exactly the decisions counted (${hero} cards, ${counted} decisions)`);
   out(!$$(".gl-note").some((n) => /Guided work: land these by hand/.test(n.textContent)), "guided tasks are not Worklist decisions");
+  // Every account without a matching connection is one decision: a table with a
+  // connection per account and bulk actions (Fabric round 12).
+  const connsPick = $('[data-wl-pick="conns"]');
+  out(!!connsPick, "one connections card in What's left");
+  if (connsPick) {
+    await click(connsPick);
+    const crow = $$('[data-testid="conns-row"]');
+    out(crow.length >= 2 && !!$('[data-testid="conns-defer"]') && !!$('[data-testid="conns-tasks"]'), `the card lists ${crow.length} accounts with Defer and guided tasks`);
+    const sel = crow[0].querySelector("select");
+    const opt = [...sel.options].find((o) => o.value);
+    if (opt) {
+      await change(sel, opt.value);
+      await click($('[data-testid="conns-apply"]'));
+      await wait(300); await t.settle();
+      out(/Recorded the connection of \d+ account/.test((t.traits.status || {}).message || ""), "a connection per account is recorded at once: " + ((t.traits.status || {}).message || "").slice(0, 80));
+    } else {
+      out(true, "no connection to choose here");
+    }
+  }
   const from = $("[data-pol-rule-from]");
   if (from) {
     await click(from);
@@ -98,6 +127,8 @@ const live = require("./live.js");
   const modeOps = $('[data-all-mode="ops"]');
   if (modeOps) await click(modeOps);
   out(!!$('[data-testid="chip-policy-hidden"]'), "All items offers Hidden by policy");
+  await click($('[data-dtab="rules"]'));
+  out(!!$('[data-testid="policy-exceptions"]'), "Rules & views lists the exceptions to the policy");
 
   // Run: Approve settled by policy (N), with the digest (AC-92.6).
   await click($('[data-tab="execute"]'));

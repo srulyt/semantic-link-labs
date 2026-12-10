@@ -189,6 +189,7 @@ def patch(
     includes = set()
     rebuild: Set[str] = set()
     groups: Set[str] = set()
+    definitions: Set[str] = set()
     for subject, aspect in changed:
         if aspect in NO_PLAN_EFFECT or aspect in ORGANIZATION:
             continue
@@ -202,13 +203,23 @@ def patch(
         if aspect == "destination_map" and subject.startswith("destmap:"):
             groups.add(subject[len("destmap:") :])  # noqa: E203
             continue
+        if aspect != INCLUDE and subject in (
+            getattr(planner, "definition_ids", None) or ()
+        ):
+            # Read only by planning before landing: planned again without landing.
+            definitions.add(subject)
+            continue
         raise NotLocal(f"a '{aspect}' decision changes planning")
     planner.decisions = decisions
     saved_ops, saved_pre = planner.ops, dict(planner.pre_propagation)
     saved_defaults = dict(planner.include_defaults)
+    saved_defs = _definition_state(planner)
     try:
         operations = cache.operations()
-        rebuilt = _rebuild_landing(cache, state, planner, operations, rebuild, groups)
+        rebuilt: Set[str] = set()
+        if definitions:
+            operations, rebuilt = _rebuild_definitions(cache, planner, operations)
+        rebuilt |= _rebuild_landing(cache, state, planner, operations, rebuild, groups)
         for op in operations:
             status, blockers, warnings, included = planner.pre_propagation[op["op_id"]]
             if op["op_id"] in includes:
@@ -235,12 +246,111 @@ def patch(
         planner.decisions = previous
         planner.pre_propagation = saved_pre
         planner.include_defaults = saved_defaults
+        _restore_definition_state(planner, saved_defs)
         raise
     finally:
         planner.ops = saved_ops
     cache.blob = pickle.dumps(operations, protocol=pickle.HIGHEST_PROTOCOL)
     cache.decisions = _decision_index(decisions)
     return operations, plan_fingerprint(operations)
+
+
+_DEFINITION_STATE = ("definition_ids", "included_read", "deferred", "_tags")
+
+
+def _definition_state(planner: Any) -> Dict[str, Any]:
+    return {k: planner.__dict__.get(k) for k in _DEFINITION_STATE}
+
+
+def _restore_definition_state(planner: Any, saved: Dict[str, Any]) -> None:
+    for key, value in saved.items():
+        if value is None:
+            planner.__dict__.pop(key, None)
+        else:
+            planner.__dict__[key] = value
+
+
+def _refs(value: Any, found: Set[str]) -> None:
+    if isinstance(value, dict):
+        if isinstance(value.get("op"), str):
+            found.add(value["op"])
+        for v in value.values():
+            _refs(v, found)
+    elif isinstance(value, list):
+        for v in value:
+            _refs(v, found)
+
+
+def _rebuild_definitions(
+    cache: PlanCache, planner: Any, operations: List[Dict[str, Any]]
+) -> Tuple[List[Dict[str, Any]], Set[str]]:
+    """Plan again everything before landing (domains and their settings, workspace
+    domains, descriptions, tags and labels) and keep the landing operations as they
+    are: no landing planning reads those decisions. Returns the operations, in the
+    order a full plan has them, and the IDs planned again.
+
+    Not local when work was applied (superseding generations), when the landing
+    operations refer to a definition that is no longer planned or plan one that is
+    now, or when the tenant's tag limit is close (it depends on planning order).
+    """
+
+    from sempy_labs.migration._purview_to_fabric._planning import (
+        TENANT_TAG_LIMIT,
+    )
+
+    if planner.chains or any(op.get("supersedes") for op in operations):
+        raise NotLocal("applied work is planned as new generations")
+    old_defs = set(planner.definition_ids)
+    landing = [op for op in operations if op["op_id"] not in old_defs]
+    landing_ids = {op["op_id"] for op in landing}
+    tags = planner.__dict__.get("_tags") or {}
+    landing_tags = {
+        key: op
+        for key, op in (tags.get("ops") or {}).items()
+        if op["op_id"] in landing_ids
+    }
+    planner.ops = []
+    planner.deferred = {}
+    planner.included_read = {i for i in planner.included_read if i in landing_ids}
+    planner.__dict__.pop("_tags", None)
+    planner.build_definitions()
+    defs = planner.ops
+    new_ids = {op["op_id"] for op in defs}
+    if new_ids & landing_ids:
+        raise NotLocal("a definition landing planned is now planned before it")
+    needed: Set[str] = set()
+    for op in landing:
+        needed.update(op.get("depends_on") or [])
+        _refs(op.get("destination"), needed)
+    if needed - new_ids - landing_ids:
+        raise NotLocal("landing refers to a definition no longer planned")
+    st = planner._tag_state()
+    creates = st["creates"] + sum(
+        1 for op in landing_tags.values() if op.get("kind") == "create_tag"
+    )
+    if len(st["catalog"] or []) + creates > TENANT_TAG_LIMIT - 100:
+        raise NotLocal("the tenant's tag limit is close")
+    st["ops"].update(landing_tags)
+    st["creates"] = creates
+    planner._plan_deferred()
+    planner.apply_landing_mapping(defs)
+    planner.ops = defs
+    planner._supersede()
+    planner._apply_organization()
+    if planner.ops is not defs or any(op.get("supersedes") for op in defs):
+        raise NotLocal("applied work is planned as new generations")
+    for op_id in old_defs - new_ids:
+        planner.pre_propagation.pop(op_id, None)
+        planner.include_defaults.pop(op_id, None)
+    for op in defs:
+        planner.pre_propagation[op["op_id"]] = (
+            op["status"],
+            list(op["blockers"]),
+            list(op["warnings"]),
+            op["included"],
+        )
+    cache.deferred = sorted(planner.deferred.values(), key=lambda d: d["capability"])
+    return defs + landing, new_ids
 
 
 def _landing_subject(subject: str, aspect: str) -> bool:

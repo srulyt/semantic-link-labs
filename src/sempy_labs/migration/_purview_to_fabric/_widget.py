@@ -515,7 +515,7 @@ _WIDGET_CSS += """
 .slls-p2f .pol-hint { font-size:12px; }
 .slls-p2f .pol-reasons { margin:4px 0 8px; font-size:13px; }
 .slls-p2f .pol-reasons-list { list-style:none; margin:2px 0; padding:0; }
-.slls-p2f .pol-reason { display:grid; grid-template-columns:minmax(0, 1fr) 7em 9em 17em; gap:8px; align-items:baseline; padding:2px 0; }
+.slls-p2f .pol-reason { display:grid; grid-template-columns:minmax(0, 1fr) 7em 9em 24em; gap:8px; align-items:baseline; padding:2px 0; }
 .slls-p2f .pol-reason .num { text-align:right; }
 .slls-p2f .pol-rmore summary { cursor:pointer; font-size:12px; color:var(--ui-accent, #0f6cbd); }
 .slls-p2f .pol-group { margin:10px 0; } .slls-p2f .pol-group h4 { margin:6px 0; font-size:13px; }
@@ -685,6 +685,7 @@ function render({ model, el }) {
     // not keep an unattended Spark session awake.
     const POLL_MIN_MS = 15000, POLL_EVERY_MS = 120000, POLL_ACTIVE_MS = 900000;
     const pollReviews = () => {
+        if (!s.kernelHeard || !root.isConnected) return;
         if (!connected() || model.get("busy") || s.pending || !plan().plan_id || unfinished().length) return;
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         if (Date.now() - (s.polledAt || 0) < POLL_MIN_MS) return;
@@ -1114,7 +1115,7 @@ function render({ model, el }) {
         const parts = [["done", q.done != null ? q.done : h.applied], ["ready", q.ready], ["needs", q.needs], ["blocked", q.blocked], ["deferred", q.hidden]].map(([tone, n]) => ({ n: n || 0, tone, label: label(tone) }));
         const pc = pol().adopted ? (pol().counts || null) : null;
         const top = h.suggestions ? ["suggestion(s) wait for your review", h.suggestions, "Review suggestions", "suggestions"]
-            : pc && pc.decisions ? [`decision${pc.decisions === 1 ? "" : "s"} left (covering ${num(pc.left || 0)} operations)`, pc.decisions, "Start deciding", "needs"]
+            : pc && decLeft(pc) ? [`decision${decLeft(pc) === 1 ? "" : "s"} left (covering ${num(pc.left || 0)} operations)`, decLeft(pc), "Start deciding", "needs"]
             : q.needs ? ["operation(s) need a decision", q.needs, "Start deciding", "needs"] : q.ready ? ["operation(s) are ready to approve", q.ready, "Review ready", "ready"] : null;
         const nba = top ? K.nba(`<b>${esc(num(top[1]))}</b> ${esc(top[0])}`, top[2], `data-home-go="decide" data-home-queue="${top[3]}"`) : "";
         const visual = `<div class="slls-p2f-home-top">${K.svg.donut(parts, { label: "Operations by status", center: num((h.operations || 0)), sub: "operations" })}<div style="flex:1;min-width:0">${K.svg.stack(parts, { h: 14, label: "Operations by status" })}${K.legend(parts.map((p) => [p.tone, p.label]))}</div></div>`;
@@ -1233,7 +1234,7 @@ function render({ model, el }) {
     function itemRows() {
         const v = view("items");
         const rows = (v.rows || []).map((o) => {
-            const flags = [o.rule ? `<span class="slls-p2f-pill" data-testid="rule-badge">rule: ${esc((o.rules || [o.rule]).join(", "))}</span>` : "", (o.rule_exceptions || []).length ? `<span class="slls-p2f-pill warn" data-testid="rule-exception">own value, not rule: ${esc(o.rule_exceptions.join(", "))}</span>` : "", o.changed ? pill(o.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : "", o.review && o.review.status ? pill(REVIEW_LABEL[o.review.status] || o.review.status) : "", o.resurfaced ? pill("changed since hidden", "warn") : "", o.suggested ? `<span class="slls-p2f-badge" title="Open agent suggestions">${I.sync}${esc(o.suggested)}</span>` : "", o.drifted ? pill("changed in Fabric", "warn") : "", approvalPill(o)].join(" ");
+            const flags = [o.rule ? `<span class="slls-p2f-pill" data-testid="rule-badge">rule: ${esc((o.rules || [o.rule]).join(", "))}</span>` : "", (o.rule_exceptions || []).length ? `<span class="slls-p2f-pill warn" data-testid="rule-exception">own value, not rule: ${esc(o.rule_exceptions.join(", "))}</span>` : "", o.changed ? pill(o.changed === "new" ? "new in Purview" : "changed in Purview", "warn") : "", o.review && o.review.status ? pill(REVIEW_LABEL[o.review.status] || o.review.status) : "", o.review && o.review.rule && o.review.status !== "acknowledged" ? `<span class="slls-p2f-muted" data-testid="hidden-rule">by the rule ${esc(o.review.rule)}</span> <button class="slls-p2f-link" data-pol-exc="${esc(o.op_id)}" data-aspect="review" data-testid="unhide" ${busyAttr()}>Show it again (exception)</button>` : "", o.resurfaced ? pill("changed since hidden", "warn") : "", o.suggested ? `<span class="slls-p2f-badge" title="Open agent suggestions">${I.sync}${esc(o.suggested)}</span>` : "", o.drifted ? pill("changed in Fabric", "warn") : "", approvalPill(o)].join(" ");
             return `<tr class="${s.detailOp === o.op_id ? "sel" : ""}"><td><input type="checkbox" data-item-pick="${esc(o.op_id)}" ${(s.pick || {})[o.op_id] ? "checked" : ""} ${busyAttr()} aria-label="Select ${esc(o.title)}"></td>
                 <td><button class="slls-p2f-link" data-detail="${esc(o.op_id)}">${esc(o.title)}</button><div class="slls-p2f-muted slls-p2f-mono">${esc(o.source_qn || o.destination_label)}</div></td>
                 <td>${pill(label(o.status), OP_STATUS_CLASS[o.status])} ${flags}</td><td>${o.wave ? esc(o.wave) : ""}${o.priority ? ` ${pill(o.priority, PRIORITY_CLASS[o.priority] || "")}` : ""}</td></tr>`;
@@ -1458,6 +1459,7 @@ function render({ model, el }) {
     const POL_OUT = ["settle", "decide", "ask", "defer", "hide"];
     const POL_OUT_TEXT = { settle: "Approve automatically", decide: "Decide, I'll approve", ask: "Ask me", defer: "Defer", hide: "Hide" };
     const POL_OUT_SHORT = { settle: "settled", decide: "decided", ask: "asked", defer: "deferred", hide: "hidden" };
+    const POL_RULE_VERB = { settle: "settle", decide: "decide", ask: "ask", defer: "defer", hide: "hide" };
     function polDraft() {
         if (!s.polDraft) {
             const v = pol().value || {};
@@ -1492,29 +1494,47 @@ function render({ model, el }) {
         const p = pol();
         return (s.polDirty && p.sim && p.sim.counts) || p.counts || {};
     }
+    // "Decisions left", from one source: the Worklist's open cards when it is current,
+    // else the policy's count (a draft being simulated shows its own estimate).
+    function decLeft(c) {
+        const w = decideView().worklist;
+        const current = w && w.rows && !decideView().stale && !(s.polDirty && c === polCounts() && pol().sim);
+        if (current) return w.left || 0;
+        return c.decisions != null ? c.decisions : (c.left || 0);
+    }
     function polLeftLead(c) {
-        const dec = c.decisions != null ? c.decisions : (c.left || 0);
+        const dec = decLeft(c);
         return `<span data-testid="policy-decisions-left"><b>${esc(num(dec))}</b> decision${dec === 1 ? "" : "s"} left${c.left ? ` <span class="slls-p2f-muted">(covering ${esc(num(c.left))} operation${c.left === 1 ? "" : "s"})</span>` : ""}</span>`;
     }
     function polBuckets(c) {
-        return [[c.settled, "settled", true], [c.approve, "to approve yourself", true, "ready, but no rule settles them; approve in Run"], [c.review, "to review before approving (a rule asks)", false], [c.guided, "guided task(s) in Run", false], [c.waiting, "waiting on other work", false], [c.blocked, "blocked", false], [c.deferred, "deferred", true], [c.hidden, "hidden", true]].filter(([n, , always]) => always || n);
+        return [[c.settled, "settled", true], [c.approve, "to approve yourself", true, "ready, but no rule settles them; approve in Run"], [c.review, "to review before approving (a rule asks)", false], [c.guided, "guided task(s) in Run", false], [c.waiting, "waiting on other work", false], [c.blocked, "blocked", false], [c.deferred, "deferred", true, "", "deferred"], [c.hidden, "hidden", true, "", "hidden"]].filter(([n, , always]) => always || n);
     }
-    function polChip([n, t, , hint]) {
-        return `<span${hint ? ` title="${esc(hint)}"` : ""}><b>${esc(num(n))}</b> ${esc(t)}${hint ? ` <span class="slls-p2f-muted pol-hint">(${esc(hint)})</span>` : ""}</span>`;
+    function polChip([n, t, , hint, open]) {
+        const inner = `<b>${esc(num(n))}</b> ${esc(t)}`;
+        if (open && n) return `<button class="slls-p2f-link pol-open" data-pol-open="${open}" aria-expanded="${s.polOpen === open}" data-testid="policy-open-${open}">${inner}</button>`;
+        return `<span${hint ? ` title="${esc(hint)}"` : ""}>${inner}${hint ? ` <span class="slls-p2f-muted pol-hint">(${esc(hint)})</span>` : ""}</span>`;
+    }
+    // What the deferred or hidden count holds, by rule or reason (opened from the strip).
+    function polOutReasons(c) {
+        const open = s.polOpen;
+        if (!open || !(c[`${open}_reasons`] || []).length) return "";
+        const list = c[`${open}_reasons`].map((r) => `<li class="pol-reason" data-testid="policy-out-reason"><span class="pol-rtext">${esc(r.text)}${r.rule ? ` <span class="slls-p2f-muted">(rule)</span>` : ""}</span><span class="num">${esc(num(r.ops))} operation${r.ops === 1 ? "" : "s"}</span><span></span><span>${r.rule ? `<button class="slls-p2f-link" data-pol-byrule="${esc(r.rule)}">By rule</button>` : ""}${open === "hidden" ? ` <button class="slls-p2f-link" data-pol-hidden-list data-testid="policy-hidden-list">List them in All items</button>` : ""}</span></li>`).join("");
+        return `<div class="pol-reasons" data-testid="policy-out-${open}"><div class="slls-p2f-muted">${open === "deferred" ? "Deferred because:" : "Hidden because:"}</div><ul class="pol-reasons-list">${list}</ul></div>`;
     }
     function polReasons() {
         const rs = (polCounts().reasons || []).slice(0, 12);
         if (!rs.length) return "";
-        const row = (r) => `<li class="pol-reason" data-testid="policy-reason" data-code="${esc(r.code)}"><span class="pol-rtext">${esc(r.text)}</span><span class="num">${esc(num(r.decisions))} decision${r.decisions === 1 ? "" : "s"}</span><span class="num slls-p2f-muted">${esc(num(r.ops))} operation${r.ops === 1 ? "" : "s"}</span><span>${r.suggest ? `<button class="slls-p2f-link" data-pol-suggest="${esc(r.code)}" data-testid="policy-suggest">${esc(r.suggest.label)}</button>` : ""}</span></li>`;
+        const row = (r) => `<li class="pol-reason" data-testid="policy-reason" data-code="${esc(r.code)}"><span class="pol-rtext">${esc(r.text)}</span><span class="num">${esc(num(r.decisions))} decision${r.decisions === 1 ? "" : "s"}</span><span class="num slls-p2f-muted">${esc(num(r.ops))} operation${r.ops === 1 ? "" : "s"}</span><span>${(r.suggestions || (r.suggest ? [r.suggest] : [])).map((sg, i) => `<button class="slls-p2f-link" data-pol-suggest="${esc(r.code)}" data-pol-suggest-i="${i}" data-testid="policy-suggest">${esc(sg.label)}</button>`).join('<span class="slls-p2f-muted"> \u00b7 </span>')}</span></li>`;
         const more = rs.length > 3 ? `<details class="pol-rmore"${s.polReasonsOpen ? " open" : ""} data-pol-reasons-more><summary>${esc(num(rs.length - 3))} more reason${rs.length - 3 === 1 ? "" : "s"}</summary><ul class="pol-reasons-list">${rs.slice(3).map(row).join("")}</ul></details>` : "";
         return `<div class="pol-reasons" data-testid="policy-reasons"><div class="slls-p2f-muted">Left because:</div><ul class="pol-reasons-list">${rs.slice(0, 3).map(row).join("")}</ul>${more}</div>`;
     }
-    function polApplySuggest(code) {
+    function polApplySuggest(code, i) {
         const r = (polCounts().reasons || []).find((x) => x.code === code);
-        if (!r || !r.suggest) return;
+        const sg = r && ((r.suggestions || [])[i || 0] || r.suggest);
+        if (!sg) return;
         const d = polDraft();
-        if (r.suggest.rule && !(d.user_rules || []).some((x) => x.id === r.suggest.rule.id)) d.user_rules = (d.user_rules || []).concat([Object.assign({ enabled: true }, r.suggest.rule)]);
-        Object.entries(r.suggest.edit || {}).forEach(([id, e]) => { d.edits[id] = Object.assign({}, d.edits[id], e); });
+        if (sg.rule && !(d.user_rules || []).some((x) => x.id === sg.rule.id)) d.user_rules = (d.user_rules || []).concat([Object.assign({ enabled: true }, sg.rule)]);
+        Object.entries(sg.edit || {}).forEach(([id, e]) => { d.edits[id] = Object.assign({}, d.edits[id], e); });
         s.dtab = "policy"; s.polTab = "rules";
         polSimulate();
     }
@@ -1524,7 +1544,7 @@ function render({ model, el }) {
         const parts = polBuckets(c);
         const diff = s.polDirty && p.sim && p.sim.diff ? ` \u00b7 this draft changes ${num(p.sim.diff.decisions)} decision(s) and ${num(p.sim.diff.outcomes)} outcome(s)${p.sim.new_workspaces ? ` and would plan ${num(p.sim.new_workspaces)} new workspace(s)` : ""}` : "";
         const err = s.polDirty && p.sim && p.sim.error ? `<div class="slls-p2f-note bad">${p.sim.error.map(esc).join("<br>")}</div>` : "";
-        return `<div class="pol-strip" data-testid="policy-strip" role="status" aria-live="polite">${polLeftLead(c)} \u00b7 ${parts.map(polChip).join(" \u00b7 ")}${s.polSimulating ? ' \u00b7 <span class="slls-p2f-muted">simulating\u2026</span>' : ""}<span class="slls-p2f-muted">${esc(diff)}</span></div>${polReasons()}${err}`;
+        return `<div class="pol-strip" data-testid="policy-strip" role="status" aria-live="polite">${polLeftLead(c)} \u00b7 ${parts.map(polChip).join(" \u00b7 ")}${s.polSimulating ? ' \u00b7 <span class="slls-p2f-muted">simulating\u2026</span>' : ""}<span class="slls-p2f-muted">${esc(diff)}</span></div>${polOutReasons(c)}${polReasons()}${err}`;
     }
     function polTitle(r) {
         const params = r.params || {};
@@ -1544,7 +1564,7 @@ function render({ model, el }) {
         return `<div class="pol-rule ${r.enabled ? "" : "off"}" data-testid="policy-rule" data-rule="${esc(r.id)}">
             <label class="slls-p2f-check" style="margin:0" title="${r.enabled ? "On" : "Off"}"><input type="checkbox" data-pol-enabled="${esc(r.id)}" ${r.enabled ? "checked" : ""} aria-label="Rule on: ${esc(r.title)}"></label>
             <div class="pol-sentence"><span>${polTitle(r)}</span> ${extra}
-                <div class="slls-p2f-muted pol-meta">${r.layer === "mine" ? '<span class="slls-p2f-pill">mine</span> ' : r.edited ? '<span class="slls-p2f-pill warn">edited</span> ' : ""}${r.safety ? '<span class="slls-p2f-pill bad" title="A safety rule: an ask, defer or hide that no settle overrides">safety</span> ' : ""}${esc(num(st.applies))} apply \u00b7 ${esc(num(st.matches))} match${st.exceptions ? ` \u00b7 ${esc(num(st.exceptions))} exception(s)` : ""}${st.conflicts ? ` \u00b7 <span class="bad">${esc(num(st.conflicts))} conflict(s)</span>` : ""}${st.applies ? ` \u00b7 <button class="slls-p2f-link" data-pol-byrule="${esc(r.id)}">By rule</button>` : ""}${r.rationale || refs ? ` <details class="slls-p2f-inline"><summary>Why</summary>${r.rationale ? `<div>${esc(r.rationale)}</div>` : ""}${refs ? `<div>${refs}</div>` : ""}</details>` : ""}</div></div>
+                <div class="slls-p2f-muted pol-meta">${r.layer === "mine" ? '<span class="slls-p2f-pill">mine</span> ' : r.edited ? '<span class="slls-p2f-pill warn">edited</span> ' : ""}${r.safety ? '<span class="slls-p2f-pill bad" title="A safety rule: an ask, defer or hide that no settle overrides">safety</span> ' : ""}${st.groups ? `${esc(num(st.groups))} source group(s) or concept(s) decided by it` : `${esc(num(st.wins != null ? st.wins : st.applies))} decided by it`}${st.also ? ` (${esc(num(st.also))} more matched, a higher rule decided)` : ""} \u00b7 ${esc(num(st.matches))} match${st.exceptions ? ` \u00b7 ${esc(num(st.exceptions))} exception(s)` : ""}${st.conflicts ? ` \u00b7 <span class="bad">${esc(num(st.conflicts))} conflict(s)</span>` : ""}${st.wins || st.exceptions ? ` \u00b7 <button class="slls-p2f-link" data-pol-byrule="${esc(r.id)}">By rule</button>` : ""}${r.rationale || refs ? ` <details class="slls-p2f-inline"><summary>Why</summary>${r.rationale ? `<div>${esc(r.rationale)}</div>` : ""}${refs ? `<div>${refs}</div>` : ""}</details>` : ""}</div></div>
             <select class="slls-p2f-input pol-out" data-pol-outcome="${esc(r.id)}" aria-label="Outcome of: ${esc(r.title)}">${POL_OUT.map((o) => `<option value="${o}" ${o === r.outcome ? "selected" : ""}>${esc(POL_OUT_TEXT[o])}</option>`).join("")}</select>
             ${r.layer === "mine" ? `<button class="slls-p2f-caret" data-pol-del="${esc(r.id)}" aria-label="Remove the rule ${esc(r.title)}" title="Remove">\u00d7</button>` : ""}</div>`;
     }
@@ -1610,14 +1630,14 @@ function render({ model, el }) {
         return `<div class="pol-profiles" role="list" aria-label="Profiles">${(p.profiles || []).map((x) => {
             const o = x.outcomes || {};
             const on = x.id === pre;
-            return `<div class="pol-profile ${on ? "on" : ""}" data-testid="policy-profile" role="listitem" aria-current="${on ? "true" : "false"}" aria-label="${esc(x.name)} ${esc(x.version)}"><div class="pol-pname"><b>${esc(x.name)}</b> <span class="slls-p2f-muted">${esc(x.version)} \u00b7 ${esc(x.publisher || "")}</span>${x.id === cur ? ' <span class="slls-p2f-pill ok">adopted</span>' : ""}</div><div class="pol-pdesc" data-testid="policy-profile-summary">${esc(x.summary || x.description || "")}</div><div class="slls-p2f-muted">${POL_OUT.map((k) => `${num(o[k] || 0)} ${esc(POL_OUT_SHORT[k])}`).join(" \u00b7 ")}</div>${x.description && x.description !== x.summary ? `<details class="slls-p2f-inline pol-pmore"><summary>Details</summary><div class="slls-p2f-muted">${esc(x.description)}</div></details>` : ""}${x.id === cur ? "" : `<button class="slls-p2f-btn ${on ? "primary" : ""}" data-pol-adopt="${esc(x.id)}" data-testid="policy-adopt" ${busyAttr()}>${x.id === "microsoft-default" && !cur ? "Use Microsoft default" : `Use ${esc(x.name)}`}</button>`}</div>`;
+            return `<div class="pol-profile ${on ? "on" : ""}" data-testid="policy-profile" role="listitem" aria-current="${on ? "true" : "false"}" aria-label="${esc(x.name)} ${esc(x.version)}"><div class="pol-pname"><b>${esc(x.name)}</b> <span class="slls-p2f-muted">${esc(x.version)} \u00b7 ${esc(x.publisher || "")}</span>${x.id === cur ? ' <span class="slls-p2f-pill ok">adopted</span>' : ""}</div><div class="pol-pdesc" data-testid="policy-profile-summary">${esc(x.summary || x.description || "")}</div><div class="slls-p2f-muted" data-testid="policy-profile-rules" title="How many of its rules have each outcome. What they settle, defer or hide on your estate shows below once a profile is used.">Rules: ${POL_OUT.map((k) => `${num(o[k] || 0)} ${esc(POL_RULE_VERB[k])}`).join(" \u00b7 ")}</div>${x.description && x.description !== x.summary ? `<details class="slls-p2f-inline pol-pmore"><summary>Details</summary><div class="slls-p2f-muted">${esc(x.description)}</div></details>` : ""}${x.id === cur ? "" : `<button class="slls-p2f-btn ${on ? "primary" : ""}" data-pol-adopt="${esc(x.id)}" data-testid="policy-adopt" ${busyAttr()}>${x.id === "microsoft-default" && !cur ? "Use Microsoft default" : `Use ${esc(x.name)}`}</button>`}</div>`;
         }).join("")}</div>`;
     }
     function policyHtml() {
         const p = pol();
         if (!p.profiles) { if (!s.polAsked) { s.polAsked = true; dispatch("policy_view"); } return card(I.workflow, "Policy", '<p class="slls-p2f-hint">Loading the policy\u2026</p>'); }
         const head = p.adopted
-            ? `<div class="slls-p2f-row" style="flex-wrap:wrap"><span>Policy: <b>${esc(p.label || "My rules")}</b></span><span class="slls-p2f-muted">${esc(num(p.edits))} edit(s) \u00b7 ${esc(num(p.mine))} rule(s) of mine${p.imported ? ` \u00b7 imported from ${esc(p.imported.name)}` : ""}</span>${p.update ? `<button class="slls-p2f-btn" data-pol-update-preview data-testid="policy-update">Update available: ${esc(p.update.version)}</button>` : ""}</div>`
+            ? `<div class="slls-p2f-row" style="flex-wrap:wrap"><span>Policy: <b>${esc(p.label || "My rules")}</b></span><span class="slls-p2f-muted">${esc(num(p.edits))} edit(s) \u00b7 ${esc(num(p.mine))} rule(s) of mine \u00b7 <button class="slls-p2f-link" data-dtab-go="rules" data-testid="policy-exceptions-count">${esc(num((p.exceptions || {}).count || 0))} exception(s)</button>${p.imported ? ` \u00b7 imported from ${esc(p.imported.name)}` : ""}</span>${p.update ? `<button class="slls-p2f-btn" data-pol-update-preview data-testid="policy-update">Update available: ${esc(p.update.version)}</button>` : ""}</div>`
             : `<p class="slls-p2f-hint">Decide recurring questions once, as rules. Rules decide; nothing is approved or written until you approve it in Run. Microsoft default makes today's recommendations explicit.</p>`;
         const upd = p.update_diff ? banner("", I.info, `Version ${esc(p.update_diff.version)} would change ${esc(num(p.update_diff.diff.decisions))} decision(s) and ${esc(num(p.update_diff.diff.outcomes))} outcome(s) (${Object.entries(p.update_diff.diff.moves || {}).slice(0, 4).map(([k, v]) => `${esc(k)}: ${esc(num(v))}`).join(", ")}). Your edits and rules stay. <button class="slls-p2f-btn" data-pol-update-adopt ${busyAttr()}>Adopt the update</button>`) : "";
         const checks = (p.checks || []).map((c) => banner("warn", I.alert, `${esc(c.text)}${c.ref ? ` <a href="${esc(c.ref)}" target="_blank" rel="noopener noreferrer">Learn more</a>` : ""}`)).join("");
@@ -1646,9 +1666,9 @@ function render({ model, el }) {
     function byRuleHtml() {
         const p = pol();
         if (!p.adopted) return card(I.workflow, "By rule", `<p class="slls-p2f-hint">No policy yet. <button class="slls-p2f-link" data-dtab-go="policy">Choose a policy</button></p>`);
-        const rules = (p.rules || []).filter((r) => r.applies);
+        const rules = (p.rules || []).filter((r) => r.wins || r.exceptions);
         const br = p.byrule || {};
-        const list = rules.map((r) => `<button class="slls-p2f-queue ${br.rule === r.id ? "active" : ""}" data-pol-byrule="${esc(r.id)}">${esc(r.title)}<span class="n">${esc(num(r.applies))}</span></button>`).join("");
+        const list = rules.map((r) => `<button class="slls-p2f-queue ${br.rule === r.id ? "active" : ""}" data-pol-byrule="${esc(r.id)}">${esc(r.title)}<span class="n">${esc(num(r.wins))}</span></button>`).join("");
         const rows = (br.rows || []).map((o) => {
             const n = o.policy || {};
             const why = n.title ? `${esc(POL_OUT_TEXT[n.outcome] || n.outcome)}: ${esc(n.title)}${polMatched(n) ? `<div class="slls-p2f-muted">because ${polMatched(n)}</div>` : ""}${n.waiting ? ` <span class="slls-p2f-muted">(not settled: ${esc(n.waiting)})</span>` : ""}` : (o.review || {}).reason ? esc(o.review.reason) : "";
@@ -1656,7 +1676,17 @@ function render({ model, el }) {
             return `<tr><td>${esc(o.title)}<div class="slls-p2f-muted">${esc(kindText(o.kind))}</div></td><td>${esc(label(o.status))}</td><td>${why}</td><td>${act}</td></tr>`;
         });
         const pagerHtml = br.total > 50 ? `<div class="slls-p2f-row"><button class="slls-p2f-btn" data-pol-byrule-page="${Math.max(0, (br.offset || 0) - 50)}" ${br.offset ? "" : "disabled"}>Previous</button><span class="slls-p2f-muted">${esc(num((br.offset || 0) + 1))}\u2013${esc(num(Math.min(br.total, (br.offset || 0) + 50)))} of ${esc(num(br.total))}</span><button class="slls-p2f-btn" data-pol-byrule-page="${(br.offset || 0) + 50}" ${(br.offset || 0) + 50 < br.total ? "" : "disabled"}>Next</button></div>` : "";
-        return card(I.workflow, "By rule", `<p class="slls-p2f-hint">What each rule decided, with why. Make exception records your own decision instead; Reset to policy hands it back.</p>${polStrip()}<div class="pol-byrule"><div class="pol-byrule-list">${list || '<div class="slls-p2f-muted">No rule applies yet.</div>'}</div><div class="pol-byrule-ops" data-testid="policy-byrule">${br.rule ? pagerHtml + table(["Operation", "Status", "Why", ""], rows, "No operations.") : '<div class="slls-p2f-muted">Choose a rule to see its operations.</div>'}</div></div>`);
+        const exc = ((p.exceptions || {}).rows || []).filter((x) => br.rule && x.rule === br.rule);
+        const excHtml = exc.length ? `<div class="slls-p2f-note" data-testid="byrule-exceptions"><b>${esc(num(exc.length))} exception(s) to this rule</b>${exc.slice(0, 20).map((x) => `<div class="slls-p2f-row"><span>${esc(x.label)}</span><span class="slls-p2f-muted">${esc(label(x.aspect || "policy"))}</span><button class="slls-p2f-btn" data-pol-reset-op="${esc(x.op_id || x.subject)}" ${x.aspect ? `data-aspect="${esc(x.aspect)}"` : ""} data-testid="byrule-reset" ${busyAttr()}>Reset to policy</button></div>`).join("")}</div>` : "";
+        const alsoHtml = br.rule && br.also ? `<div class="slls-p2f-muted" data-testid="byrule-also">It also matched ${esc(num(br.also))} operation(s) that a higher-ranked rule decided.</div>` : "";
+        return card(I.workflow, "By rule", `<p class="slls-p2f-hint">What each rule decided (the operations it won), with why. Make exception records your own decision instead; each exception then shows a Reset to policy button that hands it back.</p>${polStrip()}${alsoHtml}${excHtml}<div class="pol-byrule"><div class="pol-byrule-list">${list || '<div class="slls-p2f-muted">No rule applies yet.</div>'}</div><div class="pol-byrule-ops" data-testid="policy-byrule">${br.rule ? pagerHtml + table(["Operation", "Status", "Why", ""], rows, "No operations.") : '<div class="slls-p2f-muted">Choose a rule to see its operations.</div>'}</div></div>`);
+    }
+    // The person's exceptions to the policy, each handed back with Reset to policy.
+    function polExceptionsCard() {
+        const ex = pol().exceptions || {};
+        if (!pol().adopted) return "";
+        const rows = (ex.rows || []).map((x) => `<tr data-testid="exception-row"><td>${esc(x.label)}<div class="slls-p2f-muted">${esc(kindText(x.kind))}</div></td><td>${esc(x.title || x.rule || "")}</td><td>${esc(x.aspect ? label(x.aspect) : "the rule's outcome")}</td><td><button class="slls-p2f-btn" data-pol-reset-op="${esc(x.op_id || x.subject)}" ${x.aspect ? `data-aspect="${esc(x.aspect)}"` : ""} data-testid="exception-reset" ${busyAttr()}>Reset to policy</button></td></tr>`);
+        return `<div data-testid="policy-exceptions">${card(I.workflow, `Exceptions to the policy (${num(ex.count || 0)})`, `<p class="slls-p2f-hint">Where your own decision replaces a rule's. Reset to policy hands it back to the rule.</p>` + table(["Operation", "Rule", "What you decided yourself", ""], rows, "No exceptions: every rule decides what it matches."))}</div>`;
     }
     function polLeftBar() {
         const p = pol();
@@ -1691,6 +1721,7 @@ function render({ model, el }) {
         return `<div class="slls-p2f-note" data-testid="detail-policy"><b>${esc(POL_OUT_TEXT[n.outcome] || n.outcome)}</b> by the rule <b>${esc(n.title)}</b> (${esc(n.profile_label || n.profile || "")}${n.layer === "mine" ? ", your rule" : ""}) \u00b7 rule confidence ${esc(n.confidence || "")} \u00b7 the recommender alone: ${esc(n.rec_confidence || "no recommendation")}${n.settled ? " \u00b7 settled" : n.waiting ? ` \u00b7 not settled: ${esc(n.waiting)}` : ""}${n.exception ? " \u00b7 your own decision applies" : ""}</div>${notes}<div class="slls-p2f-row">${n.exception ? `<button class="slls-p2f-btn" data-pol-reset-op="${esc(op.op_id)}" ${busyAttr()}>Reset to policy</button>` : `<button class="slls-p2f-btn" data-pol-exc="${esc(op.op_id)}" data-testid="detail-exception" ${busyAttr()}>Make exception</button>`}${aspects ? `<span class="slls-p2f-muted">Decided by it: ${aspects}</span>` : ""}</div>`;
     }
     function policyClick(event) {
+        if (connsClick(event)) return true;
         const t = (sel) => event.target.closest(sel);
         let b;
         if ((b = t("[data-pol-adopt]"))) { s.polPick = b.dataset.polAdopt; polDiscard(); dispatch("policy_adopt", { profile: b.dataset.polAdopt }); return true; }
@@ -1707,10 +1738,12 @@ function render({ model, el }) {
         if ((b = t("[data-pol-del]"))) { const d = polDraft(); d.user_rules = (d.user_rules || []).filter((r) => r.id !== b.dataset.polDel); polSimulate(); return true; }
         if ((b = t("[data-pol-byrule]"))) { s.dtab = "byrule"; dispatch("policy_byrule", { rule: b.dataset.polByrule, offset: 0 }); drawDecide(); return true; }
         if ((b = t("[data-pol-byrule-page]"))) { dispatch("policy_byrule", { rule: (pol().byrule || {}).rule, offset: Number(b.dataset.polByrulePage) || 0 }); return true; }
-        if ((b = t("[data-pol-exc]"))) { dispatch("policy_exception", { op_id: b.dataset.polExc }); return true; }
+        if ((b = t("[data-pol-exc]"))) { dispatch("policy_exception", b.dataset.aspect ? { op_id: b.dataset.polExc, aspect: b.dataset.aspect, value: null } : { op_id: b.dataset.polExc }); return true; }
         if ((b = t("[data-pol-reset-op]"))) { dispatch("policy_reset_op", { op_id: b.dataset.polResetOp, aspect: b.dataset.aspect || null }); return true; }
         if ((b = t("[data-pol-rule-from]"))) { s.dtab = "policy"; s.polTab = "rules"; dispatch("policy_rule_from", { id: b.dataset.polRuleFrom, label: b.dataset.label }); drawDecide(); return true; }
-        if ((b = t("[data-pol-suggest]"))) { polApplySuggest(b.dataset.polSuggest); return true; }
+        if ((b = t("[data-pol-open]"))) { s.polOpen = s.polOpen === b.dataset.polOpen ? null : b.dataset.polOpen; drawDecide(); return true; }
+        if (t("[data-pol-hidden-list]")) { s.dtab = "all"; s.allMode = "ops"; s.where = false; s.pick = {}; s.allSel = null; dispatch("view", { view: "groups", policy_hidden: true }); drawDecide(); return true; }
+        if ((b = t("[data-pol-suggest]"))) { polApplySuggest(b.dataset.polSuggest, Number(b.dataset.polSuggestI || 0)); return true; }
         if ((b = t("[data-pol-reasons-more] > summary"))) { s.polReasonsOpen = !b.parentElement.open; return false; }
         if ((b = t("[data-pol-auto]"))) { dispatch("policy_make_automatic", { id: b.dataset.polAuto }); return true; }
         if (t("[data-pol-approve-open]")) { s.polApproveOpen = true; dispatch("policy_approve_preview", {}); drawExecute(); return true; }
@@ -1726,6 +1759,7 @@ function render({ model, el }) {
         return false;
     }
     function policyChange(event) {
+        if (connsChange(event)) return true;
         const el = event.target;
         const d = () => polDraft();
         if (el.matches("[data-pol-enabled]")) { const id = el.dataset.polEnabled; const mine = (d().user_rules || []).find((r) => r.id === id); if (mine) mine.enabled = el.checked; else d().edits[id] = Object.assign({}, d().edits[id], { enabled: el.checked }); polSimulate(); return true; }
@@ -2013,7 +2047,7 @@ function render({ model, el }) {
     const whyHtml = (r, text) => text ? `<details class="gl-why" data-testid="wl-why"><summary>Why this is ${esc((TIER_TEXT[r.conf || r.tier] || "").replace(" confidence", "") || "the suggestion")}${r.conf && r.conf !== "guided" ? " confidence" : ""}</summary><p>${esc(text)}</p></details>` : "";
     function wlHeading(r) {
         if (r.type === "dest") return `Where it lands: ${r.title || r.label}`;
-        if (r.type === "defer" || r.type === "curate" || r.type === "template") return r.title;
+        if (r.type === "defer" || r.type === "curate" || r.type === "template" || r.type === "conns") return r.title;
         if (r.type === "review") return `Review: ${r.title}`;
         if (r.guided) return `Land by hand: ${r.title || r.label}`;
         if ((r.decisions || []).some((d) => d.aspect === "connection")) return `Connection for ${r.title || r.label}`;
@@ -2184,6 +2218,79 @@ function render({ model, el }) {
             ${cur ? itemsHtml(r) : ""}${whyHtml(r, r.reason)}
             <details class="slls-p2f-inline"><summary>Make this a rule\u2026</summary><div class="slls-p2f-row" style="margin-top:6px"><input class="slls-p2f-input" data-rule-name placeholder="Rule name" aria-label="Rule name">${d ? `<button class="slls-p2f-btn" data-rule-preview="${esc(JSON.stringify(scope))}" data-intent="${esc(d.intent)}" data-aspect="${esc(d.aspect)}" ${busyAttr()}>Preview the rule</button>` : ""}</div><div class="slls-p2f-muted">A rule also covers matching operations that appear later; one with its own decision keeps it.</div></details></div>`;
     }
+    // Every source account with no matching connection, as one decision (FR-94).
+    function wlConnsCard(r) {
+        s.connsSel = s.connsSel || {};
+        s.connsPick = s.connsPick || {};
+        const conns = model.get("connections") || [];
+        if (!conns.length && !s.connLoaded) {
+            s.connLoaded = "loading";
+            setTimeout(() => { dispatch("load_connections", { auto: true }); setTimeout(() => { s.connLoaded = "done"; if (dtab() === "worklist") drawDecide(); }, 2500); }, 0);
+        }
+        const accounts = r.accounts || [];
+        const picked = accounts.filter((a) => s.connsSel[a.id]);
+        const pickOf = connsPickOf;
+        const opts = (a, cur) => {
+            const m = wlConnMatch({ label: a.label, count: a.count });
+            const list = (m.rows.length ? m.rows.map((x) => x.c) : conns).slice(0, 60);
+            return `<option value="">Choose\u2026</option>` + list.map((c) => `<option value="${esc(c.id)}" ${cur === c.id ? "selected" : ""}>${esc(c.name || c.id)}</option>`).join("");
+        };
+        const rows = accounts.map((a) => {
+            const cur = pickOf(a);
+            return `<tr data-testid="conns-row"><td><input type="checkbox" data-conns-sel="${esc(a.id)}" ${s.connsSel[a.id] ? "checked" : ""} aria-label="Select ${esc(a.label)}"></td><td>${esc(a.account || a.label)}<div class="slls-p2f-muted">${esc(a.source)}</div></td><td class="num">${esc(num(a.count))}</td><td><select class="slls-p2f-input" data-conns-pick="${esc(a.id)}" aria-label="Connection for ${esc(a.label)}">${opts(a, cur)}</select></td></tr>`;
+        });
+        const allOn = accounts.length && picked.length === accounts.length;
+        const chosen = accounts.filter((a) => pickOf(a)).length;
+        const one = `<select class="slls-p2f-input" data-conns-one aria-label="One connection for the selected accounts"><option value="">One connection for the selected\u2026</option>${conns.slice(0, 200).map((c) => `<option value="${esc(c.id)}">${esc(c.name || c.id)}</option>`).join("")}</select>`;
+        const sug = ((pol().counts || {}).reasons || []).find((x) => x.code === "connection") || {};
+        const tasks = (sug.suggestions || []).find((x) => x.rule && x.rule.then && x.rule.then.task === "connection");
+        const note = `<div class="gl-note" data-testid="conns-note">${gi("connection")}<span>No Fabric connection you can use names these accounts in its endpoint. Choose one per account (the best match is preselected), use one connection for the selected accounts, defer them, or make guided tasks so someone creates the connections. The tool never creates connections or reuses source credentials.</span></div>`;
+        const more = (r.accounts_total || 0) > accounts.length ? `<p class="slls-p2f-muted">The ${esc(num(accounts.length))} largest of ${esc(num(r.accounts_total))} accounts are listed.</p>` : "";
+        const status = !conns.length ? `<div class="slls-p2f-muted" data-testid="wl-conn-status">${s.connLoaded === "done" ? "No connections were listed for you." : "Loading your connections\u2026"}</div>` : "";
+        const sel = picked.length ? picked : [];
+        return wlMapping(r) + note + status + `<div class="slls-p2f-toolbar" data-testid="conns-tools"><label class="slls-p2f-check" style="margin:0"><input type="checkbox" data-conns-all ${allOn ? "checked" : ""}><span>All ${esc(num(accounts.length))}</span></label>${one}<button class="slls-p2f-btn" data-conns-one-apply ${sel.length && s.connsOne ? busyAttr() : "disabled"}>Use it for ${esc(num(sel.length))} selected</button><button class="slls-p2f-btn primary" data-conns-apply data-testid="conns-apply" ${(sel.length ? sel : accounts).some((a) => pickOf(a)) ? busyAttr() : "disabled"}>${G.check}<span>Apply the chosen connections (${esc(num((sel.length ? sel : accounts).filter((a) => pickOf(a)).length))})</span></button><button class="slls-p2f-btn" data-conns-defer data-testid="conns-defer" ${busyAttr()}>Defer ${sel.length ? `${esc(num(sel.length))} selected` : "all"}</button>${tasks ? `<button class="slls-p2f-btn" data-pol-suggest="connection" data-pol-suggest-i="${esc((sug.suggestions || []).indexOf(tasks))}" data-testid="conns-tasks">Make guided tasks for all</button>` : ""}</div>` +
+            table(["", "Account", "Items", "Connection"], rows, "") + more + `<div class="slls-p2f-muted">${esc(num(chosen))} of ${esc(num(accounts.length))} have a connection chosen.</div>` + whyHtml(r, r.why);
+    }
+    function connsPickOf(a) {
+        s.connsPick = s.connsPick || {};
+        if (s.connsPick[a.id] != null) return s.connsPick[a.id];
+        const rec = wlConnMatch({ label: a.label, count: a.count }).rec;
+        return rec && rec.confidence !== "low" ? rec.value : "";
+    }
+    function connsClick(event) {
+        const t = (sel) => event.target.closest(sel);
+        const row = wlCurrent().row || {};
+        if (row.type !== "conns") return false;
+        const accounts = row.accounts || [];
+        const sel = accounts.filter((a) => (s.connsSel || {})[a.id]);
+        const scope = sel.length ? sel : accounts;
+        const item = (a, value) => ({ group: a.group, sub: a.sub, count: a.ops, digest: a.digest, value });
+        if (t("[data-conns-one-apply]")) {
+            if (!s.connsOne || !sel.length) return true;
+            sel.forEach((a) => { s.connsPick[a.id] = s.connsOne; });
+            dispatch("wl_conns", { items: sel.map((a) => item(a, s.connsOne)) });
+            return true;
+        }
+        if (t("[data-conns-apply]")) {
+            const items = scope.map((a) => item(a, connsPickOf(a))).filter((x) => x.value);
+            if (items.length) dispatch("wl_conns", { items });
+            return true;
+        }
+        if (t("[data-conns-defer]")) { dispatch("wl_conns", { op: "defer", items: scope.map((a) => item(a)) }); return true; }
+        return false;
+    }
+    function connsChange(event) {
+        const el = event.target;
+        if (el.matches("[data-conns-sel]")) { s.connsSel = s.connsSel || {}; s.connsSel[el.dataset.connsSel] = el.checked; drawDecide(); return true; }
+        if (el.matches("[data-conns-all]")) { s.connsSel = {}; if (el.checked) ((wlCurrent().row || {}).accounts || []).forEach((a) => { s.connsSel[a.id] = true; }); drawDecide(); return true; }
+        if (el.matches("[data-conns-pick]")) { s.connsPick = s.connsPick || {}; s.connsPick[el.dataset.connsPick] = el.value; drawDecide(); return true; }
+        if (el.matches("[data-conns-one]")) { s.connsOne = el.value; drawDecide(); return true; }
+        return false;
+    }
+    function connsItems(sel, withValue) {
+        const accounts = (wlCurrent().row || {}).accounts || [];
+        return accounts.filter((a) => !sel.length || sel.includes(a.id)).map((a) => ({ group: a.group, sub: a.sub, count: a.ops, digest: a.digest, value: withValue ? withValue(a) : undefined })).filter((x) => !withValue || x.value);
+    }
     function worklistHtml(dv) {
         const { rows, at, row } = wlCurrent();
         const w = wlData();
@@ -2193,7 +2300,7 @@ function render({ model, el }) {
         const confirm = s.confirm ? banner("", I.alert, `${esc(s.confirm.text)} <button class="slls-p2f-btn primary" data-confirm ${busyAttr()}>Confirm</button> <button class="slls-p2f-btn" data-confirm-cancel>Cancel</button>`) : "";
         const tierName = ((w.tiers || []).find((x) => x[0] === row.tier) || [0, TIER_TEXT[row.tier] || ""])[1];
         const eyebrow = `<div class="slls-p2f-wl-eyebrow gl-eyebrow"><span class="gl-dot t-${esc(row.tier)}"></span><span>${esc(tierName)} \u00b7 decision ${esc(num(at + 1))} of ${esc(num(w.rows_total || rows.length))}${s.wlSkip && s.wlSkip[row.id] ? " \u00b7 postponed" : ""}</span>${row.done ? '<span class="gl-pill o-later">Deferred</span>' : tierPill(row.conf)}</div>`;
-        const body = row.type === "dest" ? wlDestCard(row) : row.type === "defer" ? wlDeferCard(row) : row.type === "curate" ? wlCurateCard(row) : row.type === "template" ? wlTemplateCard(row) : row.type === "review" ? wlReviewCard(row) : wlGroupCard(row);
+        const body = row.type === "conns" ? wlConnsCard(row) : row.type === "dest" ? wlDestCard(row) : row.type === "defer" ? wlDeferCard(row) : row.type === "curate" ? wlCurateCard(row) : row.type === "template" ? wlTemplateCard(row) : row.type === "review" ? wlReviewCard(row) : wlGroupCard(row);
         const side = s.side ? (detailHtml() || `<aside class="slls-p2f-detail slls-p2f-detail-empty" aria-label="Operation details">${K.empty("inbox", "Details", "Open an item to see its details, its curation, comments and agent suggestions here.")}</aside>`) : "";
         const norule = pol().adopted && !["template", "review"].includes(row.type) && !row.done ? `<div class="pol-norule" data-testid="wl-no-rule">No rule settles this \u00b7 <button class="slls-p2f-link" data-pol-rule-from="${esc(row.id)}" data-label="${esc(row.label || row.title || "")}">Make a rule from this</button></div>` : "";
         return templateBar(w.template) + `<div class="slls-p2f-wl gl-wl ${side ? "with-side" : ""}">${wlRail(rows, at)}<div class="slls-p2f-card slls-p2f-wl-card gl-card" data-testid="wl-card">${confirm}${eyebrow}<h2>${esc(wlHeading(row))}</h2>${askBandHtml(row)}${body}${norule}${askFormHtml(row)}</div>${side}</div>${pickerHtml()}`;
@@ -2280,7 +2387,7 @@ function render({ model, el }) {
         if (dtab() === "byrule") { box.innerHTML = conns0 + heroHtml(dv) + subtabsHtml(dv) + byRuleHtml(); return; }
         if (dtab() === "worklist") { box.innerHTML = conns0 + heroHtml(dv) + subtabsHtml(dv) + polLeftBar() + worklistHtml(dv); return; }
         if (dtab() === "where") { box.innerHTML = conns0 + heroHtml(dv) + subtabsHtml(dv) + whereHtml(); return; }
-        if (dtab() === "rules") { box.innerHTML = conns0 + heroHtml(dv) + subtabsHtml(dv) + (rulesHtml(dv) || "") + ((dv.rules || []).length || dv.rule_preview ? "" : card(I.workflow, "Rules", `<p class="slls-p2f-hint">A rule records one decision for every operation that matches, now and later. Make one from a decision in the Worklist.</p>`)) + viewsCard(dv); return; }
+        if (dtab() === "rules") { box.innerHTML = conns0 + heroHtml(dv) + subtabsHtml(dv) + (rulesHtml(dv) || "") + ((dv.rules || []).length || dv.rule_preview ? "" : card(I.workflow, "Rules", `<p class="slls-p2f-hint">A rule records one decision for every operation that matches, now and later. Make one from a decision in the Worklist.</p>`)) + polExceptionsCard() + viewsCard(dv); return; }
         if ((s.allMode || "objects") !== "ops") {
             const det = detailHtml();
             box.innerHTML = conns0 + heroHtml(dv) + subtabsHtml(dv) + `<div class="gl-objwrap ${det ? "with-detail" : ""}"><div class="gl-objmain">${objectsHtml("decide")}</div>${det}</div>`;
@@ -2342,9 +2449,9 @@ function render({ model, el }) {
     function guidedTasksCard() {
         const c = pol().adopted ? (pol().counts || {}) : {};
         if (!c.guided) return "";
-        const rows = (c.guided_groups || []).map((g) => `<tr><td>${esc(g.source || "Other")}</td><td>${esc(g.account || "")}</td><td class="num">${esc(num(g.count))}</td></tr>`);
+        const rows = (c.guided_groups || []).map((g) => `<tr><td>${esc(g.source || "Other")}</td><td>${esc(g.account || "")}</td><td>${g.task === "connection" ? "Create a Fabric connection to it, then choose it in Decide" : "Follow the guided steps, then acknowledge"}</td><td class="num">${esc(num(g.count))}</td></tr>`);
         const more = (c.guided_sources || 0) > rows.length ? `<p class="slls-p2f-muted">The ${esc(num(rows.length))} largest of ${esc(num(c.guided_sources))} sources are listed.</p>` : "";
-        return `<div data-testid="run-guided">${card(I.workflow, `Guided work: ${num(c.guided)} task(s)`, `<p class="slls-p2f-hint">These need someone to act in the Fabric portal or the source, following the steps in each item; nothing here is a decision and the tool writes nothing for them. Acknowledge each in Decide &gt; All items once it is done.</p>${table(["Source", "Account", "Tasks"], rows, "")}${more}`, `<button class="slls-p2f-btn" data-home-go="decide" data-home-queue="needs" data-home-kind="guided_landing" data-testid="run-guided-open">Open in All items</button>`)}</div>`;
+        return `<div data-testid="run-guided">${card(I.workflow, `Guided work: ${num(c.guided)} task(s)`, `<p class="slls-p2f-hint">These need someone to act in the Fabric portal or the source, following the steps in each item; nothing here is a decision and the tool writes nothing for them. Acknowledge each in Decide &gt; All items once it is done.</p>${table(["Source", "Account", "Task", "Operations"], rows, "")}${more}`, `<button class="slls-p2f-btn" data-home-go="decide" data-home-queue="needs" data-home-kind="guided_landing" data-testid="run-guided-open">Open in All items</button>`)}</div>`;
     }
     // Work handed to someone who can run it (FR-30, FR-44): what was asked of this person,
     // and what this person cannot run, by workspace, with who can.
@@ -3686,6 +3793,12 @@ function render({ model, el }) {
     // the update that ends the step; the controls can then be unlocked here. A step
     // that is still running keeps its order: the notebook runs one action at a time.
     s.heardAt = Date.now();
+    // A view restored from a saved notebook after the kernel restarted belongs to a
+    // widget that no longer exists there: anything it sends makes the kernel print
+    // "No such comm" (seen in Fabric, above the new widget). It sends nothing on its
+    // own until its kernel has spoken to it.
+    s.kernelHeard = false;
+    ["status", "busy", "progress", "plan", "done", "policy", "home", "connections"].forEach((name) => model.on(`change:${name}`, () => { s.kernelHeard = true; }));
     ["status", "busy", "progress", "plan", "execution", "snapshot", "connection", "undo", "history", "tasks", "readiness", "closeout", "assessment", "device_code", "suggestions", "decide", "detail", "dest_view", "dest_pick", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => { s.heardAt = Date.now(); }));
     s.exportParts = {};
     model.on("change:export", () => {
@@ -4095,6 +4208,7 @@ REPLANNING = frozenset(
         "undo_plan",
         "dest_set",
         "dest_accept",
+        "wl_conns",
     }
 )
 # Paging, drilling down, opening details and checking for others' suggestions.
@@ -5259,6 +5373,18 @@ class MigrationController(DestinationsMixin, PolicyMixin):
                 )
                 return None
             return [r for r in self.rows if r["op_id"] in wanted]
+        if isinstance(selection.get("parts"), list):
+            # Several Worklist decisions at once (the accounts of the connections
+            # card): each must still be exactly what was shown.
+            rows: List[Dict[str, Any]] = []
+            for part in selection["parts"][:2000]:
+                found = self._selection_rows(
+                    {"selection": {"all": dict(part or {}, wl=True)}}
+                )
+                if found is None:
+                    return None
+                rows.extend(found)
+            return rows
         if isinstance(selection.get("all"), dict):
             scope = selection["all"]
             if scope.get("wl"):
@@ -5434,6 +5560,81 @@ class MigrationController(DestinationsMixin, PolicyMixin):
             )
             + ". Approvals of changed operations no longer apply; nothing changed in Fabric.",
             "error" if reasons else "success",
+        )
+
+    def wl_conns(self, data: Dict[str, Any]) -> None:
+        """The connections card (FR-94): the connection chosen for each selected source
+        account, or every selected account deferred, recorded as one change. Each
+        account's operations must be exactly the ones shown."""
+
+        from sempy_labs.migration._purview_to_fabric._proposals import (
+            ProposalError,
+            apply_direct,
+            check_changes,
+        )
+
+        session = self._require_session()
+        items = [i for i in data.get("items") or [] if isinstance(i, dict)][:2000]
+        if not items:
+            self._status("Select the accounts first.", "error")
+            return
+        defer = data.get("op") == "defer"
+        intents: List[Dict[str, Any]] = []
+        for item in items:
+            if not defer and not item.get("value"):
+                continue
+            part = {k: item.get(k) for k in ("group", "sub", "count", "digest")}
+            rows = self._selection_rows({"selection": {"all": dict(part, wl=True)}})
+            if rows is None:
+                return
+            if defer:
+                intents += self._bulk_intents(
+                    {"op": "defer"}, rows, "No matching Fabric connection yet"
+                )
+            else:
+                intents += [
+                    {
+                        "intent": "input",
+                        "op_id": r["op_id"],
+                        "aspect": "connection",
+                        "value": item["value"],
+                    }
+                    for r in rows
+                ]
+        if not intents:
+            self._status(
+                "Choose a connection for the selected accounts first.", "error"
+            )
+            return
+        valid, reasons = check_changes(intents, self._ctx)
+        if not valid:
+            self._status(
+                "Nothing was recorded: "
+                + (reasons[0]["reason"] if reasons else "there is nothing to change."),
+                "error",
+            )
+            return
+        skipped = {r["index"] for r in reasons}
+        try:
+            result = apply_direct(
+                session,
+                [i for n, i in enumerate(intents) if n not in skipped],
+                rationale="Connections card",
+                ctx=self._ctx,
+            )
+        except ProposalError as exc:
+            self._status(f"Nothing was recorded: {exc}", "error")
+            return
+        self._publish_plan(result.get("plan"))
+        accounts = len(items)
+        self._status(
+            (
+                f"Deferred the work of {accounts:,} account(s)"
+                if defer
+                else f"Recorded the connection of {accounts:,} account(s)"
+            )
+            + f" ({result['recorded']:,} operation(s)). Nothing changed in Fabric.",
+            "success",
         )
 
     # -- P2: rules, saved views, connections, changed since the previous inventory ---------
@@ -6332,6 +6533,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
             "device_sign_in": self.device_sign_in,
             "suggestion_accept": self.suggestion_accept,
             "bulk": self.bulk,
+            "wl_conns": self.wl_conns,
             "rule_preview": self.rule_preview,
             "rule_save": self.rule_save,
             "rule_remove": self.rule_remove,
@@ -7601,6 +7803,25 @@ class MigrationController(DestinationsMixin, PolicyMixin):
 _WIDGET_CLASS = None
 
 
+class _StaleCommFilter:
+    """Drops the kernel's "No such comm" warning. A view of this tool restored from a
+    saved notebook (after the kernel restarted) still sends to the widget it showed,
+    which this kernel never had; the warning then appears above the new widget (seen in
+    Fabric). It is harmless and says nothing the person can act on."""
+
+    def filter(self, record: Any) -> bool:
+        return not str(getattr(record, "msg", "")).startswith("No such comm")
+
+
+def _quiet_stale_comms() -> None:
+    import logging
+
+    for name in ("Comm", "IPKernelApp"):
+        logger = logging.getLogger(name)
+        if not any(isinstance(f, _StaleCommFilter) for f in logger.filters):
+            logger.addFilter(_StaleCommFilter())
+
+
 def _widget_class():
     """The anywidget class, created on first use (anywidget is imported lazily)."""
 
@@ -7931,4 +8152,5 @@ def purview_to_fabric(
         # With both supplied the tool connects as soon as it renders (2-line use).
         auto_connect=bool(purview_account and lakehouse_id),
     )
+    _quiet_stale_comms()
     display(widget)

@@ -32,8 +32,23 @@ class PlanStorageError(contract.StateCompatibilityError):
     """A plan revision cannot be read back exactly from its stored rows."""
 
 
+# What a session derives about an operation from the adopted policy (FR-92): its
+# outcome and rule, and whether a review status hides it. Recomputed by every plan from
+# the recorded policy, so it is not part of a stored row: changing the policy (or
+# adopting a profile) then rewrites only the operations it actually changes.
+DERIVED_FIELDS = ("policy", "review_hidden")
+
+
+def stored_form(op: Dict[str, Any]) -> Dict[str, Any]:
+    """An operation as its row stores it (without the derived fields)."""
+
+    if not any(k in op for k in DERIVED_FIELDS):
+        return op
+    return {k: v for k, v in op.items() if k not in DERIVED_FIELDS}
+
+
 def op_hash(op: Dict[str, Any]) -> str:
-    return contract.payload_hash(op)
+    return contract.payload_hash(stored_form(op))
 
 
 def storage(plan: Dict[str, Any]) -> Dict[str, Any]:
@@ -159,7 +174,7 @@ def write_revision(
         state.put(
             "plan_operations",
             contract.make_plan_operation(
-                plan, operations[i], i, hashes[operations[i]["op_id"]]
+                plan, stored_form(operations[i]), i, hashes[operations[i]["op_id"]]
             ),
         )
     saved = state.put("plans", plan)

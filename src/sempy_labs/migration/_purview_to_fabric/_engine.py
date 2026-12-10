@@ -128,6 +128,8 @@ _ADMIN_ONLY = {
 }
 
 ProgressCallback = Callable[[int, int, str], None]
+# Governance concepts per inventory snapshot (the policy counts them on every plan).
+_CONCEPT_COUNTS: Dict[Any, Dict[str, Dict[str, Any]]] = {}
 _GUID = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
@@ -1689,15 +1691,23 @@ class MigrationSession:
             self._annotate_drift(state, operations, cached=presence)
 
         self._stage("Updating the plan for what changed")
+        evaluated = False
         try:
             operations, fingerprint = incremental.patch(cache, state, post_steps)
             for _ in range(3):
+                evaluated = True
                 if not self._apply_policy(
                     state, cache.planner, operations, cache.aliases, self._stage
                 ):
                     break
                 operations, fingerprint = incremental.patch(cache, state, post_steps)
         except incremental.NotLocal as exc:
+            if not evaluated and self.policy_value() is not None:
+                # The rules decide on the plan held so far, so the full plan below is
+                # built with their decisions once, not built again for them.
+                self._apply_policy(
+                    state, cache.planner, cache.operations(), cache.aliases, self._stage
+                )
             self._stage(f"Planning every operation again ({exc})")
             plan = self.plan(progress=self.progress)
             self.last_plan_reason = str(exc)
@@ -1884,8 +1894,9 @@ class MigrationSession:
             return self.decide_many(
                 [(base, policy_rules.EXCEPTION, True)], reason="Exception to the policy"
             )
+        subject = base if aspect == "review" else op_id
         return self.decide_many(
-            [(op_id, aspect, value)], reason="Exception to the policy"
+            [(subject, aspect, value)], reason="Exception to the policy"
         )
 
     def reset_to_policy(
@@ -1898,8 +1909,10 @@ class MigrationSession:
             return self.decide_many(
                 [(base, policy_rules.EXCEPTION, None)], reason="Reset to policy"
             )
+        subject = base if aspect == "review" else op_id
         return self.decide_many(
-            [(op_id, aspect, dict(policy_rules.POLICY_RESET))], reason="Reset to policy"
+            [(subject, aspect, dict(policy_rules.POLICY_RESET))],
+            reason="Reset to policy",
         )
 
     def _policy_planner(self, state: contract.MigrationState) -> Any:
@@ -1985,8 +1998,12 @@ class MigrationSession:
         index, unverified = (None, set())
         if wants & {"curated", "has_owner", "has_description", "has_term"}:
             index, unverified = self._policy_index(state)
-
-        memo: Dict[Any, Dict[str, Any]] = {}
+        # Curation signals depend only on the inventory: kept per snapshot.
+        snapshot_id = (state.latest_snapshot() or {}).get("snapshot_id")
+        kept = getattr(self, "_policy_signals", None)
+        if kept is None or kept[0] != snapshot_id:
+            kept = self._policy_signals = (snapshot_id, {})
+        memo: Dict[Any, Dict[str, Any]] = kept[1]
 
         def curation_of(op: Dict[str, Any]) -> Dict[str, Any]:
             group = tuple(op.get("source_keys") or ())
@@ -2061,6 +2078,19 @@ class MigrationSession:
 
     @staticmethod
     def _concepts(planner: Any) -> Dict[str, Dict[str, Any]]:
+        """Governance concepts of the inventory by kind (cached on its object map)."""
+
+        by_key = getattr(planner, "by_key", {}) or {}
+        key = (getattr(planner, "snapshot_id", None), len(by_key))
+        found = _CONCEPT_COUNTS.get(key) if key[0] else None
+        if found is None:
+            found = MigrationSession._count_concepts(by_key)
+            _CONCEPT_COUNTS.clear()
+            _CONCEPT_COUNTS[key] = found
+        return {k: dict(v) for k, v in found.items()}
+
+    @staticmethod
+    def _count_concepts(by_key: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         types = {
             "glossary_term": ("term", "glossary_term"),
             "classification": ("classification",),
@@ -2070,7 +2100,7 @@ class MigrationSession:
             "access_policy": ("policy",),
         }
         counts: Dict[str, int] = {}
-        for obj in (getattr(planner, "by_key", {}) or {}).values():
+        for obj in by_key.values():
             for concept, names in types.items():
                 if obj.get("object_type") in names:
                     counts[concept] = counts.get(concept, 0) + 1
@@ -2270,9 +2300,10 @@ class MigrationSession:
         """Add "Make a rule from this" to each reason work is left (FR-94)."""
 
         for reason in counts.get("reasons") or []:
-            found = policy_rules.suggest(reason, policy)
-            if found is not None:
-                reason["suggest"] = found
+            found = policy_rules.suggestions(reason, policy)
+            if found:
+                reason["suggest"] = found[0]
+                reason["suggestions"] = found
 
     def policy_evaluation(self) -> Optional[Any]:
         """The evaluation of the policy on the last plan (None without a policy)."""
@@ -2351,6 +2382,7 @@ class MigrationSession:
         return {
             "adopted": policy is not None,
             "problem": self.policy_problem,
+            "exceptions": self._policy_exceptions(plan["operations"], evaluation),
             "tag_budget": budget,
             "profile": {k: v for k, v in ref.items() if k != "snapshot"} or None,
             "label": policy.label if policy else None,
@@ -2367,6 +2399,46 @@ class MigrationSession:
             "concepts": dict(evaluation.concepts) if evaluation else {},
             "mappings": policy.mappings if policy else None,
         }
+
+    @staticmethod
+    def _policy_exceptions(
+        ops: List[Dict[str, Any]], evaluation: Any
+    ) -> Dict[str, Any]:
+        """The person's exceptions to the policy (AC-92.9): their own decision where a
+        rule would decide, and "Make exception" on an operation a rule settles or asks
+        about. Each can be handed back with Reset to policy."""
+
+        by_id = {op["op_id"]: op for op in ops}
+        rows: List[Dict[str, Any]] = []
+        seen = set()
+        for entry in (evaluation.exceptions.values() if evaluation else []):
+            op = by_id.get(entry.get("op_id") or "") or {}
+            key = (entry["subject"], entry["aspect"])
+            seen.add(op.get("op_id"))
+            rows.append(
+                dict(
+                    entry,
+                    label=op.get("title") or entry["subject"],
+                    kind=op.get("kind"),
+                    key="|".join(key),
+                )
+            )
+        for op in ops:
+            note = op.get("policy") or {}
+            if note.get("exception") == "mine" and op["op_id"] not in seen:
+                rows.append(
+                    {
+                        "subject": op.get("base_op") or op["op_id"],
+                        "aspect": None,
+                        "rule": note.get("rule"),
+                        "title": note.get("title"),
+                        "op_id": op["op_id"],
+                        "label": op.get("title") or op["op_id"],
+                        "kind": op.get("kind"),
+                        "key": op["op_id"],
+                    }
+                )
+        return {"count": len(rows), "rows": rows[:200]}
 
     def simulate_policy(
         self, value: Dict[str, Any], plan: Optional[Dict[str, Any]] = None

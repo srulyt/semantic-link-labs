@@ -541,9 +541,10 @@ def validate_rule(rule: Any) -> Dict[str, Any]:
                 for name in _PLACEHOLDER.findall(str(dest.get(key) or "")):
                     if name not in PLACEHOLDERS:
                         reasons.append(f"unknown placeholder {{{name}}} in {key}")
-    if "task" in then and then["task"] is not True:
+    if "task" in then and then["task"] not in TASK_KINDS:
         reasons.append(
-            "'task' is true (guided work as tasks; an ask keeps it a decision)"
+            "'task' is true (guided steps) or 'connection' (create the missing "
+            "connection); an ask keeps it a decision"
         )
     accept = then.get("accept")
     if accept is not None and accept not in ("recommendation", "connection"):
@@ -1790,10 +1791,16 @@ def decisions_of(
         else:
             out.append((op["op_id"], found[0], found[1]))
     elif then.get("accept") == "connection":
+        asks = any(i.get("aspect") == "connection" for i in op.get("inputs") or [])
         found = (
-            ctx.connection_for(op, facts) if hasattr(ctx, "connection_for") else None
+            ctx.connection_for(op, facts)
+            if asks and hasattr(ctx, "connection_for")
+            else None
         )
-        if found is None:
+        if not asks:
+            # A mirror's start or a reuse reads its connection from elsewhere.
+            why = "it takes no connection"
+        elif found is None:
             why = "no matching connection"
         else:
             out.append((op["op_id"], "connection", found))
@@ -1987,10 +1994,20 @@ class Evaluation:
         self.concepts: Dict[str, Dict[str, Any]] = {}
         self.destinations: Dict[str, Dict[str, Any]] = {}
         self.stats: Dict[str, Dict[str, int]] = {
-            r["id"]: {"matches": 0, "applies": 0, "exceptions": 0, "conflicts": 0}
+            r["id"]: {
+                "matches": 0,
+                "applies": 0,
+                "wins": 0,
+                "groups": 0,
+                "also": 0,
+                "exceptions": 0,
+                "conflicts": 0,
+            }
             for r in policy.rules
         }
         self.conflicts: List[Dict[str, Any]] = []
+        # What a person's own decision (an exception) takes from a rule: AC-92.9.
+        self.exceptions: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.checks: List[Dict[str, str]] = []
         self.seconds = 0.0
 
@@ -2102,6 +2119,16 @@ def evaluate(
                     )
                     if record is not None and not is_reset(record):
                         stats["exceptions"] += 1
+                        if key not in result.exceptions:
+                            result.exceptions[key] = {
+                                "subject": subject,
+                                "aspect": aspect,
+                                "rule": rule["id"],
+                                "title": rule["title"],
+                                "op_id": (
+                                    row["op"]["op_id"] if row_kind == "op" else None
+                                ),
+                            }
                         continue
                     if key in overlay:
                         if ranks[key] == rule["rank"] and contract.canonical_json(
@@ -2131,6 +2158,13 @@ def evaluate(
         if not applied:
             return
         strongest = applied[0] if len(applied) == 1 else _strongest(applied)
+        # What it decided: operations (By rule lists them), or source groups and
+        # concepts (Where it goes and What's left show them).
+        result.stats[strongest["id"]]["wins" if row_kind == "op" else "groups"] += 1
+        if row_kind == "op" and len(applied) > 1:
+            for other in applied:
+                if other is not strongest:
+                    result.stats[other["id"]]["also"] += 1
         entry = {
             "outcome": strongest["outcome"],
             "rule": strongest["id"],
@@ -2145,11 +2179,18 @@ def evaluate(
         notes = [r["then_eff"]["note"] for r in applied if r["then_eff"].get("note")]
         if notes:
             entry["notes"] = notes
-        if any(
-            r["then_eff"].get("task") and r["outcome"] in ("settle", "decide")
-            for r in applied
-        ):
-            entry["task"] = True
+        tasks = sorted(
+            {
+                TASK_KINDS[r["then_eff"]["task"]]
+                for r in applied
+                if r["then_eff"].get("task") in TASK_KINDS
+                and r["outcome"] in ("settle", "decide")
+            }
+        )
+        if tasks:
+            # What is done by hand instead of decided: guided steps, or creating the
+            # connection the landing needs (the tool never creates connections).
+            entry["task"] = tasks
         # AC-92.9: the facts that made the deciding rule match, for "why".
         entry["matched"] = [
             [f, _shown(facts[f])] for f in strongest["when"] if f != "type"
@@ -2340,6 +2381,8 @@ def _waiting(op, by_id, memo, hidden) -> str:
     return "it is not ready"
 
 
+# ``then: {task: ...}``: what an operation's open question becomes instead (a task).
+TASK_KINDS = {True: "guided", "guided": "guided", "connection": "connection"}
 # Where each operation stands for the policy strip. ``left`` operations are counted as
 # decisions (the Worklist cards they share), ``review`` are ready operations a rule asks
 # you to look at before approving, ``guided`` are tasks done by hand (Run > Guided
@@ -2406,7 +2449,7 @@ def _bucket(
             return "review"
     elif resolved:
         return "approve"
-    if asked == ["guided"] and note.get("task"):
+    if asked and set(asked) <= set(note.get("task") or ()):
         return "guided"
     if asked:
         return "left"
@@ -2430,6 +2473,8 @@ class _Tally:
         self.units: set = set()
         self.reasons: Dict[str, Dict[str, Any]] = {}
         self.guided: Dict[Tuple[str, str], int] = {}
+        # Why work is deferred or hidden: by the rule, else by the plan's own reason.
+        self.out: Dict[str, Dict[Tuple[str, str], int]] = {"deferred": {}, "hidden": {}}
 
     def add(
         self,
@@ -2442,27 +2487,49 @@ class _Tally:
     ) -> None:
         bucket = _bucket(op, review, note, settled, asked, resolved)
         self.counts[bucket] += 1
+        if bucket in self.out:
+            if note.get("outcome") in ("defer", "hide") and note.get("rule"):
+                key = (note["rule"], note.get("title") or note["rule"])
+            else:
+                text = next(
+                    (str(b) for b in op.get("blockers") or [] if str(b).strip()),
+                    "Deferred or excluded by your own decision",
+                )
+                key = ("", text.split(":")[0].strip()[:120])
+            found = self.out[bucket]
+            found[key] = found.get(key, 0) + 1
         if bucket == "hidden":
             self.hidden_by_policy += bool(note.get("outcome") == "hide")
             return
         if bucket == "guided":
-            where = self._where(op)
-            self.guided[where] = self.guided.get(where, 0) + 1
+            key = self._where(op) + (
+                "connection" if "connection" in asked else "guided",
+            )
+            self.guided[key] = self.guided.get(key, 0) + 1
             return
         if bucket != "left":
             return
         asks = note.get("outcome") == "ask" and not note.get("exception")
         if note.get("task") and not asks:
-            asked = [q for q in asked if q != "guided"]
+            asked = [q for q in asked if q not in note["task"]]
         where = self._where(op)
-        by_code = {q: self.queues.question_unit(op, q, where) for q in asked}
-        if asks:
-            codes = [f"ask:{note.get('rule')}"]
-            units = set(by_code.values())
-        else:
-            codes = asked
-            units = None
-        self.units.update(by_code.values())
+        dest = (
+            self.queues.question_unit(op, "destination", where)
+            if "destination" in asked
+            else None
+        )
+        own = [q for q in asked if q != "destination"]
+        # The Worklist card the operation is on: the same keys the Worklist groups by.
+        card = (
+            self.queues.card_key(
+                self.queues.card_row(op, self._asset(op)), grouped=True
+            )
+            if own or asks
+            else None
+        )
+        units = [u for u in (dest, card) if u is not None]
+        self.units.update(units)
+        codes = [f"ask:{note.get('rule')}"] if asks else asked
         for code in codes:
             entry = self.reasons.get(code)
             if entry is None:
@@ -2473,10 +2540,18 @@ class _Tally:
                     "ops": 0,
                     "kinds": {},
                 }
-            entry["units"].update(units if units is not None else [by_code[code]])
+            if asks:
+                entry["units"].update(units)
+            elif code == "destination":
+                entry["units"].add(dest)
+            elif card is not None:
+                entry["units"].add(card)
             entry["ops"] += 1
             kind = type_of(op.get("kind"))
             entry["kinds"][kind] = entry["kinds"].get(kind, 0) + 1
+
+    def _asset(self, op):
+        return self.asset_of(op) if self.asset_of is not None else None
 
     def _where(self, op) -> Tuple[str, str]:
         """``(source, account)`` of an operation (memoized per source group)."""
@@ -2514,10 +2589,18 @@ class _Tally:
         reasons.sort(key=lambda r: (-r["decisions"], -r["ops"], r["code"]))
         counts["reasons"] = reasons[:12]
         counts["guided_groups"] = [
-            {"source": s, "account": a, "count": n}
-            for (s, a), n in sorted(self.guided.items(), key=lambda kv: -kv[1])[:20]
+            {"source": s, "account": a, "task": k, "count": n}
+            for (s, a, k), n in sorted(self.guided.items(), key=lambda kv: -kv[1])[:20]
         ]
+        for bucket, found in self.out.items():
+            counts[f"{bucket}_reasons"] = [
+                {"rule": rule or None, "text": text, "ops": n}
+                for (rule, text), n in sorted(found.items(), key=lambda kv: -kv[1])[:12]
+            ]
         counts["guided_sources"] = len(self.guided)
+        counts["connection_tasks"] = sum(
+            1 for (_, _, k) in self.guided if k == "connection"
+        )
         return counts
 
 
@@ -2616,6 +2699,30 @@ def settled_digest(ops: List[Dict[str, Any]]) -> Dict[str, Any]:
         "low_on_own": low,
         "confirm": len(chosen) > CONFIRM_OVER,
     }
+
+
+def suggestions(reason: Dict[str, Any], policy: Optional["Policy"]) -> List[Dict]:
+    """Every "Make a rule from this" for one reason work is left (see :func:`suggest`);
+    for missing connections also guided tasks to create them."""
+
+    found = [s for s in [suggest(reason, policy)] if s is not None]
+    if reason["code"] == "connection":
+        found.append(
+            {
+                "label": "Make guided tasks to create them",
+                "rule": {
+                    "id": "my-connection-tasks",
+                    "title": "Ask someone to create the missing connections (a guided "
+                    "task per storage account; the tool never creates connections)",
+                    "outcome": "settle",
+                    "stage": "landing",
+                    "when": {"type": ["shortcut", "mirror"], "connection_found": False},
+                    "then": {"task": "connection"},
+                    "priority": 0,
+                },
+            }
+        )
+    return found
 
 
 def suggest(reason: Dict[str, Any], policy: Optional["Policy"]) -> Optional[Dict]:
@@ -2825,6 +2932,11 @@ def rules_view(
                 "refs": rule.get("refs") or [],
                 "matches": stats.get("matches", 0),
                 "applies": stats.get("applies", 0),
+                # The rows whose outcome this rule decided (it ranked first).
+                "wins": stats.get("wins", 0),
+                "groups": stats.get("groups", 0),
+                # Operations it matched that a higher-ranked rule decided.
+                "also": stats.get("also", 0),
                 "exceptions": stats.get("exceptions", 0),
                 "conflicts": stats.get("conflicts", 0),
             }

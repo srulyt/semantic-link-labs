@@ -1001,7 +1001,12 @@ def test_left_work_counts_decisions_not_operations():
         for i in range(3)
     ]
     ops.append(
-        _left("other", account="acct2", inputs=list(connection), blockers=["Choose"])
+        _left(
+            "other",
+            account="acct2",
+            inputs=list(connection),
+            blockers=["Choose the Fabric connection"],
+        )
     )
     ops.append(
         _left(
@@ -1023,7 +1028,7 @@ def test_left_work_counts_decisions_not_operations():
             "guided",
             kind="guided_landing",
             status="guided",
-            policy={"outcome": "settle", "rule": "guided-as-tasks", "task": True},
+            policy={"outcome": "settle", "rule": "guided-as-tasks", "task": ["guided"]},
         )
     )
     asked = {"outcome": "ask", "rule": "ask-duplicates", "title": "Dupes"}
@@ -1033,26 +1038,35 @@ def test_left_work_counts_decisions_not_operations():
     # A ready operation a rule asks about is reviewed before approving: no question.
     ops.append(_left("review", "set_item_description", "ready", policy=dict(asked)))
     counts = policy.partition(ops, lambda op: None)
-    assert counts["left"] == 5 and counts["decisions"] == 3
+    # Every account without a connection is one decision (the connections card).
+    assert counts["left"] == 5 and counts["decisions"] == 2
     assert counts["waiting"] == 1 and counts["blocked"] == 1 and counts["guided"] == 1
     assert counts["review"] == 1
     assert sum(counts[b] for b in policy.BUCKETS) == len(ops)
     reasons = {r["code"]: r for r in counts["reasons"]}
-    assert reasons["connection"]["decisions"] == 2 and reasons["connection"]["ops"] == 4
+    assert reasons["connection"]["decisions"] == 1 and reasons["connection"]["ops"] == 4
     assert reasons["ask:ask-duplicates"]["decisions"] == 1
     assert (
         reasons["ask:ask-duplicates"]["text"] == "asked by the rule \u201cDupes\u201d"
     )
     assert counts["guided_groups"] == [
-        {"source": "Azure Data Lake Storage Gen2", "account": "acct", "count": 1}
+        {
+            "source": "Azure Data Lake Storage Gen2",
+            "account": "acct",
+            "task": "guided",
+            "count": 1,
+        }
     ]
     shipped = policy.Policy(
         policy.adopt("microsoft-default"),
         profile=policy.get_profile("microsoft-default"),
     )
-    rule = policy.suggest(reasons["connection"], shipped)["rule"]
-    assert rule["outcome"] == "defer" and rule["when"]["connection_found"] is False
-    policy.validate_rule(rule)
+    found = policy.suggestions(reasons["connection"], shipped)
+    assert [s["rule"]["outcome"] for s in found] == ["defer", "settle"]
+    assert found[0]["rule"]["when"]["connection_found"] is False
+    assert found[1]["rule"]["then"] == {"task": "connection"}
+    for suggestion in found:
+        policy.validate_rule(suggestion["rule"])
     edit = policy.suggest(reasons["ask:ask-duplicates"], shipped)["edit"]
     assert edit == {"ask-duplicates": {"outcome": "decide"}}
 
@@ -1084,7 +1098,7 @@ def test_guided_work_is_a_task_and_why_names_the_matched_facts():
     )
     op = _op("g", "guided_landing", status="guided")
     entry = _evaluate([rule], [op]).outcomes["g"]
-    assert entry["task"] is True and entry["matched"] == [["guided_steps", True]]
+    assert entry["task"] == ["guided"] and entry["matched"] == [["guided_steps", True]]
     entry = _evaluate([dict(rule, outcome="ask")], [op]).outcomes["g"]
     assert "task" not in entry
 
@@ -1131,3 +1145,145 @@ def test_medium_destinations_in_the_domain_workspace_are_decided():
         if e["rule"] == "domain-workspace-by-template"
     ]
     assert asked and all(e["outcome"] == "ask" for e in asked)
+
+
+# -- Fabric round 12 ------------------------------------------------------------------------
+def _adopted(pid="microsoft-default"):
+    ctl, widget, fabric = hp.controller()
+    ctl.handle({"action": "policy_adopt", "profile": pid})
+    ctl.handle({"action": "decide_view", "tab": "worklist"})
+    return ctl, widget, fabric
+
+
+def test_every_account_without_a_connection_is_one_decision():
+    """The connections card holds every account whose decision is the connection; the
+    strip, the Worklist and the agent view count it once, and one action records a
+    connection per account."""
+
+    ctl, widget, _ = _adopted()
+    rows = widget.decide["worklist"]["rows"]
+    conns = [r for r in rows if r["type"] == "conns"]
+    assert len(conns) == 1 and conns[0]["accounts_total"] >= 2
+    assert not any(
+        r["type"] == "group" and str(r.get("reason")).startswith("Choose the Fabric")
+        for r in rows
+    )
+    assert widget.policy["counts"]["decisions"] == widget.decide["worklist"]["left"]
+    account = conns[0]["accounts"][0]
+    connection = next(iter(ctl.session.fabric.list_connections()))["id"]
+    item = {k: account[k] for k in ("group", "sub", "digest")}
+    item.update(count=account["ops"], value=connection)
+    ctl.handle({"action": "wl_conns", "items": [item]})
+    assert "Recorded the connection of 1 account" in widget.status["message"]
+    ctl.handle({"action": "decide_view", "tab": "worklist"})
+    left = [r for r in widget.decide["worklist"]["rows"] if r["type"] == "conns"]
+    assert not left or left[0]["accounts_total"] == conns[0]["accounts_total"] - 1
+
+
+def test_connection_tasks_take_missing_connections_out_of_the_decisions():
+    """ "Make guided tasks to create them": a rule turns each missing connection into a
+    guided task in Run, so it is no longer a decision."""
+
+    ctl, widget, _ = _adopted()
+    session = ctl.session
+    before = session.policy_summary()["counts"]
+    reason = next(r for r in before["reasons"] if r["code"] == "connection")
+    tasks = reason["suggestions"][1]["rule"]
+    value = session.policy_value()
+    value["user_rules"] = [tasks]
+    session.save_policy(value)
+    after = session.policy_summary()["counts"]
+    assert not any(r["code"] == "connection" for r in after["reasons"])
+    assert after["connection_tasks"] >= 1
+    assert after["decisions"] < before["decisions"]
+    assert any(g["task"] == "connection" for g in after["guided_groups"])
+
+
+def test_unhide_is_an_exception_listed_and_reset_to_policy():
+    """AC-92.9: showing an item a rule hid is the person's exception: counted, listed
+    and handed back with Reset to policy."""
+
+    ctl, widget, _ = _adopted()
+    session = ctl.session
+    value = session.policy_value()
+    value["user_rules"] = [
+        {
+            "id": "my-hide-orders",
+            "title": "Hide the orders folder",
+            "outcome": "hide",
+            "when": {"type": "shortcut", "name": {"glob": "orders*"}},
+        }
+    ]
+    plan = session.save_policy(value)
+    hidden = next(
+        o for o in plan["operations"] if (o.get("review_hidden") or {}).get("rule")
+    )
+    ctl.handle(
+        {
+            "action": "policy_exception",
+            "op_id": hidden["op_id"],
+            "aspect": "review",
+            "value": None,
+        }
+    )
+    ex = widget.policy["exceptions"]
+    assert ex["count"] == 1 and ex["rows"][0]["rule"] == "my-hide-orders"
+    op = next(
+        o for o in session.held_plan()["operations"] if o["op_id"] == hidden["op_id"]
+    )
+    assert not op.get("review_hidden")
+    ctl.handle(
+        {"action": "policy_reset_op", "op_id": hidden["op_id"], "aspect": "review"}
+    )
+    assert widget.policy["exceptions"]["count"] == 0
+    op = next(
+        o for o in session.held_plan()["operations"] if o["op_id"] == hidden["op_id"]
+    )
+    assert (op.get("review_hidden") or {}).get("rule") == "my-hide-orders"
+
+
+def test_by_rule_lists_what_a_rule_won_and_how_much_more_it_matched():
+    ctl, widget, _ = _adopted()
+    rules = {r["id"]: r for r in widget.policy["rules"]}
+    for rid, r in rules.items():
+        if not r["applies"]:
+            continue
+        page = ctl._byrule_page(rid, 0, "")
+        assert page["total"] == r["wins"], rid
+        assert page["also"] == r["also"], rid
+        assert all(
+            (row["policy"] or {}).get("rule") == rid
+            or (row["review"] or {}).get("rule") == rid
+            for row in page["rows"]
+        )
+
+
+def test_deferred_and_hidden_counts_say_why():
+    """Fabric-first's deferred count opens a breakdown: the SQL databases its landing
+    mapping keeps in Purview, and the rules that defer."""
+
+    ctl, widget, _ = _adopted("fabric-first")
+    counts = widget.policy["counts"]
+    reasons = counts["deferred_reasons"]
+    assert sum(r["ops"] for r in reasons) == counts["deferred"]
+    assert any("landing mapping" in r["text"] for r in reasons)
+
+
+def test_policy_notes_are_not_stored_in_plan_rows():
+    """Adopting a profile changes each operation's derived policy note only: no plan
+    row is rewritten for it (the Fabric store appends every changed row)."""
+
+    from sempy_labs.migration._purview_to_fabric import _plan_storage as storage
+
+    ctl, _, _ = hp.controller()
+    session = ctl.session
+    session.plan()
+    rows = len(session.state.records("plan_operations"))
+    plan = session.adopt_profile("microsoft-default")
+    assert any(o.get("policy") for o in plan["operations"])
+    written = session.state.records("plan_operations")
+    assert all("policy" not in r["operation"] for r in written)
+    assert len(written) - rows < len(plan["operations"])
+    assert storage.op_hash(plan["operations"][0]) == storage.op_hash(
+        storage.stored_form(plan["operations"][0])
+    )

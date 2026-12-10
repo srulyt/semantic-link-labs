@@ -203,6 +203,52 @@ def question_unit(op: Dict[str, Any], question: str, where: tuple) -> tuple:
     return (kind,) + tuple(where)
 
 
+# The reason of a card whose question is the Fabric connection. With a policy, every
+# account without a matching connection is one decision: the connections card.
+CONNECTION_REASON = "Choose the Fabric connection"
+CONNECTIONS_CARD = ("connections",)
+
+
+def card_row(op: Dict[str, Any], asset: Optional[Dict[str, Any]] = None) -> Dict:
+    """The fields of an operation that decide its Worklist card, as enrich sets them."""
+
+    from sempy_labs.migration._purview_to_fabric._delegation import op_scope
+
+    asset = asset or {}
+    row = {
+        k: op.get(k)
+        for k in (
+            "op_id",
+            "kind",
+            "status",
+            "inputs",
+            "checklist",
+            "blockers",
+            "choice_aspect",
+            "choices",
+            "destination_label",
+            "title",
+            "phase",
+        )
+    }
+    row["source"] = asset.get("source") or (
+        "Definitions" if op.get("phase") == "definitions" else "Other metadata"
+    )
+    row["account"] = host_of(asset.get("qualified_name"))
+    row["scope"] = op_scope(op)
+    row["reason"] = reason_key(decision_reason(row))
+    return row
+
+
+def card_key(row: Dict[str, Any], grouped: bool = False) -> tuple:
+    """The Worklist card of an open operation (see :func:`worklist`); with
+    ``grouped``, every card asking for the connection is one (the connections card)."""
+
+    if grouped and str(row.get("reason") or "").startswith(CONNECTION_REASON):
+        return CONNECTIONS_CARD
+    return (group_key(row), sub_key(row))
+
+
 def home_queue(row: Dict[str, Any]) -> str:
     """The queue an operation belongs to when hiding is ignored."""
 

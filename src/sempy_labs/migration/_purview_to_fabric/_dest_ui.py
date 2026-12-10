@@ -442,6 +442,8 @@ class DestinationsMixin(GlanceMixin):
             members[row["id"]] = g.get("_members") or []
             rows.append(row)
             keysets.append((row["count"], g.get("_keys") or set()))
+        if callable(policy_value) and policy_value() is not None:
+            units = self._group_connections(units, rows, members, keysets)
         for u in units:
             unit_members = u.pop("_members", [])
             g = by_gid.get(u.get("destination_group") or "")
@@ -506,6 +508,87 @@ class DestinationsMixin(GlanceMixin):
             "curation": curation["summary"],
             "template": template_row,
         }
+
+    def _group_connections(
+        self,
+        units: List[Dict[str, Any]],
+        rows: List[Dict[str, Any]],
+        members: Dict[str, List[Dict[str, Any]]],
+        keysets: List[Any],
+    ) -> List[Dict[str, Any]]:
+        """With a policy, every source account whose decision is the Fabric connection
+        is one decision: the connections card, a table of accounts with a connection
+        per row (FR-94). Returns the other units."""
+
+        from sempy_labs.migration._purview_to_fabric import _queues as queues
+
+        conns = [
+            u
+            for u in units
+            if str(u.get("reason") or "").startswith(queues.CONNECTION_REASON)
+        ]
+        if not conns:
+            return units
+        accounts = []
+        all_members: List[Dict[str, Any]] = []
+        for u in sorted(conns, key=lambda x: (-x["count"], x["label"])):
+            unit_members = u.pop("_members", [])
+            all_members.extend(unit_members)
+            label = str(u.get("label") or "")
+            source, _, account = label.rpartition(" \u00b7 ")
+            accounts.append(
+                {
+                    "id": u["id"],
+                    "group": u["group"],
+                    "sub": u["sub"],
+                    "label": label,
+                    "source": source or label,
+                    "account": account,
+                    "kind": u.get("kind"),
+                    "count": u["count"],
+                    "ops": u["ops"],
+                    "digest": u["digest"],
+                }
+            )
+        n = len(accounts)
+        items = sum(a["count"] for a in accounts)
+        row = {
+            "id": "conns",
+            "type": "conns",
+            "tier": "medium",
+            "conf": "medium",
+            "stage": "Connections",
+            "label": f"{n:,} account{'' if n == 1 else 's'} with no matching connection",
+            "title": (
+                f"{n:,} source account{'' if n == 1 else 's'} have no matching "
+                "Fabric connection"
+                if n != 1
+                else "1 source account has no matching Fabric connection"
+            ),
+            "count": items,
+            "ops": sum(a["ops"] for a in accounts),
+            "accounts": accounts[:500],
+            "accounts_total": n,
+            "from": {
+                "i": "storage",
+                "type": "Purview sources",
+                "name": f"{n:,} accounts",
+            },
+            "to": {
+                "i": "connection",
+                "type": "Fabric connections",
+                "name": "Connections",
+            },
+            "where_is": "none",
+            "why": "No Fabric connection you can use names these accounts in its "
+            "endpoint. Choose one per account, defer them, or make guided tasks to "
+            "create them; the tool never creates connections or reuses source "
+            "credentials.",
+        }
+        members[row["id"]] = all_members
+        keysets.append((items, {queues.item_key(r) for r in all_members}))
+        rows.append(row)
+        return [u for u in units if u not in conns]
 
     _template_offset = 0
     # Unsaved rule edits being previewed (AC-86.4); never recorded until Save.
@@ -1424,7 +1507,7 @@ def _not_a_decision(members: List[Dict[str, Any]], open_dest: set) -> bool:
                 return False
             continue
         if note.get("task"):
-            asked = [q for q in asked if q != "guided"]
+            asked = [q for q in asked if q not in note["task"]]
         if any(
             q != "destination" or row.get("destination_group") not in open_dest
             for q in asked

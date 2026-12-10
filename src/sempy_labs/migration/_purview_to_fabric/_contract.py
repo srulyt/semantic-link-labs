@@ -714,6 +714,10 @@ def make_comment(
 # ---------------------------------------------------------------------------
 
 
+# Byte strings every record holding a tenant ID in clear contains (as pickled).
+_TENANT_MARKS = (b"tenant_id", b"auth|", b"visit|")
+
+
 def _copy(value: Any) -> Any:
     """A deep copy of a state record; a pickle round trip copies JSON-like data the
     same way as ``copy.deepcopy`` and is several times faster on a large plan."""
@@ -753,11 +757,17 @@ class MigrationState:
         record_id = record.get("record_id")
         if not record_id:
             raise ValueError("A state record needs a 'record_id'.")
-        record = _copy(record)
-        # Tenant IDs only as keys (AC-42.10); a plan operation keeps its op_hash.
-        scrubbed = scrub_tenant_record(collection, record)
-        if scrubbed is not None:
-            record = scrubbed
+        try:
+            blob = pickle.dumps(record, protocol=pickle.HIGHEST_PROTOCOL)
+            record = pickle.loads(blob)
+        except Exception:
+            blob, record = None, copy.deepcopy(record)
+        # Tenant IDs only as keys (AC-42.10); a plan operation keeps its op_hash. A
+        # record whose bytes hold no tenant field or per-person subject has none.
+        if blob is None or any(m in blob for m in _TENANT_MARKS):
+            scrubbed = scrub_tenant_record(collection, record)
+            if scrubbed is not None:
+                record = scrubbed
         current = self.collections[collection].get(record_id)
         if current is not None:
             if canonical_json(_comparable(current)) == canonical_json(
