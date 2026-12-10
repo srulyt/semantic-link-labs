@@ -158,6 +158,18 @@ def queue_of(row: Dict[str, Any]) -> str:
     return home_queue(row)
 
 
+def capability_ready(review: Any) -> bool:
+    """A deferral that waits for a Fabric capability this version marks available: it
+    resurfaces, still deferred, until a person reopens it (AC-93.4)."""
+
+    from sempy_labs.migration._purview_to_fabric._policy import CAPABILITIES
+
+    until = str((review or {}).get("until") or "") if isinstance(review, dict) else ""
+    return until.startswith("capability:") and bool(
+        CAPABILITIES.get(until.split(":", 1)[1])
+    )
+
+
 def enrich(
     rows: List[Dict[str, Any]],
     ops: Dict[str, Dict[str, Any]],
@@ -182,7 +194,7 @@ def enrich(
             and review.get("status") in REVIEW_STATUSES
             and review.get("source_hashes") is not None
             and list(review["source_hashes"]) != list(op.get("source_hashes") or [])
-        )
+        ) or capability_ready(review)
         asset = next(
             (assets[k] for k in op.get("source_keys") or [] if k in assets), None
         )

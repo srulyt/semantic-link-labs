@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from sempy_labs.migration._purview_to_fabric import _contract as contract
 from sempy_labs.migration._purview_to_fabric import _incremental as incremental
 from sempy_labs.migration._purview_to_fabric import _plan_storage as plan_storage
+from sempy_labs.migration._purview_to_fabric import _policy as policy_rules
 from sempy_labs.migration._purview_to_fabric._coverage import (
     compute_coverage,
     normalize_type,
@@ -283,6 +284,7 @@ class MigrationSession:
         # A new connection plans in full first (the cache holds the previous state).
         self._plan_cache = None
         self._held_plan = None
+        self._policy_overlay, self._policy_eval, self._policy_reads = {}, None, {}
         self._plan_indexes, self._held_plans, self._saved_ops = {}, set(), None
         self._index_ahead = None
         fabric_tenant = self.fabric.tenant_id()
@@ -623,6 +625,9 @@ class MigrationSession:
             raise MigrationBlockedError(
                 f"Not connected to a migration yet. {self.connect_hint}"
             )
+        if getattr(self.state, "policy_overlay", None) is None:
+            # The policy's derived decisions, read by Decisions (AC-92.4).
+            self.state.policy_overlay = getattr(self, "_policy_overlay", None) or {}
         return self.state
 
     def _state_read_problem(self, exc: BaseException) -> str:
@@ -1471,8 +1476,13 @@ class MigrationSession:
                     [d["record_id"], d.get("revision")]
                     for d in state.records("decisions")
                     if d.get("choice") not in incremental.NO_PLAN_EFFECT
+                    or d.get("choice") in incremental.POLICY_ASPECTS
                 ),
                 "tasks": incremental.tasks_key(state),
+                "policy": sorted(
+                    r["decision_id"]
+                    for r in (getattr(state, "policy_overlay", None) or {}).values()
+                ),
             }
         )
 
@@ -1618,6 +1628,18 @@ class MigrationSession:
                 state, snapshot["snapshot_id"], self._planning_fabric, matches, aliases
             )
             built = planner.build()
+        self._policy_reads = {}
+        for _ in range(3):
+            # Rules decide on what this plan holds; their decisions can change what is
+            # planned, so plan again until the policy's decisions are stable.
+            if not self._apply_policy(
+                state, planner, built["operations"], aliases, stage
+            ):
+                break
+            planner = Planner(
+                state, snapshot["snapshot_id"], self._planning_fabric, matches, aliases
+            )
+            built = planner.build()
         stage("Checking permissions and changes in Fabric")
         self._annotate_permissions(built["operations"])
         self._block_source_dependent(state, snapshot, built["operations"])
@@ -1669,6 +1691,12 @@ class MigrationSession:
         self._stage("Updating the plan for what changed")
         try:
             operations, fingerprint = incremental.patch(cache, state, post_steps)
+            for _ in range(3):
+                if not self._apply_policy(
+                    state, cache.planner, operations, cache.aliases, self._stage
+                ):
+                    break
+                operations, fingerprint = incremental.patch(cache, state, post_steps)
         except incremental.NotLocal as exc:
             self._stage(f"Planning every operation again ({exc})")
             plan = self.plan(progress=self.progress)
@@ -1696,6 +1724,13 @@ class MigrationSession:
             "fingerprint": fingerprint,
             "deferred": deferred,
         }
+        if self._policy_eval is not None or any("policy" in op for op in operations):
+            policy_rules.annotate(
+                operations,
+                self._policy_eval,
+                Decisions(state, policy=False),
+                Decisions(state),
+            )
         latest = self.latest_plan()
         signature = contract.plan_signature(built["operations"])
         if latest is None or latest.get("signature") != signature:
@@ -1735,6 +1770,493 @@ class MigrationSession:
             state.migration["migration_id"],
         )
         return plan
+
+    # ------------------------------------------------------------------
+    # FR-92 / FR-93 Policy and profiles
+    # ------------------------------------------------------------------
+    _policy_overlay: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None
+    _policy_eval: Optional[Any] = None
+    _policy_reads: Optional[Dict[str, Any]] = None
+    policy_problem: Optional[str] = None
+
+    def policy_value(self) -> Optional[Dict[str, Any]]:
+        """The recorded policy (AC-92.1): the adopted profile with the person's edits
+        and rules, or None when no profile is adopted."""
+
+        state = self._require_connected()
+        value = Decisions(state, policy=False).get(
+            policy_rules.SUBJECT, policy_rules.ASPECT
+        )
+        if isinstance(value, dict) and (
+            value.get("profile") or value.get("user_rules")
+        ):
+            return value
+        return None
+
+    def policy(self) -> Optional[policy_rules.Policy]:
+        """The effective, compiled policy (None when no profile is adopted)."""
+
+        value = self.policy_value()
+        if value is None:
+            self.policy_problem = None
+            return None
+        key = contract.payload_hash(value)
+        cached = getattr(self, "_policy_compiled", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        try:
+            compiled = policy_rules.Policy(value)
+        except policy_rules.PolicyError as exc:
+            # A recorded policy that no longer validates (for example a profile this
+            # version does not ship) applies no rule, and says why.
+            self.policy_problem = str(exc)
+            return None
+        self.policy_problem = None
+        self._policy_compiled = (key, compiled)
+        return compiled
+
+    @staticmethod
+    def profiles() -> List[Dict[str, Any]]:
+        """The shipped profiles (AC-92.15)."""
+
+        return policy_rules.profiles()
+
+    def adopt_profile(self, profile_id: str) -> Dict[str, Any]:
+        """Adopt a shipped profile (keeping the person's own rules); returns the plan."""
+
+        previous = self.policy_value()
+        value = policy_rules.adopt(profile_id, previous)
+        profile = policy_rules.get_profile(profile_id)
+        decisions = [(policy_rules.SUBJECT, policy_rules.ASPECT, value)]
+        from sempy_labs.migration._purview_to_fabric import _template as template
+
+        known = Decisions(self._require_connected(), policy=False)
+        structure = profile.get("structure") or {}
+        if (
+            structure
+            and structure != template.DEFAULTS
+            and known.get(template.SUBJECT, template.ASPECT) is None
+        ):
+            # The profile's Structure, unless the person already edited the template.
+            decisions.append(
+                (
+                    template.SUBJECT,
+                    template.ASPECT,
+                    {
+                        k: v
+                        for k, v in structure.items()
+                        if template.DEFAULTS.get(k) != v
+                    },
+                )
+            )
+        return self.decide_many(
+            decisions,
+            reason=f"Adopted the profile {profile['name']} {profile['version']}",
+        )
+
+    def save_policy(
+        self, value: Dict[str, Any], reason: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Record an edited policy (validated, AC-92.15); returns the plan."""
+
+        clean = policy_rules.validate_policy(value)
+        return self.decide_many(
+            [(policy_rules.SUBJECT, policy_rules.ASPECT, clean)],
+            reason=reason or "Policy saved",
+        )
+
+    def clear_policy(self) -> Dict[str, Any]:
+        """Stop applying rules: the plan is built by the recommender alone again."""
+
+        return self.decide_many(
+            [(policy_rules.SUBJECT, policy_rules.ASPECT, None)], reason="Policy removed"
+        )
+
+    def make_exception(
+        self, op_id: str, aspect: Optional[str] = None, value: Any = None
+    ) -> Dict[str, Any]:
+        """The person's own decision instead of a rule's (AC-92.9). Without ``aspect``
+        the operation is taken out of the policy's outcome (an ask or a settle no
+        longer applies); with it, ``value`` is recorded on that aspect."""
+
+        base = op_id.split("|", 1)[1] if op_id.startswith("gen") else op_id
+        if aspect is None:
+            return self.decide_many(
+                [(base, policy_rules.EXCEPTION, True)], reason="Exception to the policy"
+            )
+        return self.decide_many(
+            [(op_id, aspect, value)], reason="Exception to the policy"
+        )
+
+    def reset_to_policy(
+        self, op_id: str, aspect: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Remove the person's own decision so the policy decides again (AC-92.9)."""
+
+        base = op_id.split("|", 1)[1] if op_id.startswith("gen") else op_id
+        if aspect is None:
+            return self.decide_many(
+                [(base, policy_rules.EXCEPTION, None)], reason="Reset to policy"
+            )
+        return self.decide_many(
+            [(op_id, aspect, dict(policy_rules.POLICY_RESET))], reason="Reset to policy"
+        )
+
+    def _policy_planner(self, state: contract.MigrationState) -> Any:
+        cache = getattr(self, "_plan_cache", None)
+        if cache is not None and cache.valid_for(state):
+            return cache.planner
+        snapshot = state.latest_snapshot()
+        return Planner(state, snapshot["snapshot_id"], self._planning_fabric, [])
+
+    def _policy_index(self, state: contract.MigrationState) -> Any:
+        from sempy_labs.migration._purview_to_fabric import _glance as glance
+
+        snapshot = state.latest_snapshot()
+        sid = snapshot["snapshot_id"]
+        cached = getattr(self, "_policy_curation", None)
+        if cached is not None and cached[0] == sid:
+            return cached[1], cached[2]
+        from sempy_labs.migration._purview_to_fabric import _curation as curation
+
+        index = glance.CurationIndex(
+            state.records("source_objects", snapshot_id=sid),
+            state.records("relationships", snapshot_id=sid),
+        )
+        unverified = curation.unverified_signals(
+            state.records("extractions", snapshot_id=sid)
+        )
+        self._policy_curation = (sid, index, unverified)
+        return index, unverified
+
+    def _policy_read(self, key: str, read: Callable[[], Any], default: Any) -> Any:
+        reads = self._policy_reads
+        if reads is None:
+            reads = self._policy_reads = {}
+        if key not in reads:
+            try:
+                reads[key] = read()
+            except Exception:  # noqa: BLE001 - an unreadable fact is unknown (AC-92.11)
+                reads[key] = default
+        return reads[key]
+
+    def _policy_context(
+        self,
+        state: contract.MigrationState,
+        planner: Any,
+        ops: List[Dict[str, Any]],
+        policy: policy_rules.Policy,
+    ) -> policy_rules.FactContext:
+        """The facts rules match, read once per plan: labels, curation signals,
+        connections, the Fabric directory and destination recommendations."""
+
+        from types import SimpleNamespace
+
+        from sempy_labs.migration._purview_to_fabric import _curation as curation
+        from sempy_labs.migration._purview_to_fabric import _glance as glance
+        from sempy_labs.migration._purview_to_fabric._dest_ui import (
+            EngineDestinations,
+        )
+
+        fabric = self._planning_fabric
+        labels = self._policy_read("labels", fabric.list_labels, None)
+        person = Decisions(
+            state, getattr(planner.decisions, "aliases", None), policy=False
+        )
+        wants = {
+            f for rule in policy.active for f in list(rule["when"]) + list(rule["then"])
+        }
+        recs: Dict[str, Dict[str, Any]] = {}
+        dest = None
+        needs_directory = "destination" in wants or any(
+            r["when"].get("type") == "destination"
+            or "destination" in (r["when"].get("type") or [])
+            for r in policy.active
+        )
+        if needs_directory:
+            shim = SimpleNamespace(fabric=fabric, state=state)
+            dest = EngineDestinations(shim, ops, person, planner.assets)
+            dest._dest_cache = self._policy_reads.get("directory")
+            try:
+                recs = dest.recommendations()
+            except Exception:  # noqa: BLE001 - no directory: nothing is recommended
+                recs = {}
+            self._policy_reads["directory"] = dest._dest_cache
+        index, unverified = (None, set())
+        if wants & {"curated", "has_owner", "has_description", "has_term"}:
+            index, unverified = self._policy_index(state)
+
+        def curation_of(op: Dict[str, Any]) -> Dict[str, Any]:
+            keys = [k for k in op.get("source_keys") or [] if k in index.by_key]
+            if not keys:
+                return {}
+            signals: Dict[str, List[Any]] = {}
+            for key in keys:
+                for signal, value in curation.asset_signals(
+                    index, key, unverified
+                ).items():
+                    signals.setdefault(signal, []).append(value)
+
+            def one(values):
+                if any(v is True for v in values):
+                    return True
+                if any(v is None for v in values):
+                    return None
+                return False
+
+            merged = {s: one(v) for s, v in signals.items()}
+            values = list(merged.values())
+            return {
+                "curated": one(values),
+                "has_owner": merged.get("owner"),
+                "has_description": merged.get("desc"),
+                "has_term": merged.get("term"),
+            }
+
+        ctx = policy_rules.FactContext(
+            planner, labels, curation_of if index is not None else None, recs
+        )
+        if dest is not None:
+            ctx.directory = dest._dest_directory()
+            ctx.lakehouses = dest._dest_lakehouses
+        if "accept" in wants:
+            connections = self._policy_read("connections", fabric.list_connections, [])
+
+            def connection_for(op, facts):
+                found = glance.best_connection(
+                    facts.get("source"), facts.get("account"), connections
+                )
+                return found[0] if found and found[1] == "high" else None
+
+            ctx.connection_for = connection_for
+        ctx.pilot_domain = self._pilot_domain(ops, ctx)
+        return ctx
+
+    @staticmethod
+    def _pilot_domain(ops: List[Dict[str, Any]], ctx: Any) -> Optional[str]:
+        """R10: the pilot wave is the smallest governance domain that has work."""
+
+        counts: Dict[str, int] = {}
+        for op in ops:
+            asset = ctx.asset_of(op)
+            if asset is None or asset.get("object_type") == "governance_domain":
+                continue
+            name = ctx.domain_of(asset["object_key"])
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+        if not counts:
+            return None
+        return min(counts, key=lambda n: (counts[n], n.casefold()))
+
+    @staticmethod
+    def _concepts(planner: Any) -> Dict[str, Dict[str, Any]]:
+        types = {
+            "glossary_term": ("term", "glossary_term"),
+            "classification": ("classification",),
+            "data_product": ("data_product",),
+            "cde": ("critical_data_element",),
+            "objective": ("objective",),
+            "access_policy": ("policy",),
+        }
+        counts: Dict[str, int] = {}
+        for obj in (getattr(planner, "by_key", {}) or {}).values():
+            for concept, names in types.items():
+                if obj.get("object_type") in names:
+                    counts[concept] = counts.get(concept, 0) + 1
+        return {k: {"count": v} for k, v in counts.items()}
+
+    def _evaluate_policy(
+        self,
+        state: contract.MigrationState,
+        planner: Any,
+        ops: List[Dict[str, Any]],
+        policy: Optional[policy_rules.Policy] = None,
+    ) -> Optional[Any]:
+        policy = policy or self.policy()
+        if policy is None:
+            return None
+        aliases = getattr(planner.decisions, "aliases", None)
+        ctx = self._policy_context(state, planner, ops, policy)
+        evaluation = policy_rules.evaluate(
+            policy,
+            ops,
+            ctx,
+            Decisions(state, aliases, policy=False),
+            self._concepts(planner),
+        )
+        evaluation.checks = policy_rules.checks(planner)
+        return evaluation
+
+    def _apply_policy(self, state, planner, ops, aliases, stage) -> bool:
+        """Evaluate the policy on ``ops``; True when its derived decisions changed (so
+        the plan is built again with them)."""
+
+        if self.policy_value() is None:
+            changed = bool(getattr(state, "policy_overlay", None))
+            self._policy_eval = None
+            self._policy_overlay = {}
+            state.policy_overlay = {}
+            return changed
+        if stage is not None:
+            stage("Applying the policy")
+        evaluation = self._evaluate_policy(state, planner, ops)
+        self._policy_eval = evaluation
+        overlay = evaluation.overlay if evaluation is not None else {}
+        current = getattr(state, "policy_overlay", None) or {}
+        same = {k: r["decision_id"] for k, r in overlay.items()} == {
+            k: r["decision_id"] for k, r in current.items()
+        }
+        self._policy_overlay = overlay
+        state.policy_overlay = overlay
+        return not same
+
+    def policy_evaluation(self) -> Optional[Any]:
+        """The evaluation of the policy on the last plan (None without a policy)."""
+
+        return self._policy_eval
+
+    def policy_summary(self, plan: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """What the Policy view shows (AC-94.2): the profile, its rules with their
+        reach, the counts settled / to approve / deferred / hidden / left, conflicts,
+        checks, and whether an update of the profile is available."""
+
+        state = self._require_connected()
+        plan = plan or self.held_plan() or self.plan()
+        policy = self.policy()
+        evaluation = self._policy_eval
+        decisions = Decisions(state)
+
+        def hidden(op):
+            review = decisions.get(op.get("base_op") or op["op_id"], "review")
+            return review.get("status") if isinstance(review, dict) else None
+
+        counts = policy_rules.partition(plan["operations"], hidden)
+        value = self.policy_value() or {}
+        ref = value.get("profile") or {}
+        update = None
+        if ref.get("id"):
+            try:
+                shipped = policy_rules.get_profile(ref["id"])
+                if shipped["hash"] != ref.get("hash"):
+                    update = {"version": shipped["version"], "hash": shipped["hash"]}
+            except policy_rules.PolicyError:
+                update = None
+        return {
+            "adopted": policy is not None,
+            "problem": self.policy_problem,
+            "profile": ref or None,
+            "label": policy.label if policy else None,
+            "edits": len(value.get("edits") or {}),
+            "mine": len(value.get("user_rules") or []),
+            "imported": value.get("imported"),
+            "update": update,
+            "counts": counts,
+            "rules": policy_rules.rules_view(policy, evaluation) if policy else [],
+            "conflicts": (evaluation.conflicts[:50] if evaluation else []),
+            "conflict_count": len(evaluation.conflicts) if evaluation else 0,
+            "checks": (evaluation.checks if evaluation else []),
+            "seconds": round(evaluation.seconds, 3) if evaluation else None,
+            "concepts": dict(evaluation.concepts) if evaluation else {},
+            "mappings": policy.mappings if policy else None,
+        }
+
+    def simulate_policy(
+        self, value: Dict[str, Any], plan: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """Evaluate a draft policy over the current plan with no write and no change
+        to the plan (AC-92.8): counts per outcome and rule, and a diff against the
+        current policy."""
+
+        state = self._require_connected()
+        plan = plan or self.held_plan() or self.plan()
+        draft = policy_rules.Policy(policy_rules.validate_policy(value))
+        planner = self._policy_planner(state)
+        evaluation = self._evaluate_policy(state, planner, plan["operations"], draft)
+        person = Decisions(
+            state, getattr(planner.decisions, "aliases", None), policy=False
+        )
+        counts = policy_rules.simulate_counts(plan["operations"], evaluation, person)
+        current = self._policy_eval or policy_rules.Evaluation(draft)
+        planned = sum(
+            1
+            for r in evaluation.overlay.values()
+            if r["choice"] == "destination_map"
+            and ((r["destination"]["value"] or {}).get("workspace") or {}).get("new")
+        )
+        return {
+            "counts": counts,
+            "rules": policy_rules.rules_view(draft, evaluation),
+            "diff": policy_rules.diff(current, evaluation),
+            "conflicts": evaluation.conflicts[:50],
+            "conflict_count": len(evaluation.conflicts),
+            "new_workspaces": planned,
+            "seconds": round(evaluation.seconds, 3),
+        }
+
+    def profile_update_diff(
+        self, plan: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """How adopting the shipped version of the adopted profile would change the
+        plan (AC-92.16), or None when there is no update."""
+
+        value = self.policy_value() or {}
+        ref = value.get("profile") or {}
+        if not ref.get("id"):
+            return None
+        shipped = policy_rules.get_profile(ref["id"])
+        if shipped["hash"] == ref.get("hash"):
+            return None
+        draft = policy_rules.adopt(ref["id"], value)
+        result = self.simulate_policy(draft, plan)
+        result["version"] = shipped["version"]
+        return result
+
+    def settled_by_policy(
+        self, plan: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """The digest of "Approve settled by policy (N)" (AC-92.6)."""
+
+        plan = plan or self.held_plan() or self.plan()
+        return policy_rules.settled_digest(plan["operations"])
+
+    def approve_settled(
+        self,
+        plan: Optional[Dict[str, Any]] = None,
+        expected_digest: Optional[str] = None,
+        confirm: bool = False,
+    ) -> Dict[str, Any]:
+        """Approve exactly the operations settled by policy, as shown (AC-92.6): the
+        set must be the one shown (``expected_digest``), above 500 it needs
+        ``confirm``. The ready operations they depend on are added (AC-46.7)."""
+
+        plan = plan or self.held_plan() or self.plan()
+        digest = policy_rules.settled_digest(plan["operations"])
+        if expected_digest is not None and expected_digest != digest["digest"]:
+            raise MigrationBlockedError(
+                "The operations settled by policy changed since they were shown; "
+                "nothing was approved. Review them again."
+            )
+        if digest["confirm"] and not confirm:
+            raise MigrationBlockedError(
+                f"Approving {digest['count']:,} operations settled by policy needs an "
+                "explicit confirmation."
+            )
+        if not digest["op_ids"]:
+            return {"approved": [], "policy": digest}
+        result = self.approve(
+            op_ids=digest["op_ids"], fingerprints=digest["fingerprints"], plan=plan
+        )
+        result = dict(result)
+        result["policy"] = {k: v for k, v in digest.items() if k != "fingerprints"}
+        self._event(
+            "policy_approved",
+            {
+                "operations": digest["count"],
+                "digest": digest["digest"],
+                "rules": {e["rule"]: e["count"] for e in digest["by_rule"]},
+            },
+        )
+        return result
 
     def held_plan(self) -> Optional[Dict[str, Any]]:
         """The plan this session built last, when no decision, task outcome or
@@ -1897,7 +2419,8 @@ class MigrationSession:
         # known values and a true concurrent conflict is detectable.
         self._stage("Reading changes others recorded")
         self._adopt_recent(state)
-        known = Decisions(state)
+        # A rule's derived decision is not what a person's decision is based on.
+        known = Decisions(state, policy=False)
         identity = self._actor_identity()
         actor_id = (
             {"tenant_id": identity["tenant_id"], "object_id": identity["object_id"]}

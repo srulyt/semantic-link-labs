@@ -77,6 +77,7 @@ class Decisions:
         self,
         state: contract.MigrationState,
         aliases: Optional[Dict[str, str]] = None,
+        policy: bool = True,
     ):
         self._latest: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._history: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
@@ -94,7 +95,20 @@ class Decisions:
             )
             self._latest[key] = record
             self._history.setdefault(key, []).append(record)
+        # "Reset to policy": the person's decision hands the aspect back (AC-92.9).
+        for key in [k for k, r in self._latest.items() if _is_policy_reset(r)]:
+            del self._latest[key]
+        # The policy's derived decisions, under the person's own (AC-92.4).
+        self.policy = getattr(state, "policy_overlay", None) if policy else None
+        for key, record in (self.policy or {}).items():
+            if key not in self._latest:
+                self._latest[key] = record
         self.conflicts = self._find_conflicts()
+
+    def is_policy(self, subject: str, aspect: str) -> bool:
+        """Whether the effective decision on ``(subject, aspect)`` comes from a rule."""
+
+        return bool((self.record(subject, aspect) or {}).get("virtual"))
 
     def _find_conflicts(self) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
         """Different changes made from the same earlier state (AC-48.2).
@@ -158,6 +172,10 @@ class Decisions:
 
     def subjects(self, aspect: str) -> Dict[str, Any]:
         return {s: self.get(s, aspect) for (s, a) in self._latest if a == aspect}
+
+
+def _is_policy_reset(record: Dict[str, Any]) -> bool:
+    return (record.get("destination") or {}).get("value") == {"use_policy": True}
 
 
 def _op(op_id: str, kind: str, phase: str, title: str, **fields: Any) -> Dict[str, Any]:

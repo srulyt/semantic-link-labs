@@ -1259,3 +1259,117 @@ class DestinationsMixin(GlanceMixin):
             "no longer apply.",
             "success",
         )
+
+
+class EngineDestinations(DestinationsMixin):
+    """The destination recommender without the widget: what the policy accepts when a
+    rule settles "the destinations the recommender rates High" (AC-92.17).
+
+    Built from the plan's operations and the person's own decisions (no policy
+    layer), so a destination the policy recorded never changes the recommendation it
+    came from. Reads the Fabric directory through the session's cached adapter.
+    """
+
+    def __init__(self, session: Any, ops: List[Dict[str, Any]], decisions: Any, assets):
+        from types import SimpleNamespace
+
+        from sempy_labs.migration._purview_to_fabric._coverage import source_for_type
+        from sempy_labs.migration._purview_to_fabric._queues import host_of
+
+        self.session = session
+        self.widget = None
+        self._ctx = SimpleNamespace(
+            decisions=decisions, ops={op["op_id"]: op for op in ops}
+        )
+        self.list_workspaces = session.fabric.list_workspaces
+        self._dest_cache = None
+        rows = []
+        for op in ops:
+            if not op.get("destination_group"):
+                continue
+            asset = (
+                next(
+                    (assets[k] for k in op.get("source_keys") or [] if k in assets),
+                    None,
+                )
+                or {}
+            )
+            qn = asset.get("qualified_name")
+            rows.append(
+                {
+                    "op_id": op["op_id"],
+                    "kind": op.get("kind"),
+                    "status": op.get("status"),
+                    "queue": "",
+                    "destination_group": op.get("destination_group"),
+                    "destination_group_label": op.get("destination_group_label"),
+                    "destination_account": op.get("destination_account"),
+                    "source": asset.get("source")
+                    or source_for_type(asset.get("source_type"), qn),
+                    "account": host_of(qn),
+                    "source_qn": qn,
+                    "source_label": op.get("source_label"),
+                }
+            )
+        self.rows = rows
+
+    def list_lakehouses(self, workspace_id: str) -> List[Dict[str, Any]]:
+        items = self.session.fabric.list_workspace_items(workspace_id) or []
+        return [
+            {"id": i.get("id"), "name": i.get("displayName") or i.get("name")}
+            for i in items
+            if str(i.get("type") or "").casefold() == "lakehouse"
+        ]
+
+    def recommendations(self) -> Dict[str, Dict[str, Any]]:
+        """``{group: {"value", "confidence", "collection", "source", "domain",
+        "items"}}`` for every source group without a destination of its own."""
+
+        found: Dict[str, Dict[str, Any]] = {}
+        for g in self._dest_groups():
+            if g["entry"] is not None:
+                continue
+            try:
+                rec = self._recommendation(g)
+            except (
+                Exception
+            ):  # noqa: BLE001 - an unreadable directory recommends nothing
+                continue
+            view = self._rec_view(rec) or {}
+            value = None
+            ws = rec.get("workspace")
+            needs_lh = g["family"] == "shortcut"
+            if ws and (rec.get("lakehouse") or not needs_lh):
+                value = _entry_of(rec)
+            found[g["gid"]] = {
+                "value": value,
+                "confidence": rec.get("confidence"),
+                "bulk": bool(view.get("bulk")),
+                "collection": g.get("collection"),
+                "source": g.get("source"),
+                "domain": (rec.get("domain") or {}).get("name"),
+                "items": g.get("items"),
+                "reason": (ws or {}).get("reason"),
+            }
+        return found
+
+
+def _entry_of(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """A destination-map value from a recommendation (existing or planned parts)."""
+
+    def part(x):
+        if not x:
+            return None
+        if x.get("new"):
+            return {"id": None, "name": x.get("name"), "new": dict(x["new"])}
+        return {"id": x.get("id"), "name": x.get("name")}
+
+    return {
+        "workspace": part(rec.get("workspace")),
+        "domain": (
+            {"id": rec["domain"]["id"], "name": rec["domain"]["name"]}
+            if rec.get("domain")
+            else None
+        ),
+        "lakehouse": part(rec.get("lakehouse")),
+    }

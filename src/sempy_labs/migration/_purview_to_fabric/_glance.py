@@ -389,6 +389,40 @@ def connection_confidence(
     return None
 
 
+def best_connection(
+    source: Optional[str], account: Optional[str], connections: Iterable[Dict[str, Any]]
+) -> Optional[Tuple[str, str]]:
+    """``(connection id, confidence)`` of the connection that best matches a source
+    account by the rules of :func:`connection_confidence`; None when none matches, or
+    when two match equally well (the choice is then the person's)."""
+
+    acct = str(account or "").strip().lower()
+    types = next(
+        (t for pattern, t in _CONN_TYPES if pattern.search(str(source or ""))), None
+    )
+    host = (
+        re.compile(r"(^|[/\s\"@])" + re.escape(acct) + r"(\.|[:;,/]|$)")
+        if len(acct) >= 4
+        else None
+    )
+    found: Dict[str, List[str]] = {"high": [], "medium": [], "low": []}
+    for c in connections or []:
+        ctype = str(c.get("type") or "").lower()
+        endpoint = bool(host and host.search(str(c.get("path") or "").lower()))
+        if types and ctype not in types and not endpoint:
+            continue
+        named = len(acct) >= 4 and _squash(acct) in _squash(c.get("name"))
+        level = "high" if endpoint else "medium" if named else "low" if types else None
+        if level and c.get("id"):
+            found[level].append(str(c["id"]))
+    for level in ("high", "medium", "low"):
+        if len(found[level]) == 1:
+            return found[level][0], level
+        if found[level]:
+            return None
+    return None
+
+
 # -- tiers ----------------------------------------------------------------------------
 TIERS = (
     ("high", "Quick wins", "High confidence"),

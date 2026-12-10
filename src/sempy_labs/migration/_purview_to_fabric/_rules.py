@@ -74,6 +74,14 @@ def normalize_rule(rule: Any) -> Dict[str, Any]:
     }
 
 
+def _person_record(ctx: Any, subject: str, aspect: str) -> Optional[Dict[str, Any]]:
+    """The person's own decision; a policy rule's derived decision is not an exception
+    to a manual rule (the person's rules come before the profile's, AC-92.4)."""
+
+    record = ctx.decisions.record(subject, aspect)
+    return None if (record or {}).get("virtual") else record
+
+
 def criteria_match(row: Dict[str, Any], criteria: Dict[str, str]) -> bool:
     for key, wanted in criteria.items():
         if key == "query":
@@ -137,7 +145,7 @@ def targets(
         except _Invalid as exc:
             skipped.append({"op_id": row["op_id"], "reason": str(exc)})
             continue
-        record = ctx.decisions.record(change["subject"], change["aspect"])
+        record = _person_record(ctx, change["subject"], change["aspect"])
         by_rule = ((record or {}).get("provenance") or {}).get("rule") or {}
         if record is not None and by_rule.get("id") != rule["id"]:
             exceptions.append(row["op_id"])
@@ -278,7 +286,7 @@ def covered_by(
                 change = normalize_change(dict(action, op_id=row["op_id"]), ctx)
             except _Invalid:
                 continue
-            record = ctx.decisions.record(change["subject"], change["aspect"])
+            record = _person_record(ctx, change["subject"], change["aspect"])
             by_rule = ((record or {}).get("provenance") or {}).get("rule") or {}
             if record is not None and by_rule.get("id") != rule["id"]:
                 exceptions += 1

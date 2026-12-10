@@ -149,6 +149,15 @@ def _row(key, obj, code, outcome, note, values, op=None) -> Dict[str, Any]:
     }
 
 
+def _hidden_note(hidden: Dict[str, Any]) -> str:
+    """Why hidden work is intentionally excluded: the rule, or the person's review."""
+
+    what = "Deferred" if hidden.get("status") == "deferred" else "Hidden"
+    if hidden.get("rule"):
+        return f"{what} by the policy rule '{hidden['rule']}'."
+    return f"{what} by a recorded review."
+
+
 def _op_outcome(
     op: Dict[str, Any],
     task: Optional[Dict[str, Any]],
@@ -167,6 +176,8 @@ def _op_outcome(
         )
     if op.get("included") is False or status in ("excluded", "deferred"):
         return EXCLUDED, "Excluded by a recorded decision."
+    if op.get("review_hidden"):
+        return EXCLUDED, _hidden_note(op["review_hidden"])
     if any(str(w).startswith("Unverified") for w in op.get("warnings") or []):
         return (
             UNVERIFIABLE,
@@ -291,6 +302,8 @@ def build_rows(
                 outcome, note = KEPT, "No Fabric destination planned for it."
             elif op.get("included") is False or status in ("excluded", "deferred"):
                 outcome, note = EXCLUDED, "Excluded by a recorded decision."
+            elif op.get("review_hidden"):
+                outcome, note = EXCLUDED, _hidden_note(op["review_hidden"])
             elif status in ("applied", "done", "noop"):
                 outcome, note = MIGRATED, "Its Fabric landing exists."
             else:
