@@ -2190,7 +2190,7 @@ class MigrationSession:
             "adopted": policy is not None,
             "problem": self.policy_problem,
             "tag_budget": budget,
-            "profile": ref or None,
+            "profile": {k: v for k, v in ref.items() if k != "snapshot"} or None,
             "label": policy.label if policy else None,
             "edits": len(value.get("edits") or {}),
             "mine": len(value.get("user_rules") or []),

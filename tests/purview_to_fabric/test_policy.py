@@ -853,3 +853,98 @@ def test_mappings_name_only_supported_representations(mappings, reason):
             dict(policy.adopt("microsoft-default"), mappings=mappings)
         )
     assert any(reason in r for r in refused.value.reasons)
+
+
+# -- Profiles (AC-92.16 to AC-92.20) ----------------------------------------------------------
+def test_conservative_settles_nothing_and_caps_confidence():
+    """AC-92.19."""
+
+    profile = policy.get_profile("conservative")
+    enabled = [r for r in profile["rules"] if r["enabled"]]
+    assert not [r for r in enabled if r["outcome"] == "settle"]
+    assert all(r["confidence"] in ("medium", "low") for r in enabled)
+    by_id = {r["id"]: r for r in profile["rules"]}
+    assert by_id["defer-stale"]["outcome"] == "ask"
+    assert by_id["domain-admins-group"]["outcome"] == "ask"
+    assert by_id["label-mirrored-database"]["outcome"] == "ask"
+    assert by_id["pilot-wave"]["enabled"] is True
+    assert profile["mappings"]["concepts"]["glossary_term"]["to"] == "defer"
+
+
+def test_fabric_first_maps_concepts_to_tags_and_lands_adls_per_domain():
+    """AC-92.18: terms, CDEs and classifications become tags; ADLS Gen2 sources land
+    in one import workspace per domain; SQL databases are deferred."""
+
+    profile = policy.get_profile("fabric-first")
+    assert profile["extends"] == "microsoft-default@1.0.0"
+    concepts = profile["mappings"]["concepts"]
+    assert {concepts[c]["to"] for c in ("glossary_term", "cde", "classification")} == {
+        "tag"
+    }
+    assert profile["mappings"]["tag_names"]["cde"] == "CDE: {term}"
+    ctl, _, _ = hp.controller()
+    plan = ctl.session.adopt_profile("fabric-first")
+    assert {"PII", "Customer"} <= _tag_names(plan)
+    created = [
+        o["destination"].get("name")
+        for o in plan["operations"]
+        if o["kind"] == "create_workspace"
+    ]
+    assert created and all(n.startswith("Purview imports \u2013 ") for n in created)
+    lakehouses = {
+        o["destination"].get("name")
+        for o in plan["operations"]
+        if o["kind"] == "create_lakehouse"
+    }
+    assert lakehouses == {"adls_gen2_imports"}
+    sql = [
+        o for o in plan["operations"] if o.get("landing_source") == "Azure SQL Database"
+    ]
+    assert sql and all(o["status"] == "deferred" for o in sql)
+
+
+def test_an_override_must_name_an_inherited_rule():
+    base = policy.get_profile("microsoft-default")
+    with pytest.raises(policy.PolicyError) as refused:
+        policy.validate(
+            _profile(
+                [],
+                extends="microsoft-default@1.0.0",
+                overrides={"no-such-rule": {"enabled": False}},
+            ),
+            base,
+        )
+    assert "names no inherited rule 'no-such-rule'" in refused.value.reasons[0]
+
+
+def test_an_update_of_the_profile_changes_nothing_until_adopted(monkeypatch):
+    """AC-92.16: the adopted profile is pinned; a new shipped version shows a diff and
+    changes recorded outcomes only when the person adopts it."""
+
+    ctl, _, _ = hp.controller()
+    session = ctl.session
+    plan = session.adopt_profile("microsoft-default")
+    settled = sorted(
+        o["op_id"] for o in plan["operations"] if (o.get("policy") or {}).get("settled")
+    )
+    assert settled
+    shipped = dict(policy.shipped())
+    newer = dict(shipped["microsoft-default"])
+    newer["version"] = "1.1.0"
+    newer["rules"] = [r for r in newer["rules"] if r["id"] != "reuse-same-named-domain"]
+    newer = policy.validate(policy.snapshot(newer))
+    monkeypatch.setitem(shipped, "microsoft-default", newer)
+    monkeypatch.setattr(policy, "_SHIPPED", shipped)
+    summary = session.policy_summary()
+    assert summary["update"] == {"version": "1.1.0", "hash": newer["hash"]}
+    plan = session.plan()
+    assert (
+        sorted(
+            o["op_id"]
+            for o in plan["operations"]
+            if (o.get("policy") or {}).get("settled")
+        )
+        == settled
+    )
+    diff = session.profile_update_diff()
+    assert diff["version"] == "1.1.0" and diff["diff"]["decisions"] >= 1

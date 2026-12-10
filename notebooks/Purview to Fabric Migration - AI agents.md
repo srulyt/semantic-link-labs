@@ -150,6 +150,7 @@ The plan is cached in the session. Until this session builds one, `query` (excep
 
 A destination `value` may describe planned creates (`workspace.new` with name and capacity, `lakehouse.new` with name). They are never High confidence and never applied without human approval.
 | `worklist` | Decision still open, grouped by `kind`, `source` and `account`: `items`, `example`, `group` | `kind`, `source`, `account` |
+| `policy` | Rule of the adopted policy (FR-92): `id`, `title`, `outcome`, `stage`, `layer` (`profile` or `mine`), `enabled`, `when`, `then`, `params`, `matches`, `applies`, `exceptions`, `conflicts`, `profile` | `title`, `id`, `outcome` |
 
 - `filters` are equalities. A list value matches any of its values, for example `{"status": ["needs_decision", "blocked"]}`, and `None` matches empty values.
 - `search` is case-insensitive.
@@ -319,6 +320,7 @@ Spark: `spark.sql("SELECT * FROM purview_migration_v_operations WHERE migration_
 | `note` | `op_id` | Text. It becomes a comment when accepted (or at once in direct mode). |
 | `review` | `op_id` | `{"status": "deferred"\|"excluded"\|"acknowledged", "reason", "until"}` (or a bare status string), or `null` to reopen. See below. |
 | `rule` | none (the rule's `criteria` select the operations) | `{"name", "criteria", "action"}`. See below. |
+| `policy_rule` | none (a rule of the policy) | `{"id", "title", "outcome", "when", "then", "priority", "params"}`. Proposal only. See below. |
 
 **`review`** hides an operation from the person's default views, reversibly:
 
@@ -338,6 +340,12 @@ Spark: `spark.sql("SELECT * FROM purview_migration_v_operations WHERE migration_
 - `action`: `{"intent": "choice"|"input"|"include"|"review"|"wave"|"priority"|"value", "aspect", "value"}`, checked per operation like the intent it names. Operations that don't accept it are skipped.
 - When a person accepts it, the tool first shows the rule's preview on the current plan: how many operations it would change, how many keep their own decision, and how many already have it. Only when the person confirms that preview is it applied, to exactly the previewed operations, in one plan revision; if they changed in the meantime, nothing is recorded and the person previews it again. Each decision records the rule and your suggestion. Operations that already have their own decision on that aspect are **exceptions** and keep it. Operations that match later are listed as pending until a person applies the rule again. Removing a rule keeps the decisions it made.
 - Propose rules; don't record them directly. Count the operations the criteria cover first (for example `query("operations", filters={"kind": ..., "scope": ...})["total"]`) and say so in the rationale.
+
+**`policy_rule`** suggests a rule for the migration's **policy** (FR-92, AC-56.11). Policy rules apply automatically to every plan (unlike `rule`): they settle, decide, ask, defer or hide work by facts such as `type`, `source_family`, `account`, `collection_path`, `curated`, `age_days` or `highly_confidential` (the full list, operators and actions are in `profiles/CONTRIBUTING.md` in the package). Read the current policy with `query("policy")` first.
+
+- It can only be **proposed**. `change()` refuses it, and an agent can never adopt a profile, save or enable a rule, approve or execute (AC-92.14).
+- When a person accepts it, it becomes a draft rule of theirs in Decide > Policy, with its simulation (how many operations it would settle, defer, hide or leave); it applies only when they save the policy.
+- Rules decide; approving stays with the person ("Approve settled by policy").
 
 One example per intent (the IDs come from `query`/`explain`):
 
@@ -361,6 +369,7 @@ One example per intent (the IDs come from `query`/`explain`):
 {"intent": "review", "op_id": "<op_id>", "value": null}
 {"intent": "rule", "value": {"name": "Account p2fsadls uses connection X", "criteria": {"kind": "create_shortcut", "account": "p2fsadls"}, "action": {"intent": "input", "aspect": "connection", "value": "<connection id>"}}}
 {"intent": "rule", "value": {"name": "Ready sales work in Wave 1", "criteria": {"status": "ready", "workspace": "<workspace_id>"}, "action": {"intent": "wave", "value": "Wave 1"}}}
+{"intent": "policy_rule", "value": {"id": "defer-sandbox", "title": "Defer sandbox collections", "outcome": "defer", "when": {"type": ["shortcut", "mirror"], "collection_path": {"glob": "*sandbox*"}}}, "rationale": "1,204 operations; nobody owns these collections."}
 ```
 
 ### Validation rules

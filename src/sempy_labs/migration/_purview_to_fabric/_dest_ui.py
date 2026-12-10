@@ -1341,16 +1341,40 @@ class EngineDestinations(DestinationsMixin):
             needs_lh = g["family"] == "shortcut"
             if ws and (rec.get("lakehouse") or not needs_lh):
                 value = _entry_of(rec)
+            domain = (rec.get("domain") or {}).get("name")
+            domain_ref = (
+                {"id": rec["domain"].get("id"), "name": rec["domain"].get("name")}
+                if (rec.get("domain") or {}).get("id")
+                else None
+            )
             found[g["gid"]] = {
                 "value": value,
                 "confidence": rec.get("confidence"),
                 "bulk": bool(view.get("bulk")),
                 "collection": g.get("collection"),
                 "source": g.get("source"),
-                "domain": (rec.get("domain") or {}).get("name"),
+                "domain": domain,
+                "domain_ref": domain_ref,
                 "items": g.get("items"),
                 "reason": (ws or {}).get("reason"),
             }
+            # Each source account below the collection, so a rule can place one source
+            # family (for example ADLS Gen2) on its own (it overrides the collection).
+            for account in g.get("accounts") or []:
+                parts = str(account.get("gid") or "").split("|")
+                if account.get("entry") is not None or len(parts) < 3:
+                    continue
+                found[account["gid"]] = {
+                    "value": None,
+                    "confidence": None,
+                    "collection": g.get("collection"),
+                    "source": parts[1],
+                    "account": parts[2],
+                    "domain": domain,
+                    "domain_ref": domain_ref,
+                    "items": account.get("items"),
+                    "parent": g["gid"],
+                }
         return found
 
 

@@ -171,9 +171,12 @@ PROFILE_FIELDS = (
     "structure",
     "mappings",
     "rules",
+    "overrides",
     "refs",
     "checks",
 )
+# What a profile may change of a rule it inherits, by its id (``overrides``).
+OVERRIDE_FIELDS = ("outcome", "enabled", "params", "confidence", "safety", "priority")
 _ID = re.compile(r"^[a-z0-9][a-z0-9\-]{1,79}$")
 _SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 _PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
@@ -367,6 +370,33 @@ def validate(
         else:
             by_id[clean["id"]] = len(rules)
             rules.append(clean)
+    overrides = data.get("overrides") or {}
+    if not isinstance(overrides, dict):
+        reasons.append("'overrides' maps rule ids to {outcome, enabled, params, ...}.")
+        overrides = {}
+    for rid, change in overrides.items():
+        at = by_id.get(rid)
+        if at is None or not isinstance(change, dict):
+            reasons.append(f"'overrides' names no inherited rule '{rid}'.")
+            continue
+        bad = set(change) - set(OVERRIDE_FIELDS)
+        if bad:
+            reasons.append(
+                f"Override of '{rid}': unknown fields {', '.join(sorted(bad))}."
+            )
+            continue
+        merged = dict(rules[at])
+        merged.update(change)
+        if "params" in change:
+            merged["params"] = dict(
+                rules[at].get("params") or {}, **(change["params"] or {})
+            )
+        try:
+            rules[at] = validate_rule(
+                {k: v for k, v in merged.items() if k in RULE_FIELDS}
+            )
+        except PolicyError as exc:
+            reasons.extend(f"Override of '{rid}': {r}" for r in exc.reasons)
     mappings: Dict[str, Any] = {}
     try:
         from sempy_labs.migration._purview_to_fabric import _mappings
@@ -521,11 +551,37 @@ def adopt(pid: str, previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]
             "version": profile["version"],
             "hash": profile["hash"],
             "name": profile["name"],
+            # The pinned profile itself: a later version of the package never changes
+            # what was adopted until the person adopts the update (AC-92.16).
+            "snapshot": snapshot(profile),
         },
         "edits": edits,
         "user_rules": list(previous.get("user_rules") or []),
         "mappings": dict(previous.get("mappings") or {}),
     }
+
+
+def snapshot(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """A resolved profile as stored with the policy (it validates again on load)."""
+
+    return {k: v for k, v in profile.items() if k != "hash"}
+
+
+def pinned(ref: Dict[str, Any]) -> Dict[str, Any]:
+    """The profile a policy pinned: its stored snapshot (validated again as untrusted
+    data), else the shipped profile of that id."""
+
+    stored = (ref or {}).get("snapshot")
+    if isinstance(stored, dict):
+        profile = validate(stored)
+        if ref.get("hash") and profile["hash"] != ref["hash"]:
+            raise PolicyError(
+                [
+                    f"The stored profile '{ref.get('id')}' does not match its pinned hash."
+                ]
+            )
+        return profile
+    return get_profile(str((ref or {}).get("id")))
 
 
 def validate_policy(value: Any) -> Dict[str, Any]:
@@ -538,7 +594,7 @@ def validate_policy(value: Any) -> Dict[str, Any]:
     profile = None
     if ref:
         try:
-            profile = get_profile(str(ref.get("id")))
+            profile = pinned(ref)
         except PolicyError as exc:
             reasons.extend(exc.reasons)
     user = []
@@ -595,7 +651,7 @@ class Policy:
     ):
         self.value = value or {}
         ref = self.value.get("profile") or {}
-        self.profile = profile or (get_profile(ref["id"]) if ref.get("id") else None)
+        self.profile = profile or (pinned(ref) if ref.get("id") else None)
         from sempy_labs.migration._purview_to_fabric import _mappings
 
         self.mappings = _mappings.merge(
@@ -1568,7 +1624,12 @@ def decisions_of(
             out.append((row["subject"], "destination_map", rec["value"]))
         dest = then.get("destination")
         if dest:
-            value = _destination_value(dest, facts, ctx)
+            value = _destination_value(
+                dest,
+                facts,
+                ctx,
+                (ctx.destinations.get(row["gid"]) or {}).get("domain_ref"),
+            )
             if value is None:
                 return [], "the destination pattern has no value for this group"
             out.append((row["subject"], "destination_map", value))
@@ -1678,7 +1739,12 @@ def _wave(value: Any, facts: Dict[str, Any], ctx: FactContext) -> Optional[str]:
     return str(value) if value not in (None, "") else None
 
 
-def _destination_value(dest: Dict[str, Any], facts: Dict[str, Any], ctx: FactContext):
+def _destination_value(
+    dest: Dict[str, Any],
+    facts: Dict[str, Any],
+    ctx: FactContext,
+    domain: Optional[Dict[str, Any]] = None,
+):
     ws_name = _fill(dest["workspace"], facts)
     if not ws_name:
         return None
@@ -1712,7 +1778,15 @@ def _destination_value(dest: Dict[str, Any], facts: Dict[str, Any], ctx: FactCon
                 "capacity_name": capacity.get("displayName") or "",
             },
         }
-    value: Dict[str, Any] = {"workspace": workspace, "domain": None, "lakehouse": None}
+        if domain:
+            # A planned workspace joins the domain it is named for.
+            workspace["new"]["domain_id"] = domain["id"]
+            workspace["new"]["domain_name"] = domain.get("name")
+    value: Dict[str, Any] = {
+        "workspace": workspace,
+        "domain": domain,
+        "lakehouse": None,
+    }
     if dest.get("lakehouse"):
         lh_name = _fill(dest["lakehouse"], facts)
         if lh_name:
@@ -1821,6 +1895,7 @@ def _extra_rows(concepts, destinations):
                 "collection": rec.get("collection"),
                 "source": rec.get("source"),
                 "source_family": slug_key(rec.get("source")),
+                "account": rec.get("account"),
                 "domain": rec.get("domain"),
                 "group_size": rec.get("items"),
                 "creates_workspace": bool(
