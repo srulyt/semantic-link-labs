@@ -1986,8 +1986,16 @@ class MigrationSession:
         if wants & {"curated", "has_owner", "has_description", "has_term"}:
             index, unverified = self._policy_index(state)
 
+        memo: Dict[Any, Dict[str, Any]] = {}
+
         def curation_of(op: Dict[str, Any]) -> Dict[str, Any]:
-            keys = [k for k in op.get("source_keys") or [] if k in index.by_key]
+            group = tuple(op.get("source_keys") or ())
+            if group not in memo:
+                memo[group] = signals_of(group)
+            return memo[group]
+
+        def signals_of(group) -> Dict[str, Any]:
+            keys = [k for k in group if k in index.by_key]
             if not keys:
                 return {}
             signals: Dict[str, List[Any]] = {}
@@ -2022,11 +2030,14 @@ class MigrationSession:
         if "accept" in wants:
             connections = self._policy_read("connections", fabric.list_connections, [])
 
+            matched: Dict[Any, Any] = {}
+
             def connection_for(op, facts):
-                found = glance.best_connection(
-                    facts.get("source"), facts.get("account"), connections
-                )
-                return found[0] if found and found[1] == "high" else None
+                key = (facts.get("source"), facts.get("account"))
+                if key not in matched:
+                    found = glance.best_connection(key[0], key[1], connections)
+                    matched[key] = found[0] if found and found[1] == "high" else None
+                return matched[key]
 
             ctx.connection_for = connection_for
         ctx.pilot_domain = self._pilot_domain(ops, ctx)

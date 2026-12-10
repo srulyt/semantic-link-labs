@@ -1000,6 +1000,8 @@ class FactContext:
         self._domain_cache: Dict[str, Optional[str]] = {}
         self._groups: Dict[str, int] = {}
         self._asset_memo: Dict[str, Dict[str, Any]] = {}
+        self._combined: Dict[Any, Any] = {}
+        self._more: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
         self.need: Optional[frozenset] = None
 
     def asset_of(self, op: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1214,15 +1216,67 @@ _CHEAP = ("deleted", "system_object", "duplicate", "certified")
 
 
 def _all_of(values):
-    if values and all(v is True for v in values):
-        return True
-    return False if any(v is False for v in values) else None
+    """True when every value is True; False at the first False (no more are read);
+    otherwise unknown."""
+
+    seen, unknown = False, False
+    for v in values:
+        if v is False:
+            return False
+        seen = True
+        unknown = unknown or v is not True
+    return None if unknown or not seen else True
 
 
 def _any_of(values):
-    if any(v is True for v in values):
-        return True
-    return False if values and all(v is False for v in values) else None
+    """True at the first True (no more are read); False when every value is False;
+    otherwise unknown."""
+
+    seen, unknown = False, False
+    for v in values:
+        if v is True:
+            return True
+        seen = True
+        unknown = unknown or v is not False
+    return None if unknown or not seen else False
+
+
+def _asset_fact(asset: Dict[str, Any], ctx: Any, key: str) -> Any:
+    """One fact of one asset, from (and into) the per-asset memo."""
+
+    memo_key = asset.get("object_key")
+    memo = ctx._asset_memo.get(memo_key) if memo_key is not None else None
+    if memo is None:
+        payload = asset.get("payload") or {}
+        attributes = payload.get("attributes") or {}
+        memo = {
+            "source_type": str(
+                asset.get("source_type") or payload.get("typeName") or ""
+            ),
+            "name": str(asset.get("name") or attributes.get("name") or ""),
+            "qualified_name": str(
+                asset.get("qualified_name") or attributes.get("qualifiedName") or ""
+            ),
+        }
+        if memo_key is not None:
+            ctx._asset_memo[memo_key] = memo
+    if key not in memo:
+        if key == "highly_confidential" and ctx.hc_priority is None:
+            return None
+        fn = _ASSET_FACT_FUNCS.get(key)
+        if fn is None:
+            return None
+        payload = asset.get("payload") or {}
+        memo.update(
+            fn(
+                asset,
+                ctx,
+                memo["qualified_name"],
+                payload,
+                payload.get("attributes") or {},
+            )
+        )
+    return memo.get(key)
 
 
 # How facts about an operation with several source assets combine: it is empty,
@@ -1324,8 +1378,14 @@ class Facts(dict):
             dict.__setitem__(self, key, None)
             return None
         if self._more and key in _COMBINED:
-            values = [Facts(a, self._ctx)[key] for a in [self._asset] + self._more]
-            value = _COMBINED[key](values)
+            # A mirrored database's tables: combined once per set of sources.
+            group = (id(self._more), self._asset.get("object_key"), key)
+            cache = self._ctx._combined
+            if group not in cache:
+                cache[group] = _COMBINED[key](
+                    _asset_fact(a, self._ctx, key) for a in [self._asset] + self._more
+                )
+            value = cache[group]
             dict.__setitem__(self, key, value)
             return value
         if memo is not None:
@@ -1446,11 +1506,17 @@ def op_facts(op: Dict[str, Any], ctx: FactContext) -> Dict[str, Any]:
     more = None
     keys = op.get("source_keys") or []
     if asset is not None and len(keys) > 1:
-        more = [
-            a
-            for a in (ctx.assets.get(k) or ctx.by_key.get(k) for k in keys[1:])
-            if a is not None and a is not asset
-        ] or None
+        # Operations with the same sources (a mirror, its start, its metadata) share
+        # one list, so their combined facts are computed once.
+        group = tuple(keys)
+        more = ctx._more.get(group)
+        if more is None:
+            more = ctx._more[group] = [
+                a
+                for a in (ctx.assets.get(k) or ctx.by_key.get(k) for k in keys[1:])
+                if a is not None and a is not asset
+            ]
+        more = more or None
     kind_type = _TYPES.get(kind) or str(kind or "other")
     facts = Facts(
         asset,
@@ -1932,6 +1998,8 @@ def evaluate(
     ctx._groups = groups
     ctx.need = policy.needed
     ctx._asset_memo = {}
+    ctx._combined = {}
+    ctx._more = {}
     # Per type: (rule, tests, passive, stats) in rank order.
     compiled: Dict[str, List[Tuple[Dict[str, Any], tuple, bool, Dict[str, int]]]] = {}
     ranks: Dict[Tuple[str, str], Tuple] = {}
