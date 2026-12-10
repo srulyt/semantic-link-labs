@@ -400,6 +400,13 @@ class DestinationsMixin(GlanceMixin):
         for g in groups:
             g["status"] = self._dest_status(g)
             by_gid[g["gid"]] = g
+        open_dest = {g["gid"] for g in groups if g["status"] != "assigned"}
+        policy_value = getattr(self.session, "policy_value", None)
+        if callable(policy_value) and policy_value() is not None:
+            # With a policy, the Worklist lists decisions only (FR-94): guided tasks,
+            # work that waits, and cards whose only question is where their group lands
+            # (its own card) are not decisions.
+            units = [u for u in units if not _not_a_decision(u["_members"], open_dest)]
         rows: List[Dict[str, Any]] = []
         members: Dict[str, List[Dict[str, Any]]] = {}
         keysets = []
@@ -459,6 +466,9 @@ class DestinationsMixin(GlanceMixin):
             rows.append(row)
         rows.extend(self._defer_rows(index))
         curation = self._curation_rows(index, by_gid, members)
+        if callable(policy_value) and policy_value() is not None:
+            # The policy answers it (its rule on uncurated work, on or off).
+            curation["rows"] = [r for r in curation["rows"] if r.get("done")]
         rows.extend(curation["rows"])
         glance.order_rows(rows)
         # The target architecture comes first, above the decisions it drives.
@@ -1397,3 +1407,27 @@ def _entry_of(rec: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "lakehouse": part(rec.get("lakehouse")),
     }
+
+
+def _not_a_decision(members: List[Dict[str, Any]], open_dest: set) -> bool:
+    """Whether a Worklist card asks nothing of its own: each of its operations is a
+    guided task, waits for other work, or only needs where its group lands (which an
+    open Where it goes card asks). An operation a rule asks about is a decision."""
+
+    from sempy_labs.migration._purview_to_fabric import _queues as queues
+
+    for row in members:
+        note = row.get("policy") or {}
+        asked = queues.questions(row)
+        if note.get("outcome") == "ask" and not note.get("exception"):
+            if asked:
+                return False
+            continue
+        if note.get("task"):
+            asked = [q for q in asked if q != "guided"]
+        if any(
+            q != "destination" or row.get("destination_group") not in open_dest
+            for q in asked
+        ):
+            return False
+    return True

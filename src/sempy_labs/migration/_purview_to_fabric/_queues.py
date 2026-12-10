@@ -129,6 +129,80 @@ def reason_label(text: Optional[str]) -> str:
     return text.split("'")[0].strip() + " \u2026 (each names its own)"
 
 
+# Where it lands: one decision per source group (Where it goes), not per operation.
+DESTINATION_ASPECTS = ("workspace", "lakehouse", "workspace_id", "lakehouse_id")
+
+
+def questions(op: Dict[str, Any]) -> List[str]:
+    """The questions a person answers before an open operation can run, as codes:
+    ``destination`` (where its group lands), ``connection``, ``guided`` (steps done by
+    hand), ``input:<aspect>`` or ``choice:<aspect>``. Empty when nothing is asked: it
+    is ready, or waits for other work or for someone who can write there."""
+
+    opened = set()
+    destination = op.get("destination") or {}
+    for item in op.get("inputs") or []:
+        aspect = item.get("aspect")
+        if aspect and item.get("value") in (None, ""):
+            planned = destination.get(f"{aspect}_id", destination.get(aspect))
+            if isinstance(planned, dict) and planned.get("op"):
+                # A planned create answers it (the input shows only existing IDs).
+                continue
+            opened.add(str(aspect))
+    found = []
+    if opened & set(DESTINATION_ASPECTS):
+        found.append("destination")
+    if "connection" in opened:
+        found.append("connection")
+    choice = op.get("choice_aspect")
+    for aspect in sorted(opened - set(DESTINATION_ASPECTS) - {"connection"}):
+        # An edited value (a rename) belongs to the open choice it completes.
+        code = f"choice:{choice}" if aspect == "value" and choice else f"input:{aspect}"
+        if code not in found:
+            found.append(code)
+    if op.get("status") == "guided" or any(
+        not c.get("done") for c in op.get("checklist") or []
+    ):
+        found.append("guided")
+    if (
+        not found
+        and op.get("status") == "needs_decision"
+        and not all(
+            str(b).startswith(_NOT_A_QUESTION) for b in op.get("blockers") or [""]
+        )
+    ):
+        found.append(f"choice:{op.get('choice_aspect') or 'other'}")
+    return found
+
+
+def where_of(op: Dict[str, Any], asset: Optional[Dict[str, Any]] = None) -> tuple:
+    """``(source, account)`` an operation lands from: its source group's account
+    (``family|source|account``), else its asset's source and host."""
+
+    parts = str(op.get("destination_account") or "").split("|")
+    if len(parts) >= 3:
+        return parts[1], parts[2]
+    asset = asset or {}
+    return str(asset.get("source") or ""), str(
+        host_of(asset.get("qualified_name")) or ""
+    )
+
+
+def question_unit(op: Dict[str, Any], question: str, where: tuple) -> tuple:
+    """The decision (Worklist card) a question belongs to: where one source group lands,
+    the work of one kind from one source account (its connection, steps and choices),
+    or one item's own choice. ``where`` is ``(source, account)``."""
+
+    if question == "destination":
+        return ("destination", op.get("destination_group") or op.get("scope") or "")
+    kind = op.get("kind")
+    if question == "choice:reuse" or kind in DOMAIN_SETTING_KINDS:
+        return (question, kind, op.get("base_op") or op["op_id"])
+    # One card per kind and source account: its connection, steps and choices are
+    # answered together.
+    return (kind,) + tuple(where)
+
+
 def home_queue(row: Dict[str, Any]) -> str:
     """The queue an operation belongs to when hiding is ignored."""
 

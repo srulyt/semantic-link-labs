@@ -4,12 +4,11 @@
 schema: p2f-policy/1
 id: fast-lift-and-shift
 name: Fast lift-and-shift
-version: 1.0.0
+version: 1.1.0
 publisher: Microsoft
-extends: microsoft-default@1.0.0
+extends: microsoft-default@1.1.0
 description: >-
-  Microsoft default with fewer stops: large groups and new workspaces are not
-  asked, uncurated and stale items still land, item labels are applied where
+  Microsoft default with fewer stops: uncurated and stale items still land, item labels are applied where
   the Fabric item has none, and the top glossary terms become tags up to the
   10-per-item budget. Highly Confidential items are still asked; domain admins,
   default labels and certifiers are never settled.
@@ -22,8 +21,6 @@ mappings:
   tag_names:
     glossary_term: "{term}"
 overrides:
-  ask-big-cards: {enabled: false}
-  ask-new-workspace: {enabled: false}
   defer-uncurated: {enabled: false}
   defer-stale: {enabled: false}
   defer-glossary-terms: {enabled: false}

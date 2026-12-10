@@ -123,6 +123,11 @@ FACTS: Dict[str, Tuple[str, str]] = {
     "duplicate": ("bool", "The same qualified name appears more than once"),
     "group_size": ("number", "Items in its source group (card)"),
     "creates_workspace": ("bool", "Plans a new workspace"),
+    "connection_found": (
+        "bool",
+        "A Fabric connection matches its endpoint (unknown when not read)",
+    ),
+    "guided_steps": ("bool", "Has steps to do by hand (guided work)"),
     "concept": ("text", "Governance concept (glossary_term, cde, classification, ...)"),
     "item_count": ("number", "Items of the concept"),
 }
@@ -138,6 +143,7 @@ ACTIONS = (
     "confidence",
     "destination",
     "note",
+    "task",
 )
 # Actions that record decisions on what is planned (not only organize or annotate it).
 _DECIDING = ("accept", "choice", "value", "destination")
@@ -509,6 +515,10 @@ def validate_rule(rule: Any) -> Dict[str, Any]:
                 for name in _PLACEHOLDER.findall(str(dest.get(key) or "")):
                     if name not in PLACEHOLDERS:
                         reasons.append(f"unknown placeholder {{{name}}} in {key}")
+    if "task" in then and then["task"] is not True:
+        reasons.append(
+            "'task' is true (guided work as tasks; an ask keeps it a decision)"
+        )
     accept = then.get("accept")
     if accept is not None and accept not in ("recommendation", "connection"):
         reasons.append("'accept' is 'recommendation' or 'connection'")
@@ -1607,7 +1617,32 @@ def op_facts(op: Dict[str, Any], ctx: FactContext) -> Dict[str, Any]:
         )
     if "creates_workspace" in need:
         facts["creates_workspace"] = kind == "create_workspace"
+    if "guided_steps" in need:
+        facts["guided_steps"] = op.get("status") == "guided" or any(
+            not c.get("done") for c in op.get("checklist") or []
+        )
+    if "connection_found" in need:
+        facts["connection_found"] = _connection_found(op, facts, ctx, kind_type)
     return facts
+
+
+def _connection_found(op, facts, ctx, kind_type) -> Optional[bool]:
+    """Whether a Fabric connection serves the operation: its own (decided) connection,
+    or one whose endpoint names its account; None when connections are not read."""
+
+    if kind_type not in ("shortcut", "mirror"):
+        return None
+    for item in op.get("inputs") or []:
+        if item.get("aspect") == "connection":
+            if item.get("value") not in (None, ""):
+                return True
+            break
+    else:
+        return None
+    finder = getattr(ctx, "connection_for", None)
+    if finder is None:
+        return None
+    return finder(op, facts) is not None
 
 
 # ---------------------------------------------------------------------------------------
@@ -2084,6 +2119,15 @@ def evaluate(
         notes = [r["then_eff"]["note"] for r in applied if r["then_eff"].get("note")]
         if notes:
             entry["notes"] = notes
+        if any(
+            r["then_eff"].get("task") and r["outcome"] in ("settle", "decide")
+            for r in applied
+        ):
+            entry["task"] = True
+        # AC-92.9: the facts that made the deciding rule match, for "why".
+        entry["matched"] = [
+            [f, _shown(facts[f])] for f in strongest["when"] if f != "type"
+        ][:6]
         if row_kind == "op":
             result.outcomes[row_id] = entry
         elif row_kind == "concept":
@@ -2107,6 +2151,14 @@ def evaluate(
             gc.enable()
     result.seconds = time.perf_counter() - started
     return result
+
+
+def _shown(value: Any) -> Any:
+    """A fact value as shown in "why" (bounded, JSON-safe)."""
+
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:80]
 
 
 def _strongest(applied: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -2262,40 +2314,216 @@ def _waiting(op, by_id, memo, hidden) -> str:
     return "it is not ready"
 
 
-def partition(
-    ops: Iterable[Dict[str, Any]], hidden: Callable[[Dict[str, Any]], Optional[str]]
-) -> Dict[str, Any]:
-    """Counts for the simulation strip: settled, to approve, deferred, hidden, left
-    for you, done. ``hidden(op)`` gives the review status hiding it (or None)."""
+# Where each operation stands for the policy strip. ``left`` operations are counted as
+# decisions (the Worklist cards they share), ``review`` are ready operations a rule asks
+# you to look at before approving, ``guided`` are tasks done by hand (Run > Guided
+# work), ``waiting`` wait for other work, ``blocked`` for someone who can write there.
+BUCKETS = (
+    "settled",
+    "approve",
+    "review",
+    "deferred",
+    "hidden",
+    "guided",
+    "waiting",
+    "blocked",
+    "left",
+    "done",
+)
+_REASON_TEXT = {
+    "destination": "no destination chosen for its source group",
+    "connection": "no connection matched by endpoint",
+    "guided": "guided steps to do by hand",
+    "choice:grant": "domain roles to approve",
+    "choice:reuse": "reuse an existing item or create one",
+    "choice:scope": "what to mirror",
+    "choice:representation": "files or tables",
+    "other": "no rule covers it",
+}
+_PREREQUISITE = "Waiting for its prerequisite"
 
-    counts = {
-        "settled": 0,
-        "approve": 0,
-        "deferred": 0,
-        "hidden": 0,
-        "left": 0,
-        "done": 0,
-    }
-    hidden_by_policy = 0
-    for op in ops:
-        status = op.get("status")
-        review = hidden(op)
-        note = op.get("policy") or {}
-        if status in _DONE:
-            counts["done"] += 1
-        elif review == "excluded" or not op.get("included", True):
-            counts["hidden"] += 1
-            hidden_by_policy += bool(note.get("outcome") == "hide")
-        elif review == "deferred" or status == "deferred":
-            counts["deferred"] += 1
-        elif note.get("settled"):
-            counts["settled"] += 1
-        elif status == "ready" and note.get("outcome") != "ask":
-            counts["approve"] += 1
+
+def _left_reason(code: str, title: Optional[str] = None) -> str:
+    if code.startswith("ask:"):
+        return f"asked by the rule \u201c{title or code[4:]}\u201d"
+    if code in _REASON_TEXT:
+        return _REASON_TEXT[code]
+    aspect = code.split(":", 1)[-1].replace("_", " ")
+    return f"{aspect} to choose"
+
+
+def _bucket(
+    op: Dict[str, Any],
+    review: Optional[str],
+    note: Dict[str, Any],
+    settled: bool,
+    asked: List[str],
+    resolved: bool,
+) -> str:
+    """The bucket of one operation. ``asked`` is its open questions (see
+    :func:`_queues.questions`) without what a rule answers; ``resolved`` is whether it
+    is (or, simulated, would be) ready."""
+
+    status = op.get("status")
+    if status in _DONE:
+        return "done"
+    if review == "excluded" or not op.get("included", True):
+        return "hidden"
+    if review == "deferred" or status == "deferred":
+        return "deferred"
+    if settled:
+        return "settled"
+    if note.get("outcome") == "ask" and not note.get("exception"):
+        if asked:
+            return "left"
+        if resolved:
+            return "review"
+    elif resolved:
+        return "approve"
+    if asked == ["guided"] and note.get("task"):
+        return "guided"
+    if asked:
+        return "left"
+    blockers = [str(b) for b in op.get("blockers") or []]
+    if not blockers or any(b.startswith(_PREREQUISITE) for b in blockers):
+        return "waiting"
+    return "blocked"
+
+
+class _Tally:
+    """Counts per bucket, the decisions left (distinct questions) and why they are
+    left, and the guided tasks by source account."""
+
+    def __init__(self, asset_of: Optional[Callable[[Dict[str, Any]], Any]] = None):
+        from sempy_labs.migration._purview_to_fabric import _queues as queues
+
+        self.queues = queues
+        self.asset_of = asset_of
+        self.counts = {b: 0 for b in BUCKETS}
+        self.hidden_by_policy = 0
+        self.units: set = set()
+        self.reasons: Dict[str, Dict[str, Any]] = {}
+        self.guided: Dict[Tuple[str, str], int] = {}
+
+    def add(
+        self,
+        op: Dict[str, Any],
+        review: Optional[str],
+        note: Dict[str, Any],
+        settled: bool,
+        asked: List[str],
+        resolved: bool,
+    ) -> None:
+        bucket = _bucket(op, review, note, settled, asked, resolved)
+        self.counts[bucket] += 1
+        if bucket == "hidden":
+            self.hidden_by_policy += bool(note.get("outcome") == "hide")
+            return
+        if bucket == "guided":
+            where = self._where(op)
+            self.guided[where] = self.guided.get(where, 0) + 1
+            return
+        if bucket != "left":
+            return
+        asks = note.get("outcome") == "ask" and not note.get("exception")
+        if note.get("task") and not asks:
+            asked = [q for q in asked if q != "guided"]
+        where = self._where(op)
+        by_code = {q: self.queues.question_unit(op, q, where) for q in asked}
+        if asks:
+            codes = [f"ask:{note.get('rule')}"]
+            units = set(by_code.values())
         else:
-            counts["left"] += 1
-    counts["hidden_by_policy"] = hidden_by_policy
-    return counts
+            codes = asked
+            units = None
+        self.units.update(by_code.values())
+        for code in codes:
+            entry = self.reasons.get(code)
+            if entry is None:
+                entry = self.reasons[code] = {
+                    "code": code,
+                    "title": note.get("title") if code.startswith("ask:") else None,
+                    "units": set(),
+                    "ops": 0,
+                    "kinds": {},
+                }
+            entry["units"].update(units if units is not None else [by_code[code]])
+            entry["ops"] += 1
+            kind = type_of(op.get("kind"))
+            entry["kinds"][kind] = entry["kinds"].get(kind, 0) + 1
+
+    def _where(self, op) -> Tuple[str, str]:
+        """``(source, account)`` of an operation (memoized per source group)."""
+
+        parts = str(op.get("destination_account") or "").split("|")
+        if len(parts) >= 3:
+            return parts[1], parts[2]
+        asset = self.asset_of(op) if self.asset_of is not None else None
+        if asset is None:
+            return ("", "")
+        payload = asset.get("payload") or {}
+        attributes = payload.get("attributes") or {}
+        qn = str(asset.get("qualified_name") or attributes.get("qualifiedName") or "")
+        source = _f_source(asset, None, qn, payload, attributes)["source"]
+        return str(source or ""), str(_host(qn) or "")
+
+    def result(self) -> Dict[str, Any]:
+        counts = dict(self.counts)
+        counts["hidden_by_policy"] = self.hidden_by_policy
+        counts["decisions"] = len(self.units)
+        counts["destination_units"] = sum(
+            1 for u in self.units if u[0] == "destination"
+        )
+        reasons = [
+            {
+                "code": e["code"],
+                "text": _left_reason(e["code"], e["title"]),
+                "rule": e["code"][4:] if e["code"].startswith("ask:") else None,
+                "decisions": len(e["units"]) or 1,
+                "ops": e["ops"],
+                "kinds": e["kinds"],
+            }
+            for e in self.reasons.values()
+        ]
+        reasons.sort(key=lambda r: (-r["decisions"], -r["ops"], r["code"]))
+        counts["reasons"] = reasons[:12]
+        counts["guided_groups"] = [
+            {"source": s, "account": a, "count": n}
+            for (s, a), n in sorted(self.guided.items(), key=lambda kv: -kv[1])[:20]
+        ]
+        counts["guided_sources"] = len(self.guided)
+        return counts
+
+
+def partition(
+    ops: Iterable[Dict[str, Any]],
+    hidden: Callable[[Dict[str, Any]], Optional[str]],
+    asset_of: Optional[Callable[[Dict[str, Any]], Any]] = None,
+) -> Dict[str, Any]:
+    """Counts for the simulation strip (see :data:`BUCKETS`), the number of decisions
+    left (distinct questions, not operations), why they are left and the guided tasks.
+    ``hidden(op)`` gives the review status hiding it (or None)."""
+
+    from sempy_labs.migration._purview_to_fabric import _queues as queues
+
+    tally = _Tally(asset_of)
+    for op in ops:
+        note = op.get("policy") or {}
+        status = op.get("status")
+        asked = (
+            queues.questions(op)
+            if status not in _DONE and status not in ("ready", "deferred")
+            else []
+        )
+        tally.add(
+            op,
+            hidden(op),
+            note,
+            bool(note.get("settled")),
+            asked,
+            status == "ready",
+        )
+    return tally.result()
 
 
 def settled_digest(ops: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -2364,6 +2592,62 @@ def settled_digest(ops: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def suggest(reason: Dict[str, Any], policy: Optional["Policy"]) -> Optional[Dict]:
+    """ "Make a rule from this" for one reason work is left: a draft rule (or an edit of
+    the rule that asks), never saved until the person saves the policy."""
+
+    code = reason["code"]
+    if code.startswith("ask:"):
+        rule = next(
+            (r for r in (policy.rules if policy else []) if r["id"] == reason["rule"]),
+            None,
+        )
+        if rule is None or rule.get("safety"):
+            return None
+        return {
+            "label": f"Decide instead of asking ({reason['decisions']} decision(s))",
+            "edit": {rule["id"]: {"outcome": "decide"}},
+        }
+    drafts = {
+        "connection": {
+            "id": "my-defer-no-connection",
+            "title": "Defer landings that have no matching connection, until one exists",
+            "outcome": "defer",
+            "stage": "triage",
+            "when": {"type": ["shortcut", "mirror"], "connection_found": False},
+        },
+        "destination": {
+            "id": "my-accept-destinations",
+            "title": "Land source groups where the recommender suggests",
+            "outcome": "decide",
+            "stage": "structure",
+            "when": {"type": "destination", "recommended": True},
+            "then": {"accept": "recommendation"},
+        },
+        "guided": {
+            "id": "my-guided-as-tasks",
+            "title": "Guided work becomes a task in Run > Guided work",
+            "outcome": "settle",
+            "stage": "landing",
+            "when": {"guided_steps": True},
+            "then": {"task": True},
+        },
+    }
+    if code == "guided" and policy is not None:
+        existing = next(
+            (r for r in policy.rules if (r.get("then") or {}).get("task")), None
+        )
+        if existing is not None:
+            return {
+                "label": "Make guided work tasks",
+                "edit": {existing["id"]: {"outcome": "settle", "enabled": True}},
+            }
+    draft = drafts.get(code)
+    if draft is None:
+        return None
+    return {"label": "Make a rule from this", "rule": dict(draft, priority=0)}
+
+
 def diff(old: Evaluation, new: Evaluation) -> Dict[str, Any]:
     """How many decisions and outcomes ``new`` changes compared to ``old``."""
 
@@ -2388,23 +2672,22 @@ def diff(old: Evaluation, new: Evaluation) -> Dict[str, Any]:
 
 
 def simulate_counts(
-    ops: List[Dict[str, Any]], evaluation: Evaluation, person: Any
+    ops: List[Dict[str, Any]],
+    evaluation: Evaluation,
+    person: Any,
+    asset_of: Optional[Callable[[Dict[str, Any]], Any]] = None,
 ) -> Dict[str, Any]:
-    """Estimated strip counts if ``evaluation`` were saved, without re-planning: an open
-    choice the policy decides counts as ready (planning confirms it on Save)."""
+    """Estimated strip counts if ``evaluation`` were saved, without re-planning: a
+    question the policy answers counts as answered (planning confirms it on Save)."""
 
-    counts = {
-        "settled": 0,
-        "approve": 0,
-        "deferred": 0,
-        "hidden": 0,
-        "left": 0,
-        "done": 0,
-    }
+    from sempy_labs.migration._purview_to_fabric import _queues as queues
+
+    overlay = evaluation.overlay
+    tally = _Tally(asset_of)
     for op in ops:
         status = op.get("status")
         if status in _DONE:
-            counts["done"] += 1
+            tally.add(op, None, {}, False, [], False)
             continue
         base = _base(op)
         review = None
@@ -2412,30 +2695,38 @@ def simulate_counts(
         record = person.record(base, "review") if person is not None else None
         if record is not None and not is_reset(record):
             review = ((record.get("destination") or {}).get("value") or {}) or None
-        elif key in evaluation.overlay:
-            review = evaluation.overlay[key]["destination"]["value"]
+        elif key in overlay:
+            review = overlay[key]["destination"]["value"]
         status_review = (
             (review or {}).get("status") if isinstance(review, dict) else None
         )
+        if status_review not in ("deferred", "excluded"):
+            status_review = None
         entry = evaluation.outcomes.get(op["op_id"]) or {}
-        if status_review == "excluded" or not op.get("included", True):
-            counts["hidden"] += 1
-            continue
-        if status_review == "deferred" or status == "deferred":
-            counts["deferred"] += 1
-            continue
+        op_id = op["op_id"]
+        asked = queues.questions(op) if status not in ("ready", "deferred") else []
+        open_before = bool(asked)
+        group = op.get("destination_group")
+        chosen = (op_id, op.get("choice_aspect")) in overlay
+        asked = [
+            q
+            for q in asked
+            if not (
+                (
+                    q == "destination"
+                    and (f"destmap:{group}", "destination_map") in overlay
+                )
+                or (q == "connection" and (op_id, "connection") in overlay)
+                or (q.startswith(("choice:", "input:")) and chosen)
+                or (q.startswith("input:") and (op_id, q[6:]) in overlay)
+            )
+        ]
         resolved = status == "ready" or (
-            status == "needs_decision"
-            and op.get("choice_aspect")
-            and (op["op_id"], op["choice_aspect"]) in evaluation.overlay
+            status == "needs_decision" and open_before and not asked
         )
-        if entry.get("outcome") == "settle" and resolved:
-            counts["settled"] += 1
-        elif resolved and entry.get("outcome") != "ask":
-            counts["approve"] += 1
-        else:
-            counts["left"] += 1
-    return counts
+        settled = entry.get("outcome") == "settle" and resolved
+        tally.add(op, status_review, entry, settled, asked, resolved)
+    return tally.result()
 
 
 def checks(

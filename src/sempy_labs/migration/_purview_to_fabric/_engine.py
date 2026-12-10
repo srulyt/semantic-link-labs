@@ -2027,7 +2027,7 @@ class MigrationSession:
         if dest is not None:
             ctx.directory = dest._dest_directory()
             ctx.lakehouses = dest._dest_lakehouses
-        if "accept" in wants:
+        if "accept" in wants or "connection_found" in wants:
             connections = self._policy_read("connections", fabric.list_connections, [])
 
             matched: Dict[Any, Any] = {}
@@ -2128,6 +2128,150 @@ class MigrationSession:
         state.policy_overlay = overlay
         return not same
 
+    def _asset_lookup(self, state: contract.MigrationState, planner: Any = None):
+        """``op -> source asset`` (for the source and account of a decision)."""
+
+        try:
+            planner = planner or self._policy_planner(state)
+        except Exception:  # noqa: BLE001 - no snapshot: decisions are by operation
+            return None
+        assets = getattr(planner, "assets", None) or {}
+        by_key = getattr(planner, "by_key", None) or {}
+
+        def asset_of(op: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            for key in op.get("source_keys") or []:
+                found = assets.get(key) or by_key.get(key)
+                if found is not None:
+                    return found
+            return None
+
+        return asset_of
+
+    def _destination_cards(
+        self,
+        counts: Dict[str, Any],
+        state: contract.MigrationState,
+        ops: List[Dict[str, Any]],
+        decisions: Any,
+        overlay: Optional[Dict[Any, Any]] = None,
+        planner: Any = None,
+    ) -> None:
+        """Where it goes: one decision per source group with no destination (its
+        Worklist card), whether or not its operations already fall back to a default
+        workspace. ``overlay`` (a simulated policy) decides groups too."""
+
+        from types import SimpleNamespace
+
+        from sempy_labs.migration._purview_to_fabric._dest_ui import (
+            EngineDestinations,
+        )
+
+        try:
+            planner = planner or self._policy_planner(state)
+        except Exception:  # noqa: BLE001 - no snapshot: the operations' count stands
+            return
+        hidden = ("noop", "excluded", "deferred")
+        shown = [op for op in ops if op.get("status") not in hidden]
+        dest = EngineDestinations(
+            SimpleNamespace(fabric=self._planning_fabric, state=state),
+            shown,
+            decisions,
+            getattr(planner, "assets", None) or {},
+        )
+        open_ = [
+            g["gid"]
+            for g in dest._dest_groups()
+            if dest._dest_status(g) != "assigned"
+            and (f"destmap:{g['gid']}", "destination_map") not in (overlay or {})
+        ]
+        cards = len(open_)
+        counts["decisions"] = (
+            counts.get("decisions", 0) - counts.get("destination_units", 0) + cards
+        )
+        counts["destination_units"] = cards
+        reasons = counts.setdefault("reasons", [])
+        entry = next((r for r in reasons if r["code"] == "destination"), None)
+        if entry is None and cards:
+            entry = {
+                "code": "destination",
+                "text": policy_rules._left_reason("destination"),
+                "rule": None,
+                "decisions": 0,
+                "ops": 0,
+                "kinds": {},
+            }
+            reasons.append(entry)
+        if entry is not None:
+            entry["decisions"] = cards
+            if not cards:
+                reasons.remove(entry)
+        reasons.sort(key=lambda r: (-r["decisions"], -r["ops"], r["code"]))
+
+    def _open_concepts(
+        self,
+        counts: Dict[str, Any],
+        state: contract.MigrationState,
+        policy: Any,
+        evaluation: Any,
+        planner: Any = None,
+    ) -> None:
+        """Count the governance concepts still to decide (keep for later, or map) as
+        decisions: one each, like their Worklist card."""
+
+        from sempy_labs.migration._purview_to_fabric import _glance as glance
+
+        try:
+            planner = planner or self._policy_planner(state)
+        except Exception:  # noqa: BLE001 - no snapshot: no concepts
+            return
+        kinds = {spec["kind"] for spec in glance.COMING_LATER}
+        targets = (
+            ((policy.mappings or {}).get("concepts") or {}) if policy is not None else {}
+        )
+        person = Decisions(state, policy=False)
+        overlay = evaluation.overlay if evaluation is not None else {}
+        open_ = 0
+        for concept in self._concepts(planner):
+            kind = policy_rules.CONCEPTS.get(concept)
+            if kind not in kinds:
+                continue
+            if str((targets.get(concept) or {}).get("to") or "defer") != "defer":
+                continue
+            subject = f"{glance.CONCEPT_PREFIX}{kind}"
+            record = person.record(subject, glance.DEFER_ASPECT)
+            if record is not None and not policy_rules.is_reset(record):
+                value = (record.get("destination") or {}).get("value")
+            else:
+                value = (
+                    (overlay.get((subject, glance.DEFER_ASPECT)) or {}).get(
+                        "destination"
+                    )
+                    or {}
+                ).get("value")
+            if not (isinstance(value, dict) and value.get("status") == "deferred"):
+                open_ += 1
+        if open_:
+            counts["decisions"] = counts.get("decisions", 0) + open_
+            counts.setdefault("reasons", []).append(
+                {
+                    "code": "concept",
+                    "text": "governance concepts to keep for later or map",
+                    "rule": None,
+                    "decisions": open_,
+                    "ops": 0,
+                    "kinds": {"concept": open_},
+                }
+            )
+
+    @staticmethod
+    def _suggest(counts: Dict[str, Any], policy: Any) -> None:
+        """Add "Make a rule from this" to each reason work is left (FR-94)."""
+
+        for reason in counts.get("reasons") or []:
+            found = policy_rules.suggest(reason, policy)
+            if found is not None:
+                reason["suggest"] = found
+
     def policy_evaluation(self) -> Optional[Any]:
         """The evaluation of the policy on the last plan (None without a policy)."""
 
@@ -2148,7 +2292,12 @@ class MigrationSession:
             review = decisions.get(op.get("base_op") or op["op_id"], "review")
             return review.get("status") if isinstance(review, dict) else None
 
-        counts = policy_rules.partition(plan["operations"], hidden)
+        counts = policy_rules.partition(
+            plan["operations"], hidden, self._asset_lookup(state)
+        )
+        self._destination_cards(counts, state, plan["operations"], decisions)
+        self._open_concepts(counts, state, policy, evaluation)
+        self._suggest(counts, policy)
         value = self.policy_value() or {}
         ref = value.get("profile") or {}
         update = None
@@ -2232,7 +2381,14 @@ class MigrationSession:
         person = Decisions(
             state, getattr(planner.decisions, "aliases", None), policy=False
         )
-        counts = policy_rules.simulate_counts(plan["operations"], evaluation, person)
+        counts = policy_rules.simulate_counts(
+            plan["operations"], evaluation, person, self._asset_lookup(state, planner)
+        )
+        self._destination_cards(
+            counts, state, plan["operations"], person, evaluation.overlay, planner
+        )
+        self._open_concepts(counts, state, draft, evaluation, planner)
+        self._suggest(counts, draft)
         current = self._policy_eval or policy_rules.Evaluation(draft)
         planned = sum(
             1

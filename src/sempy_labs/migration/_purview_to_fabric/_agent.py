@@ -52,6 +52,7 @@ VIEWS = (
     "closeout",
     "assessment",
     "policy",
+    "policy_left",
 )
 _HUMAN_ONLY = (
     "approve",
@@ -804,7 +805,9 @@ class PurviewToFabricSession:
             ``closeout`` (every populated source field with its closeout outcome;
             generating it re-reads Fabric and writes nothing), ``assessment`` (the
             read-only assessment: reconciliation, coverage and effort counts) or
-            ``policy`` (the adopted policy's rules, each with its outcome and reach).
+            ``policy`` (the adopted policy's rules, each with its outcome and reach)
+            or ``policy_left`` (why decisions are left, each reason with the rule
+            that would clear it).
         filters : dict, default=None
             ``{column: value}`` equality filters; a list value matches any of its
             values, e.g. ``{"status": ["needs_decision", "blocked"]}``.
@@ -882,6 +885,29 @@ class PurviewToFabricSession:
                 else []
             )
             fields = ("title", "id", "outcome")
+        elif view == "policy_left":
+            # FR-94: what is left, by reason, with the rule that would clear it.
+            summary = self._run(
+                lambda: (
+                    self._session.policy_summary()
+                    if self._session.policy() is not None
+                    else {}
+                )
+            )
+            counts = summary.get("counts") or {}
+            rows = [
+                {
+                    "code": r["code"],
+                    "reason": r["text"],
+                    "decisions": r["decisions"],
+                    "operations": r["ops"],
+                    "rule": r.get("rule"),
+                    "suggested": (r.get("suggest") or {}).get("rule")
+                    or (r.get("suggest") or {}).get("edit"),
+                }
+                for r in counts.get("reasons") or []
+            ]
+            fields = ("reason", "code")
         elif view == "object_map":
             rows = self._object_map_rows()
             fields = ("name", "collection", "location_path", "object_key")

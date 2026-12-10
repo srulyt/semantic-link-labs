@@ -151,10 +151,10 @@ class PolicyMixin:
         profile = policy_rules.get_profile(profile_id)
         counts = (getattr(self.widget, "policy", None) or {}).get("counts") or {}
         self._status(
-            f"Adopted {profile['name']} {profile['version']}: "
+            f"Adopted {profile['name']} {profile['version']}: {_left_text(counts)}, "
             f"{counts.get('settled', 0):,} settled, {counts.get('deferred', 0):,} "
-            f"deferred, {counts.get('hidden', 0):,} hidden, {counts.get('left', 0):,} "
-            f"left for you ({time.perf_counter() - started:.1f} s). Nothing is approved "
+            f"deferred, {counts.get('hidden', 0):,} hidden "
+            f"({time.perf_counter() - started:.1f} s). Nothing is approved "
             "or written: rules decide, you approve.",
             "success",
         )
@@ -198,9 +198,9 @@ class PolicyMixin:
         self._publish_plan(plan)
         counts = (getattr(self.widget, "policy", None) or {}).get("counts") or {}
         self._status(
-            f"Policy saved: {counts.get('settled', 0):,} settled, "
-            f"{counts.get('deferred', 0):,} deferred, {counts.get('hidden', 0):,} hidden, "
-            f"{counts.get('left', 0):,} left for you. Approvals of operations it changed "
+            f"Policy saved: {_left_text(counts)}, {counts.get('settled', 0):,} "
+            f"settled, {counts.get('deferred', 0):,} deferred, "
+            f"{counts.get('hidden', 0):,} hidden. Approvals of operations it changed "
             "no longer apply.",
             "success",
         )
@@ -530,3 +530,14 @@ def automatic_rule(rule: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "when": when,
         "then": then,
     }
+
+
+def _left_text(counts: Dict[str, Any]) -> str:
+    """ "N decisions left (covering M operations)": decisions, not operations."""
+
+    decisions = counts.get("decisions", counts.get("left", 0)) or 0
+    ops = counts.get("left", 0) or 0
+    text = f"{decisions:,} decision{'' if decisions == 1 else 's'} left"
+    if ops:
+        text += f" (covering {ops:,} operation{'' if ops == 1 else 's'})"
+    return text

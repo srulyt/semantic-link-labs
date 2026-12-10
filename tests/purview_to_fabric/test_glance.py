@@ -399,7 +399,7 @@ def test_glossaries_this_migration_uses_come_first():
         "to_key": "data_map:term:r2",
     }
     index = glance.CurationIndex(objects, [used])
-    me = SimpleNamespace(_concept_deferrals=lambda: {})
+    me = SimpleNamespace(_concept_deferrals=lambda: {}, _mapped_concepts=set)
     row = GlanceMixin._defer_rows(me, index)[0]
     sections = row["sections"]
     assert [s["name"] for s in sections] == ["Retail", "Enterprise"]

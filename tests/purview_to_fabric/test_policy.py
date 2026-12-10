@@ -361,7 +361,7 @@ def test_adopt_default_profile_decides_and_explains():
     reuse = next(op for op in plan["operations"] if op["kind"] == "reuse_domain")
     assert reuse["policy"]["rule"] == "reuse-same-named-domain"
     assert reuse["policy"]["settled"] is True
-    assert reuse["policy"]["profile"] == "microsoft-default@1.0.0"
+    assert reuse["policy"]["profile"] == "microsoft-default@1.1.0"
     record = Decisions(session.state).record(reuse["op_id"], "reuse")
     assert record["virtual"] and record["provenance"]["policy"]["rule"] == (
         "reuse-same-named-domain"
@@ -377,9 +377,7 @@ def test_adopt_default_profile_decides_and_explains():
     assert len(before["operations"]) <= len(plan["operations"]) + 2
     summary = session.policy_summary()
     counts = summary["counts"]
-    assert sum(v for k, v in counts.items() if k != "hidden_by_policy") == len(
-        plan["operations"]
-    )
+    assert sum(counts[k] for k in policy.BUCKETS) == len(plan["operations"])
     ev = session.policy_evaluation()
     assert "concept|glossary_term" in ev.concepts
     assert any(c["id"] == "classic-glossary" for c in summary["checks"])
@@ -712,6 +710,24 @@ def test_an_agent_can_only_propose_a_policy_rule():
     assert widget.policy["new_rule"]["id"] == "agent-hide-tmp"
     assert controller.session.policy_value() is None
     assert agent.query("policy")["rows"] == []
+    assert agent.query("policy_left")["rows"] == []
+
+
+def test_agents_read_why_decisions_are_left():
+    """FR-94: ``query("policy_left")`` gives each reason work is left, with the rule
+    that would clear it, so an agent can propose the rules that clear the most."""
+
+    from sempy_labs.migration._purview_to_fabric._agent import PurviewToFabricSession
+
+    ctl, _, _ = hp.controller()
+    ctl.session.adopt_profile("microsoft-default")
+    agent = PurviewToFabricSession(ctl.session, agent="Test Agent", model="model-1")
+    rows = {r["code"]: r for r in agent.query("policy_left")["rows"]}
+    assert rows["connection"]["decisions"] >= 1 and rows["connection"]["operations"]
+    assert rows["connection"]["suggested"]["outcome"] == "defer"
+    assert rows["ask:ask-medium-low"]["suggested"] == {
+        "ask-medium-low": {"outcome": "decide"}
+    }
 
 
 # -- Mappings (FR-93) -------------------------------------------------------------------------
@@ -876,7 +892,7 @@ def test_fabric_first_maps_concepts_to_tags_and_lands_adls_per_domain():
     in one import workspace per domain; SQL databases are deferred."""
 
     profile = policy.get_profile("fabric-first")
-    assert profile["extends"] == "microsoft-default@1.0.0"
+    assert profile["extends"] == "microsoft-default@1.1.0"
     concepts = profile["mappings"]["concepts"]
     assert {concepts[c]["to"] for c in ("glossary_term", "cde", "classification")} == {
         "tag"
@@ -891,12 +907,23 @@ def test_fabric_first_maps_concepts_to_tags_and_lands_adls_per_domain():
         if o["kind"] == "create_workspace"
     ]
     assert created and all(n.startswith("Purview imports \u2013 ") for n in created)
-    lakehouses = {
+    imports = {
+        o["op_id"]
+        for o in plan["operations"]
+        if o["kind"] == "create_workspace"
+        and str(o["destination"].get("name")).startswith("Purview imports")
+    }
+
+    def in_imports(op):
+        ws = op["destination"].get("workspace_id")
+        return isinstance(ws, dict) and ws.get("op") in imports
+
+    adls = {
         o["destination"].get("name")
         for o in plan["operations"]
-        if o["kind"] == "create_lakehouse"
+        if o["kind"] == "create_lakehouse" and in_imports(o)
     }
-    assert lakehouses == {"adls_gen2_imports"}
+    assert adls == {"adls_gen2_imports"}
     sql = [
         o for o in plan["operations"] if o.get("landing_source") == "Azure SQL Database"
     ]
@@ -909,7 +936,7 @@ def test_an_override_must_name_an_inherited_rule():
         policy.validate(
             _profile(
                 [],
-                extends="microsoft-default@1.0.0",
+                extends="microsoft-default@1.1.0",
                 overrides={"no-such-rule": {"enabled": False}},
             ),
             base,
@@ -948,3 +975,159 @@ def test_an_update_of_the_profile_changes_nothing_until_adopted(monkeypatch):
     )
     diff = session.profile_update_diff()
     assert diff["version"] == "1.1.0" and diff["diff"]["decisions"] >= 1
+
+
+# -- decisions, not operations (FR-94) -------------------------------------------------
+def _left(op_id, kind="create_shortcut", status="needs_decision", account="acct", **f):
+    return _op(
+        op_id,
+        kind,
+        status=status,
+        destination_account=f"shortcut|Azure Data Lake Storage Gen2|{account}",
+        **f,
+    )
+
+
+def test_left_work_counts_decisions_not_operations():
+    """Operations that ask the same question about one account are one decision; work
+    that waits, guided tasks and blocked work are not decisions; each reason says how
+    many decisions and operations it covers, with a rule that would clear it."""
+
+    connection = [{"aspect": "connection", "value": None}]
+    ops = [
+        _left(
+            f"s{i}", inputs=list(connection), blockers=["Choose the Fabric connection"]
+        )
+        for i in range(3)
+    ]
+    ops.append(
+        _left("other", account="acct2", inputs=list(connection), blockers=["Choose"])
+    )
+    ops.append(
+        _left(
+            "start",
+            kind="start_mirror",
+            status="blocked",
+            blockers=["Waiting for its prerequisite 'Mirror' (needs_decision)."],
+        )
+    )
+    ops.append(
+        _left(
+            "denied",
+            status="blocked",
+            blockers=["Needs Contributor on 'Sales' to write there."],
+        )
+    )
+    ops.append(
+        _left(
+            "guided",
+            kind="guided_landing",
+            status="guided",
+            policy={"outcome": "settle", "rule": "guided-as-tasks", "task": True},
+        )
+    )
+    asked = {"outcome": "ask", "rule": "ask-duplicates", "title": "Dupes"}
+    ops.append(
+        _left("asked", account="acct3", inputs=list(connection), policy=dict(asked))
+    )
+    # A ready operation a rule asks about is reviewed before approving: no question.
+    ops.append(_left("review", "set_item_description", "ready", policy=dict(asked)))
+    counts = policy.partition(ops, lambda op: None)
+    assert counts["left"] == 5 and counts["decisions"] == 3
+    assert counts["waiting"] == 1 and counts["blocked"] == 1 and counts["guided"] == 1
+    assert counts["review"] == 1
+    assert sum(counts[b] for b in policy.BUCKETS) == len(ops)
+    reasons = {r["code"]: r for r in counts["reasons"]}
+    assert reasons["connection"]["decisions"] == 2 and reasons["connection"]["ops"] == 4
+    assert reasons["ask:ask-duplicates"]["decisions"] == 1
+    assert (
+        reasons["ask:ask-duplicates"]["text"] == "asked by the rule \u201cDupes\u201d"
+    )
+    assert counts["guided_groups"] == [
+        {"source": "Azure Data Lake Storage Gen2", "account": "acct", "count": 1}
+    ]
+    shipped = policy.Policy(
+        policy.adopt("microsoft-default"),
+        profile=policy.get_profile("microsoft-default"),
+    )
+    rule = policy.suggest(reasons["connection"], shipped)["rule"]
+    assert rule["outcome"] == "defer" and rule["when"]["connection_found"] is False
+    policy.validate_rule(rule)
+    edit = policy.suggest(reasons["ask:ask-duplicates"], shipped)["edit"]
+    assert edit == {"ask-duplicates": {"outcome": "decide"}}
+
+
+def test_shipped_profiles_ask_less_and_make_guided_work_tasks():
+    """Iteration 2: no profile asks for large groups; a new workspace the template names
+    is decided (asked in Conservative); guided work is a task (asked in Conservative).
+    """
+
+    for pid in ("microsoft-default", "fabric-first", "fast-lift-and-shift"):
+        rules = {r["id"]: r for r in policy.get_profile(pid)["rules"]}
+        assert "ask-big-cards" not in rules and "ask-new-workspace" not in rules
+        assert rules["new-workspace-by-template"]["outcome"] == "decide"
+        assert rules["guided-as-tasks"]["outcome"] == "settle"
+    rules = {r["id"]: r for r in policy.get_profile("conservative")["rules"]}
+    assert rules["new-workspace-by-template"]["outcome"] == "ask"
+    assert rules["guided-as-tasks"]["outcome"] == "ask"
+
+
+def test_guided_work_is_a_task_and_why_names_the_matched_facts():
+    """A guided landing is a task (Run > Guided work), not a decision; an ask keeps it a
+    decision. Each outcome names the facts that matched (AC-92.9)."""
+
+    rule = _rule(
+        id="tasks",
+        outcome="settle",
+        when={"guided_steps": True},
+        then={"task": True},
+    )
+    op = _op("g", "guided_landing", status="guided")
+    entry = _evaluate([rule], [op]).outcomes["g"]
+    assert entry["task"] is True and entry["matched"] == [["guided_steps", True]]
+    entry = _evaluate([dict(rule, outcome="ask")], [op]).outcomes["g"]
+    assert "task" not in entry
+
+
+def test_suggested_rule_defers_landings_with_no_connection():
+    """ "Make a rule from this" on "no connection matched": the drafted rule defers the
+    landings no connection serves and leaves the others (simulated, nothing written)."""
+
+    ctl, _, _ = hp.controller()
+    session = ctl.session
+    session.adopt_profile("microsoft-default")
+    before = session.policy_summary()["counts"]
+    reason = next(r for r in before["reasons"] if r["code"] == "connection")
+    value = session.policy_value()
+    value["user_rules"] = [reason["suggest"]["rule"]]
+    records = len(session.state.records("decisions"))
+    sim = session.simulate_policy(value)
+    assert len(session.state.records("decisions")) == records
+    after = sim["counts"]
+    # Deferred landings no longer need a destination either.
+    assert after["decisions"] <= before["decisions"] - reason["decisions"]
+    assert after["deferred"] == before["deferred"] + reason["ops"]
+    assert not any(r["code"] == "connection" for r in after["reasons"])
+
+
+def test_medium_destinations_in_the_domain_workspace_are_decided():
+    """Iteration 2: a source group whose domain is known (Medium) lands in the domain
+    workspace the template names, decided (you approve); Conservative asks."""
+
+    ctl, _, _ = hp.controller()
+    ctl.session.adopt_profile("microsoft-default")
+    ev = ctl.session.policy_evaluation()
+    decided = [
+        e
+        for e in ev.destinations.values()
+        if e["rule"] == "domain-workspace-by-template"
+    ]
+    assert decided and all(e["outcome"] == "decide" for e in decided)
+    ctl.session.adopt_profile("conservative")
+    ev = ctl.session.policy_evaluation()
+    asked = [
+        e
+        for e in ev.destinations.values()
+        if e["rule"] == "domain-workspace-by-template"
+    ]
+    assert asked and all(e["outcome"] == "ask" for e in asked)

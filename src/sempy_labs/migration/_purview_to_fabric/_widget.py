@@ -1104,7 +1104,9 @@ function render({ model, el }) {
         const legend = `<div class="slls-p2f-legend">${[["applied", "Done"], ["ready", "Ready"], ["needs", "Needs decision"], ["blocked", "Blocked"], ["hidden", "Hidden"]].map(([c, t]) => `<span><i class="slls-p2f-q-${c}"></i>${esc(t)}</span>`).join("")}</div>`;
         const agents = `<div class="slls-p2f-agentnote">${I.sync}<span>${esc(AGENT_NOTE)}${h.suggestions ? ` <button class="slls-p2f-link" data-home-go="decide" data-home-queue="suggestions">${esc(num(h.suggestions))} suggestion(s) wait for your review.</button>` : ""}</span></div>`;
         const parts = [["done", q.done != null ? q.done : h.applied], ["ready", q.ready], ["needs", q.needs], ["blocked", q.blocked], ["deferred", q.hidden]].map(([tone, n]) => ({ n: n || 0, tone, label: label(tone) }));
+        const pc = pol().adopted ? (pol().counts || null) : null;
         const top = h.suggestions ? ["suggestion(s) wait for your review", h.suggestions, "Review suggestions", "suggestions"]
+            : pc && pc.decisions ? [`decision${pc.decisions === 1 ? "" : "s"} left (covering ${num(pc.left || 0)} operations)`, pc.decisions, "Start deciding", "needs"]
             : q.needs ? ["operation(s) need a decision", q.needs, "Start deciding", "needs"] : q.ready ? ["operation(s) are ready to approve", q.ready, "Review ready", "ready"] : null;
         const nba = top ? K.nba(`<b>${esc(num(top[1]))}</b> ${esc(top[0])}`, top[2], `data-home-go="decide" data-home-queue="${top[3]}"`) : "";
         const visual = `<div class="slls-p2f-home-top">${K.svg.donut(parts, { label: "Operations by status", center: num((h.operations || 0)), sub: "operations" })}<div style="flex:1;min-width:0">${K.svg.stack(parts, { h: 14, label: "Operations by status" })}${K.legend(parts.map((p) => [p.tone, p.label]))}</div></div>`;
@@ -1316,7 +1318,9 @@ function render({ model, el }) {
         const left = w.left || 0;
         const items = w.items || 0, resolved = w.items_resolved || 0;
         const pct = items ? Math.round(100 * resolved / items) : (left ? 0 : 100);
-        const sub = left ? `covering ${num(w.covered || 0)} items \u00b7 quick wins first` : "Nothing needs a decision";
+        const pc = pol().adopted ? (pol().counts || {}) : null;
+        const notDecisions = pc ? [[pc.waiting, "waiting on other work"], [pc.guided, "guided task(s) in Run"]].filter(([n]) => n).map(([n, t]) => ` \u00b7 ${num(n)} ${t}`).join("") : "";
+        const sub = left ? (pc ? `covering ${num(pc.left || 0)} operation${pc.left === 1 ? "" : "s"}${notDecisions}` : `covering ${num(w.covered || 0)} items \u00b7 quick wins first`) : `Nothing needs a decision${notDecisions}`;
         const tiers = dtab() === "worklist" ? (w.tiers || []).filter((x) => x[3]).map(([t, name, note, n]) => `<span class="gl-tier" title="${esc(note)}"><span class="gl-dot t-${esc(t)}"></span>${esc(name)} <b>${esc(num(n))}</b></span>`).join("") : "";
         return `<div class="slls-p2f-hero gl-hero" data-testid="decide-hero"><div class="slls-p2f-hero-n" data-testid="decisions-left">${esc(num(left))}</div>
             <div class="slls-p2f-hero-text"><div class="gl-hero-top"><strong>${left === 1 ? "decision left" : "decisions left"}</strong><span class="slls-p2f-muted">${esc(sub)}</span>${tiers ? `<span class="gl-tiers" aria-label="Decisions by confidence">${tiers}</span>` : ""}</div>
@@ -1480,13 +1484,34 @@ function render({ model, el }) {
         const p = pol();
         return (s.polDirty && p.sim && p.sim.counts) || p.counts || {};
     }
+    function polLeftLead(c) {
+        const dec = c.decisions != null ? c.decisions : (c.left || 0);
+        return `<span data-testid="policy-decisions-left"><b>${esc(num(dec))}</b> decision${dec === 1 ? "" : "s"} left${c.left ? ` <span class="slls-p2f-muted">(covering ${esc(num(c.left))} operation${c.left === 1 ? "" : "s"})</span>` : ""}</span>`;
+    }
+    function polBuckets(c) {
+        return [[c.settled, "settled", true], [c.approve, "to approve yourself", true], [c.review, "to review before approving (a rule asks)", false], [c.guided, "guided task(s) in Run", false], [c.waiting, "waiting on other work", false], [c.blocked, "blocked", false], [c.deferred, "deferred", true], [c.hidden, "hidden", true]].filter(([n, , always]) => always || n);
+    }
+    function polReasons(limit) {
+        const rs = (polCounts().reasons || []).slice(0, limit || 6);
+        if (!rs.length) return "";
+        return `<div class="pol-reasons" data-testid="policy-reasons"><span class="slls-p2f-muted">Left because:</span> ${rs.map((r) => `<span class="pol-reason" data-testid="policy-reason" data-code="${esc(r.code)}">${esc(r.text)} <span class="slls-p2f-muted">(${esc(num(r.decisions))} decision${r.decisions === 1 ? "" : "s"}, ${esc(num(r.ops))} operation${r.ops === 1 ? "" : "s"})</span>${r.suggest ? ` <button class="slls-p2f-link" data-pol-suggest="${esc(r.code)}" data-testid="policy-suggest">${esc(r.suggest.label)}</button>` : ""}</span>`).join('<span class="slls-p2f-muted"> \u00b7 </span>')}</div>`;
+    }
+    function polApplySuggest(code) {
+        const r = (polCounts().reasons || []).find((x) => x.code === code);
+        if (!r || !r.suggest) return;
+        const d = polDraft();
+        if (r.suggest.rule && !(d.user_rules || []).some((x) => x.id === r.suggest.rule.id)) d.user_rules = (d.user_rules || []).concat([Object.assign({ enabled: true }, r.suggest.rule)]);
+        Object.entries(r.suggest.edit || {}).forEach(([id, e]) => { d.edits[id] = Object.assign({}, d.edits[id], e); });
+        s.dtab = "policy"; s.polTab = "rules";
+        polSimulate();
+    }
     function polStrip() {
         const c = polCounts();
         const p = pol();
-        const parts = [[c.settled, "settled"], [c.approve, "to approve yourself"], [c.deferred, "deferred"], [c.hidden, "hidden"], [c.left, "left for you"]];
+        const parts = polBuckets(c);
         const diff = s.polDirty && p.sim && p.sim.diff ? ` \u00b7 this draft changes ${num(p.sim.diff.decisions)} decision(s) and ${num(p.sim.diff.outcomes)} outcome(s)${p.sim.new_workspaces ? ` and would plan ${num(p.sim.new_workspaces)} new workspace(s)` : ""}` : "";
         const err = s.polDirty && p.sim && p.sim.error ? `<div class="slls-p2f-note bad">${p.sim.error.map(esc).join("<br>")}</div>` : "";
-        return `<div class="pol-strip" data-testid="policy-strip" role="status" aria-live="polite">${parts.map(([n, t]) => `<span><b>${esc(num(n))}</b> ${esc(t)}</span>`).join(" \u00b7 ")}${s.polSimulating ? ' \u00b7 <span class="slls-p2f-muted">simulating\u2026</span>' : ""}<span class="slls-p2f-muted">${esc(diff)}</span></div>${err}`;
+        return `<div class="pol-strip" data-testid="policy-strip" role="status" aria-live="polite">${polLeftLead(c)} \u00b7 ${parts.map(([n, t]) => `<span><b>${esc(num(n))}</b> ${esc(t)}</span>`).join(" \u00b7 ")}${s.polSimulating ? ' \u00b7 <span class="slls-p2f-muted">simulating\u2026</span>' : ""}<span class="slls-p2f-muted">${esc(diff)}</span></div>${polReasons()}${err}`;
     }
     function polTitle(r) {
         const params = r.params || {};
@@ -1613,7 +1638,7 @@ function render({ model, el }) {
         const list = rules.map((r) => `<button class="slls-p2f-queue ${br.rule === r.id ? "active" : ""}" data-pol-byrule="${esc(r.id)}">${esc(r.title)}<span class="n">${esc(num(r.applies))}</span></button>`).join("");
         const rows = (br.rows || []).map((o) => {
             const n = o.policy || {};
-            const why = n.title ? `${esc(POL_OUT_TEXT[n.outcome] || n.outcome)}: ${esc(n.title)}${n.waiting ? ` <span class="slls-p2f-muted">(not settled: ${esc(n.waiting)})</span>` : ""}` : (o.review || {}).reason ? esc(o.review.reason) : "";
+            const why = n.title ? `${esc(POL_OUT_TEXT[n.outcome] || n.outcome)}: ${esc(n.title)}${polMatched(n) ? `<div class="slls-p2f-muted">because ${polMatched(n)}</div>` : ""}${n.waiting ? ` <span class="slls-p2f-muted">(not settled: ${esc(n.waiting)})</span>` : ""}` : (o.review || {}).reason ? esc(o.review.reason) : "";
             const act = n.exception ? `<button class="slls-p2f-btn" data-pol-reset-op="${esc(o.op_id)}" ${busyAttr()}>Reset to policy</button>` : `<button class="slls-p2f-btn" data-pol-exc="${esc(o.op_id)}" data-testid="byrule-exception" ${busyAttr()}>Make exception</button>`;
             return `<tr><td>${esc(o.title)}<div class="slls-p2f-muted">${esc(kindText(o.kind))}</div></td><td>${esc(label(o.status))}</td><td>${why}</td><td>${act}</td></tr>`;
         });
@@ -1625,7 +1650,8 @@ function render({ model, el }) {
         if (!p.profiles) return "";
         if (!p.adopted) return `<div class="pol-left" data-testid="policy-left-bar"><span>No policy: every decision is yours.</span> <button class="slls-p2f-link" data-dtab-go="policy">Choose a policy</button></div>`;
         const c = p.counts || {};
-        return `<div class="pol-left" data-testid="policy-left-bar" role="status"><span><b>${esc(num(c.settled))}</b> settled by policy \u00b7 ${esc(num(c.deferred))} deferred \u00b7 ${esc(num(c.hidden))} hidden \u00b7 <b>${esc(num(c.left))}</b> left for you</span> <button class="slls-p2f-link" data-dtab-go="byrule">Review by rule</button></div>`;
+        const extra = [[c.settled, "settled by policy"], [c.guided, "guided task(s) in Run"], [c.waiting, "waiting on other work"], [c.deferred, "deferred"], [c.hidden, "hidden"]].filter(([n]) => n).map(([n, t]) => `${esc(num(n))} ${esc(t)}`).join(" \u00b7 ");
+        return `<div class="pol-left" data-testid="policy-left-bar" role="status"><span>${polLeftLead(c)}${extra ? ` \u00b7 ${extra}` : ""}</span> <button class="slls-p2f-link" data-dtab-go="byrule">Review by rule</button>${polReasons(4)}</div>`;
     }
     function polApproveHtml(running) {
         const p = pol();
@@ -1640,11 +1666,14 @@ function render({ model, el }) {
         const confirm = a.confirm ? `<div class="slls-p2f-row"><label>Type <b>${esc(a.count)}</b> to approve this many: <input class="slls-p2f-input" data-pol-approve-confirm aria-label="Type the number of operations to confirm" style="width:8em"></label></div>` : "";
         return `<div class="slls-p2f-card" data-testid="policy-approve-dialog" role="dialog" aria-label="Approve settled by policy"><h3>Approve ${esc(num(a.count))} operation(s) settled by policy</h3><p class="slls-p2f-hint">${esc(num(a.settled))} settled by rules${a.dependencies ? ` and ${esc(num(a.dependencies))} ready operation(s) they depend on (added)` : ""}. <span data-testid="policy-low-on-own">${a.low_on_own ? `<b>${esc(num(a.low_on_own))}</b> would be Low on their own (the recommender alone); the rule you adopted decided them.` : "None would be Low on its own."}</span> Approval is yours, under your identity; nothing runs until you execute.</p><ul class="pol-digest">${rules}</ul><div class="slls-p2f-muted slls-p2f-mono">Set hash ${esc(String(a.digest || "").slice(0, 16))}</div>${confirm}<div class="slls-p2f-toolbar"><button class="slls-p2f-btn primary" data-pol-approve data-digest="${esc(a.digest)}" data-count="${esc(a.count)}" data-testid="policy-approve" ${busyAttr()}>Approve ${esc(num(a.count))}</button><button class="slls-p2f-btn" data-pol-approve-cancel>Cancel</button></div></div>`;
     }
+    function polMatched(n) {
+        return (n.matched || []).map(([f, v]) => `${esc(label(f).toLowerCase())} ${v === true ? "is true" : v === false ? "is false" : v == null ? "is unknown" : `is ${esc(String(v))}`}`).join(", ");
+    }
     function polDetail(op) {
         const n = op.policy;
         if (!n && op.decided_by !== "rule") return "";
         if (!n) return `<div class="slls-p2f-note" data-testid="detail-policy">Hidden by a policy rule: ${esc((op.review || {}).reason || "")}</div>`;
-        const notes = (n.notes || []).map((x) => `<div class="slls-p2f-note">${esc(x)}</div>`).join("");
+        const notes = (n.notes || []).map((x) => `<div class="slls-p2f-note">${esc(x)}</div>`).join("") + (polMatched(n) ? `<div class="slls-p2f-muted" data-testid="detail-policy-matched">Because ${polMatched(n)}</div>` : "");
         const aspects = Object.keys(n.decided || {}).map((a) => `<button class="slls-p2f-link" data-pol-reset-op="${esc(op.op_id)}" data-aspect="${esc(a)}" title="Hand ${esc(label(a))} back to the policy after your own decision">${esc(label(a))}</button>`).join(", ");
         return `<div class="slls-p2f-note" data-testid="detail-policy"><b>${esc(POL_OUT_TEXT[n.outcome] || n.outcome)}</b> by the rule <b>${esc(n.title)}</b> (${esc(n.profile_label || n.profile || "")}${n.layer === "mine" ? ", your rule" : ""}) \u00b7 rule confidence ${esc(n.confidence || "")} \u00b7 the recommender alone: ${esc(n.rec_confidence || "no recommendation")}${n.settled ? " \u00b7 settled" : n.waiting ? ` \u00b7 not settled: ${esc(n.waiting)}` : ""}${n.exception ? " \u00b7 your own decision applies" : ""}</div>${notes}<div class="slls-p2f-row">${n.exception ? `<button class="slls-p2f-btn" data-pol-reset-op="${esc(op.op_id)}" ${busyAttr()}>Reset to policy</button>` : `<button class="slls-p2f-btn" data-pol-exc="${esc(op.op_id)}" data-testid="detail-exception" ${busyAttr()}>Make exception</button>`}${aspects ? `<span class="slls-p2f-muted">Decided by it: ${aspects}</span>` : ""}</div>`;
     }
@@ -1668,6 +1697,7 @@ function render({ model, el }) {
         if ((b = t("[data-pol-exc]"))) { dispatch("policy_exception", { op_id: b.dataset.polExc }); return true; }
         if ((b = t("[data-pol-reset-op]"))) { dispatch("policy_reset_op", { op_id: b.dataset.polResetOp, aspect: b.dataset.aspect || null }); return true; }
         if ((b = t("[data-pol-rule-from]"))) { s.dtab = "policy"; s.polTab = "rules"; dispatch("policy_rule_from", { id: b.dataset.polRuleFrom, label: b.dataset.label }); drawDecide(); return true; }
+        if ((b = t("[data-pol-suggest]"))) { polApplySuggest(b.dataset.polSuggest); return true; }
         if ((b = t("[data-pol-auto]"))) { dispatch("policy_make_automatic", { id: b.dataset.polAuto }); return true; }
         if (t("[data-pol-approve-open]")) { s.polApproveOpen = true; dispatch("policy_approve_preview", {}); drawExecute(); return true; }
         if (t("[data-pol-approve-cancel]")) { s.polApproveOpen = false; drawExecute(); return true; }
@@ -2290,8 +2320,17 @@ function render({ model, el }) {
             planButtons()) +
             (ready ? card(I.check, `What 'Approve ${num(ready)}' covers`, `<p class="slls-p2f-hint">It covers all ${esc(num(ready))} ready operations listed below, exactly as listed (a search only narrows what is shown). If the plan changes before you approve, nothing is approved and the list is refreshed for another review. To approve fewer, for a small first run, tick them (or search, then <button class="slls-p2f-link" data-ready-page data-testid="ready-pick-page">select this page</button>) and use <b>Approve selected</b>; the ready operations they depend on are added.</p>` +
                 pager("ready", true, "Search ready operations") + table(["", "Operation", "Destination", "Before \u2192 after", "Requires", "Wave", "Approval"], readyRows, "No ready operations match the search.")) : "") +
+            guidedTasksCard() +
             card(I.history, "Outcomes", (st.outcomes ? pager("outcomes", true, "Search outcomes") : "") + table(["Operation", "Outcome", "Detail", "Actor", "When"], outcomes, "Nothing has been executed yet.")) +
             landingReadinessCard();
+    }
+    // Guided work the policy makes tasks: done by hand, then acknowledged (no decision).
+    function guidedTasksCard() {
+        const c = pol().adopted ? (pol().counts || {}) : {};
+        if (!c.guided) return "";
+        const rows = (c.guided_groups || []).map((g) => `<tr><td>${esc(g.source || "Other")}</td><td>${esc(g.account || "")}</td><td class="num">${esc(num(g.count))}</td></tr>`);
+        const more = (c.guided_sources || 0) > rows.length ? `<p class="slls-p2f-muted">The ${esc(num(rows.length))} largest of ${esc(num(c.guided_sources))} sources are listed.</p>` : "";
+        return `<div data-testid="run-guided">${card(I.workflow, `Guided work: ${num(c.guided)} task(s)`, `<p class="slls-p2f-hint">These need someone to act in the Fabric portal or the source, following the steps in each item; nothing here is a decision and the tool writes nothing for them. Acknowledge each in Decide &gt; All items once it is done.</p>${table(["Source", "Account", "Tasks"], rows, "")}${more}`, `<button class="slls-p2f-btn" data-home-go="decide" data-home-queue="needs" data-home-kind="guided_landing" data-testid="run-guided-open">Open in All items</button>`)}</div>`;
     }
     // Work handed to someone who can run it (FR-30, FR-44): what was asked of this person,
     // and what this person cannot run, by workspace, with who can.
@@ -3899,6 +3938,8 @@ _POLICY_NOTE_FIELDS = (
     "decided",
     "notes",
     "rules",
+    "task",
+    "matched",
 )
 
 

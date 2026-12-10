@@ -20,7 +20,21 @@ const live = require("./live.js");
   out(!!adopt && /primary/.test(adopt.className), "Microsoft default is preselected with one action");
   await click(adopt);
   const strip = () => (($('[data-testid="policy-strip"]') || {}).textContent || "").replace(/\s+/g, " ");
-  out(/settled/.test(strip()) && /left for you/.test(strip()), "the simulation strip shows the counts: " + strip().slice(0, 120));
+  out(/settled/.test(strip()) && /\d+ decisions? left/.test(strip()), "the simulation strip shows decisions, then the counts: " + strip().slice(0, 160));
+  const lead = ($('[data-testid="policy-decisions-left"]') || {}).textContent || "";
+  out(/covering \d+ operation/.test(lead), "decisions say how many operations they cover: " + lead.trim());
+  // Why work is left, each reason with "Make a rule from this" (FR-94).
+  const reasons = $$('[data-testid="policy-reason"]').map((r) => r.dataset.code);
+  // The domain workspace rule decides Contoso's Medium destinations: no destination is left.
+  out(reasons.includes("connection") && reasons.includes("ask:ask-medium-low") && !reasons.includes("destination"), "left because: " + reasons.join(", "));
+  const sug = $('[data-pol-suggest="connection"]');
+  out(!!sug, "a reason offers a rule");
+  if (sug) {
+    await click(sug);
+    await wait(400); await t.settle(); await wait(50); await t.settle();
+    out($$('[data-testid="policy-rule"]').some((r) => r.dataset.rule === "my-defer-no-connection" && /mine/.test(r.textContent)) && /this draft changes/.test(strip()), "the suggested rule is a simulated draft of mine: " + strip().slice(0, 200));
+    await click($("[data-pol-discard]"));
+  }
   out(/^Adopted Microsoft default/.test((t.traits.status || {}).message || ""), "adopting is one decision: " + ((t.traits.status || {}).message || "").slice(0, 80));
   const groups = $$('[data-testid^="policy-group-"]').map((g) => g.dataset.testid.replace("policy-group-", ""));
   out(["settle", "decide", "ask", "defer", "hide"].every((g) => groups.includes(g)), "rules grouped by outcome: " + groups.join(", "));
@@ -36,8 +50,8 @@ const live = require("./live.js");
   out(!!save && !save.disabled, "Save is offered for the draft");
   await click($("[data-pol-discard]"));
   out(!!$('[data-pol-enabled="reuse-same-named-domain"]').checked && !/this draft changes/.test(strip()), "Discard drops the draft");
-  const param = $('[data-pol-param="ask-big-cards"]');
-  await change(param, "5");
+  const param = $('[data-pol-param="defer-stale"]');
+  await change(param, "730");
   await click($('[data-testid="policy-save"]'));
   out(/^Policy saved/.test((t.traits.status || {}).message || ""), "Save records the policy: " + ((t.traits.status || {}).message || "").slice(0, 80));
 
@@ -48,7 +62,12 @@ const live = require("./live.js");
 
   // What's left: the Worklist of what no rule settled (AC-94.3).
   await click($('[data-dtab="worklist"]'));
-  out(!!$('[data-testid="policy-left-bar"]') && /settled by policy/.test($('[data-testid="policy-left-bar"]').textContent), "What's left says what the policy settled");
+  const bar = ($('[data-testid="policy-left-bar"]') || {}).textContent || "";
+  out(/settled by policy/.test(bar) && /\d+ decisions? left/.test(bar) && /guided task/.test(bar), "What's left says the decisions left and what the policy settled: " + bar.replace(/\s+/g, " ").slice(0, 160));
+  const hero = Number((($('[data-testid="decisions-left"]') || {}).textContent || "").replace(/\D/g, ""));
+  const counted = Number(lead.replace(/,/g, "").match(/\d+/)[0]);
+  out(hero === counted, `the Worklist lists exactly the decisions counted (${hero} cards, ${counted} decisions)`);
+  out(!$$(".gl-note").some((n) => /Guided work: land these by hand/.test(n.textContent)), "guided tasks are not Worklist decisions");
   const from = $("[data-pol-rule-from]");
   if (from) {
     await click(from);
@@ -66,6 +85,7 @@ const live = require("./live.js");
   await click(rb);
   const rows = $$('[data-testid="policy-byrule"] tbody tr');
   out(rows.length > 0 && /Approve automatically|Decide|Ask|Defer|Hide/.test(rows[0].textContent), `its operations, with why (${rows.length})`);
+  out(rows.some((r) => /because .+ is /.test(r.textContent)), "why names the facts that matched (AC-92.9): " + ((rows.find((r) => /because/.test(r.textContent)) || {}).textContent || "").replace(/\s+/g, " ").slice(0, 120));
 
   // Explore: Hidden by policy and Decided by (AC-94.5).
   await click($('[data-dtab="all"]'));
@@ -75,6 +95,8 @@ const live = require("./live.js");
 
   // Run: Approve settled by policy (N), with the digest (AC-92.6).
   await click($('[data-tab="execute"]'));
+  const guided = $('[data-testid="run-guided"]');
+  out(!!guided && /Guided work: \d+ task/.test(guided.textContent), "Run lists guided work as tasks: " + (guided ? guided.textContent.replace(/\s+/g, " ").slice(0, 80) : "none"));
   const ap = $('[data-testid="approve-policy"]');
   out(!!ap && /Approve settled by policy \(\d+\)/.test(ap.textContent), "Run offers: " + (ap ? ap.textContent.trim() : "nothing"));
   if (ap && !ap.disabled) {

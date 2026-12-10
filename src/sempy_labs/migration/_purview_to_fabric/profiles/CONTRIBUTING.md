@@ -27,8 +27,8 @@ refs: [https://...]            # optional sources
 structure: {...}               # optional: the target architecture template (FR-86)
 mappings: {...}                # optional: concept and landing mappings (FR-93)
 overrides:                     # optional: change inherited rules by id
-  ask-big-cards: {params: {items: 5000}}
-  defer-stale: {outcome: ask}
+  defer-stale: {params: {days: 730}}
+  ask-medium-low: {outcome: decide}
 rules: [...]                   # new rules, or a full replacement of an inherited id
 ```
 

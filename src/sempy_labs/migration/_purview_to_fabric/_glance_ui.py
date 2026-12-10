@@ -293,6 +293,26 @@ class GlanceMixin:
                 self._conn_cache = []
         return self._conn_cache
 
+    def _mapped_concepts(self) -> set:
+        """Concept kinds (``glossary_terms``, ...) the adopted policy maps to something
+        other than a deferral (FR-93)."""
+
+        from sempy_labs.migration._purview_to_fabric import _policy as policy_rules
+
+        try:
+            current = self.session.policy() if self.session is not None else None
+        except Exception:  # noqa: BLE001 - no readable policy: nothing is mapped
+            current = None
+        if current is None:
+            return set()
+        concepts = (current.mappings or {}).get("concepts") or {}
+        return {
+            policy_rules.CONCEPTS[c]
+            for c, target in concepts.items()
+            if c in policy_rules.CONCEPTS
+            and str((target or {}).get("to") or "defer") != "defer"
+        }
+
     def _concept_deferrals(self) -> Dict[str, Dict[str, Any]]:
         """``{kind: {"by", "at", "reason"}}`` for each concept kind currently deferred."""
 
@@ -310,6 +330,15 @@ class GlanceMixin:
             kind = subject.split("|", 1)[1]
             if kind not in latest or at >= latest[kind]["_at"]:
                 latest[kind] = dict(record, _at=at)
+        # A rule's deferral (the policy) applies where the person recorded nothing.
+        for (subject, aspect), record in (
+            getattr(state, "policy_overlay", None) or {}
+        ).items():
+            if aspect != glance.DEFER_ASPECT or not str(subject).startswith(
+                glance.CONCEPT_PREFIX
+            ):
+                continue
+            latest.setdefault(str(subject).split("|", 1)[1], dict(record, _at=""))
         found = {}
         for kind, record in latest.items():
             value = (record.get("destination") or {}).get("value")
@@ -453,10 +482,12 @@ class GlanceMixin:
         if index is None:
             return []
         deferred = self._concept_deferrals()
+        mapped = self._mapped_concepts()
         rows = []
         for spec in glance.COMING_LATER:
             concepts = index.concept_objects(spec["kind"])
-            if not concepts:
+            if not concepts or spec["kind"] in mapped:
+                # A policy that maps the concept (to tags) decided it: not kept for later.
                 continue
             done = deferred.get(spec["kind"])
             n = len(concepts)

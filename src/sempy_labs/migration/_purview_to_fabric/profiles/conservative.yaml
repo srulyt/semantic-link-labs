@@ -3,13 +3,14 @@
 schema: p2f-policy/1
 id: conservative
 name: Conservative / regulated
-version: 1.0.0
+version: 1.1.0
 publisher: Microsoft
-extends: microsoft-default@1.0.0
+extends: microsoft-default@1.1.0
 description: >-
   Nothing is approved automatically: reuse, descriptions and shortcuts are
   decided by rules for you to approve one by one. Every label, endorsement and
-  domain administrator change is asked. Stale items are asked rather than
+  domain administrator change is asked, and so are new workspaces and guided
+  work. Stale items are asked rather than
   deferred, no tags are created for deferred concepts, confidence is capped at
   Medium, and the first domain is piloted as wave 1. Hidden work is listed with
   All items > Hidden by policy (export it as CSV for the record).
@@ -36,8 +37,9 @@ overrides:
   ask-default-label: {confidence: medium}
   ask-certifiers: {confidence: medium}
   ask-medium-low: {confidence: medium}
-  ask-new-workspace: {confidence: medium}
-  ask-big-cards: {confidence: medium}
+  new-workspace-by-template: {outcome: ask, confidence: medium}
+  domain-workspace-by-template: {outcome: ask, confidence: medium}
+  guided-as-tasks: {outcome: ask, confidence: medium}
   ask-duplicates: {confidence: medium}
   ask-highly-confidential: {confidence: medium}
   defer-glossary-terms: {confidence: medium}
