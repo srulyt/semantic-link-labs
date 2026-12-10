@@ -16,6 +16,9 @@ const live = require("./live.js");
   const tabs = $$('[data-testid="decide-tabs"] [role="tab"]').map((b) => b.textContent.replace(/\d[\d,]*$/, "").trim());
   out(tabs.slice(0, 3).join("|") === "Policy|What's left|By rule" && tabs.includes("Where it goes") && tabs.includes("All items") && tabs.includes("Rules & views"), "Decide views: " + tabs.join(", "));
   out(!!$('[data-testid="policy-view"]'), "a first visit opens on Policy");
+  // Each card is one line, the counts, and the full description behind Details.
+  const sums = $$('[data-testid="policy-profile-summary"]').map((n) => n.textContent.trim());
+  out(sums.length >= 4 && sums.every((x) => x.length <= 120) && $$('[data-testid="policy-profile"] details').length >= 4, "profile cards show one line each, with Details: " + sums[0]);
   const adopt = $$('[data-testid="policy-adopt"]').find((b) => /Use Microsoft default/.test(b.textContent));
   out(!!adopt && /primary/.test(adopt.className), "Microsoft default is preselected with one action");
   await click(adopt);
@@ -25,6 +28,9 @@ const live = require("./live.js");
   out(/covering \d+ operation/.test(lead), "decisions say how many operations they cover: " + lead.trim());
   // Why work is left, each reason with "Make a rule from this" (FR-94).
   const reasons = $$('[data-testid="policy-reason"]').map((r) => r.dataset.code);
+  out($$('[data-testid="policy-reasons"] > ul > li').length <= 3 && $$('[data-testid="policy-reason"]').every((r) => r.tagName === "LI"), "left because is a short list (top 3 visible)");
+  const own = [...doc.querySelectorAll('[data-testid="policy-strip"] [title]')].find((n) => /to approve yourself/.test(n.textContent));
+  out(!!own && /no rule settles them/.test(own.getAttribute("title")), "to approve yourself explains itself: " + (own ? own.textContent.replace(/\s+/g, " ").trim() : "none"));
   // The domain workspace rule decides Contoso's Medium destinations: no destination is left.
   out(reasons.includes("connection") && reasons.includes("ask:ask-medium-low") && !reasons.includes("destination"), "left because: " + reasons.join(", "));
   const sug = $('[data-pol-suggest="connection"]');

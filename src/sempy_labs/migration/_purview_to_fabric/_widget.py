@@ -510,6 +510,14 @@ _WIDGET_CSS += """
 .slls-p2f .pol-profile { border:1px solid var(--ui-border, #ccc); border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:4px; }
 .slls-p2f .pol-profile.on { border-color:var(--ui-accent, #0f6cbd); box-shadow:0 0 0 1px var(--ui-accent, #0f6cbd) inset; }
 .slls-p2f .pol-pdesc { font-size:12px; }
+.slls-p2f .pol-pmore summary { font-size:12px; cursor:pointer; }
+.slls-p2f .pol-pmore > div { font-size:12px; margin-top:4px; }
+.slls-p2f .pol-hint { font-size:12px; }
+.slls-p2f .pol-reasons { margin:4px 0 8px; font-size:13px; }
+.slls-p2f .pol-reasons-list { list-style:none; margin:2px 0; padding:0; }
+.slls-p2f .pol-reason { display:grid; grid-template-columns:minmax(0, 1fr) 7em 9em 17em; gap:8px; align-items:baseline; padding:2px 0; }
+.slls-p2f .pol-reason .num { text-align:right; }
+.slls-p2f .pol-rmore summary { cursor:pointer; font-size:12px; color:var(--ui-accent, #0f6cbd); }
 .slls-p2f .pol-group { margin:10px 0; } .slls-p2f .pol-group h4 { margin:6px 0; font-size:13px; }
 .slls-p2f .pol-rule { display:flex; gap:8px; align-items:flex-start; padding:6px 0; border-bottom:1px solid var(--ui-border, rgba(127,127,127,.2)); }
 .slls-p2f .pol-rule.off .pol-sentence { opacity:.55; }
@@ -1489,12 +1497,17 @@ function render({ model, el }) {
         return `<span data-testid="policy-decisions-left"><b>${esc(num(dec))}</b> decision${dec === 1 ? "" : "s"} left${c.left ? ` <span class="slls-p2f-muted">(covering ${esc(num(c.left))} operation${c.left === 1 ? "" : "s"})</span>` : ""}</span>`;
     }
     function polBuckets(c) {
-        return [[c.settled, "settled", true], [c.approve, "to approve yourself", true], [c.review, "to review before approving (a rule asks)", false], [c.guided, "guided task(s) in Run", false], [c.waiting, "waiting on other work", false], [c.blocked, "blocked", false], [c.deferred, "deferred", true], [c.hidden, "hidden", true]].filter(([n, , always]) => always || n);
+        return [[c.settled, "settled", true], [c.approve, "to approve yourself", true, "ready, but no rule settles them; approve in Run"], [c.review, "to review before approving (a rule asks)", false], [c.guided, "guided task(s) in Run", false], [c.waiting, "waiting on other work", false], [c.blocked, "blocked", false], [c.deferred, "deferred", true], [c.hidden, "hidden", true]].filter(([n, , always]) => always || n);
     }
-    function polReasons(limit) {
-        const rs = (polCounts().reasons || []).slice(0, limit || 6);
+    function polChip([n, t, , hint]) {
+        return `<span${hint ? ` title="${esc(hint)}"` : ""}><b>${esc(num(n))}</b> ${esc(t)}${hint ? ` <span class="slls-p2f-muted pol-hint">(${esc(hint)})</span>` : ""}</span>`;
+    }
+    function polReasons() {
+        const rs = (polCounts().reasons || []).slice(0, 12);
         if (!rs.length) return "";
-        return `<div class="pol-reasons" data-testid="policy-reasons"><span class="slls-p2f-muted">Left because:</span> ${rs.map((r) => `<span class="pol-reason" data-testid="policy-reason" data-code="${esc(r.code)}">${esc(r.text)} <span class="slls-p2f-muted">(${esc(num(r.decisions))} decision${r.decisions === 1 ? "" : "s"}, ${esc(num(r.ops))} operation${r.ops === 1 ? "" : "s"})</span>${r.suggest ? ` <button class="slls-p2f-link" data-pol-suggest="${esc(r.code)}" data-testid="policy-suggest">${esc(r.suggest.label)}</button>` : ""}</span>`).join('<span class="slls-p2f-muted"> \u00b7 </span>')}</div>`;
+        const row = (r) => `<li class="pol-reason" data-testid="policy-reason" data-code="${esc(r.code)}"><span class="pol-rtext">${esc(r.text)}</span><span class="num">${esc(num(r.decisions))} decision${r.decisions === 1 ? "" : "s"}</span><span class="num slls-p2f-muted">${esc(num(r.ops))} operation${r.ops === 1 ? "" : "s"}</span><span>${r.suggest ? `<button class="slls-p2f-link" data-pol-suggest="${esc(r.code)}" data-testid="policy-suggest">${esc(r.suggest.label)}</button>` : ""}</span></li>`;
+        const more = rs.length > 3 ? `<details class="pol-rmore"${s.polReasonsOpen ? " open" : ""} data-pol-reasons-more><summary>${esc(num(rs.length - 3))} more reason${rs.length - 3 === 1 ? "" : "s"}</summary><ul class="pol-reasons-list">${rs.slice(3).map(row).join("")}</ul></details>` : "";
+        return `<div class="pol-reasons" data-testid="policy-reasons"><div class="slls-p2f-muted">Left because:</div><ul class="pol-reasons-list">${rs.slice(0, 3).map(row).join("")}</ul>${more}</div>`;
     }
     function polApplySuggest(code) {
         const r = (polCounts().reasons || []).find((x) => x.code === code);
@@ -1511,7 +1524,7 @@ function render({ model, el }) {
         const parts = polBuckets(c);
         const diff = s.polDirty && p.sim && p.sim.diff ? ` \u00b7 this draft changes ${num(p.sim.diff.decisions)} decision(s) and ${num(p.sim.diff.outcomes)} outcome(s)${p.sim.new_workspaces ? ` and would plan ${num(p.sim.new_workspaces)} new workspace(s)` : ""}` : "";
         const err = s.polDirty && p.sim && p.sim.error ? `<div class="slls-p2f-note bad">${p.sim.error.map(esc).join("<br>")}</div>` : "";
-        return `<div class="pol-strip" data-testid="policy-strip" role="status" aria-live="polite">${polLeftLead(c)} \u00b7 ${parts.map(([n, t]) => `<span><b>${esc(num(n))}</b> ${esc(t)}</span>`).join(" \u00b7 ")}${s.polSimulating ? ' \u00b7 <span class="slls-p2f-muted">simulating\u2026</span>' : ""}<span class="slls-p2f-muted">${esc(diff)}</span></div>${polReasons()}${err}`;
+        return `<div class="pol-strip" data-testid="policy-strip" role="status" aria-live="polite">${polLeftLead(c)} \u00b7 ${parts.map(polChip).join(" \u00b7 ")}${s.polSimulating ? ' \u00b7 <span class="slls-p2f-muted">simulating\u2026</span>' : ""}<span class="slls-p2f-muted">${esc(diff)}</span></div>${polReasons()}${err}`;
     }
     function polTitle(r) {
         const params = r.params || {};
@@ -1597,7 +1610,7 @@ function render({ model, el }) {
         return `<div class="pol-profiles" role="list" aria-label="Profiles">${(p.profiles || []).map((x) => {
             const o = x.outcomes || {};
             const on = x.id === pre;
-            return `<div class="pol-profile ${on ? "on" : ""}" data-testid="policy-profile" role="listitem" aria-current="${on ? "true" : "false"}" aria-label="${esc(x.name)} ${esc(x.version)}"><div class="pol-pname"><b>${esc(x.name)}</b> <span class="slls-p2f-muted">${esc(x.version)} \u00b7 ${esc(x.publisher || "")}</span>${x.id === cur ? ' <span class="slls-p2f-pill ok">adopted</span>' : ""}</div><div class="slls-p2f-muted pol-pdesc">${esc(x.description || "")}</div><div class="slls-p2f-muted">${POL_OUT.map((k) => `${num(o[k] || 0)} ${esc(POL_OUT_SHORT[k])}`).join(" \u00b7 ")}</div>${x.id === cur ? "" : `<button class="slls-p2f-btn ${on ? "primary" : ""}" data-pol-adopt="${esc(x.id)}" data-testid="policy-adopt" ${busyAttr()}>${x.id === "microsoft-default" && !cur ? "Use Microsoft default" : `Use ${esc(x.name)}`}</button>`}</div>`;
+            return `<div class="pol-profile ${on ? "on" : ""}" data-testid="policy-profile" role="listitem" aria-current="${on ? "true" : "false"}" aria-label="${esc(x.name)} ${esc(x.version)}"><div class="pol-pname"><b>${esc(x.name)}</b> <span class="slls-p2f-muted">${esc(x.version)} \u00b7 ${esc(x.publisher || "")}</span>${x.id === cur ? ' <span class="slls-p2f-pill ok">adopted</span>' : ""}</div><div class="pol-pdesc" data-testid="policy-profile-summary">${esc(x.summary || x.description || "")}</div><div class="slls-p2f-muted">${POL_OUT.map((k) => `${num(o[k] || 0)} ${esc(POL_OUT_SHORT[k])}`).join(" \u00b7 ")}</div>${x.description && x.description !== x.summary ? `<details class="slls-p2f-inline pol-pmore"><summary>Details</summary><div class="slls-p2f-muted">${esc(x.description)}</div></details>` : ""}${x.id === cur ? "" : `<button class="slls-p2f-btn ${on ? "primary" : ""}" data-pol-adopt="${esc(x.id)}" data-testid="policy-adopt" ${busyAttr()}>${x.id === "microsoft-default" && !cur ? "Use Microsoft default" : `Use ${esc(x.name)}`}</button>`}</div>`;
         }).join("")}</div>`;
     }
     function policyHtml() {
@@ -1651,7 +1664,7 @@ function render({ model, el }) {
         if (!p.adopted) return `<div class="pol-left" data-testid="policy-left-bar"><span>No policy: every decision is yours.</span> <button class="slls-p2f-link" data-dtab-go="policy">Choose a policy</button></div>`;
         const c = p.counts || {};
         const extra = [[c.settled, "settled by policy"], [c.guided, "guided task(s) in Run"], [c.waiting, "waiting on other work"], [c.deferred, "deferred"], [c.hidden, "hidden"]].filter(([n]) => n).map(([n, t]) => `${esc(num(n))} ${esc(t)}`).join(" \u00b7 ");
-        return `<div class="pol-left" data-testid="policy-left-bar" role="status"><span>${polLeftLead(c)}${extra ? ` \u00b7 ${extra}` : ""}</span> <button class="slls-p2f-link" data-dtab-go="byrule">Review by rule</button>${polReasons(4)}</div>`;
+        return `<div class="pol-left" data-testid="policy-left-bar" role="status"><span>${polLeftLead(c)}${extra ? ` \u00b7 ${extra}` : ""}</span> <button class="slls-p2f-link" data-dtab-go="byrule">Review by rule</button>${polReasons()}</div>`;
     }
     function polApproveHtml(running) {
         const p = pol();
@@ -1698,6 +1711,7 @@ function render({ model, el }) {
         if ((b = t("[data-pol-reset-op]"))) { dispatch("policy_reset_op", { op_id: b.dataset.polResetOp, aspect: b.dataset.aspect || null }); return true; }
         if ((b = t("[data-pol-rule-from]"))) { s.dtab = "policy"; s.polTab = "rules"; dispatch("policy_rule_from", { id: b.dataset.polRuleFrom, label: b.dataset.label }); drawDecide(); return true; }
         if ((b = t("[data-pol-suggest]"))) { polApplySuggest(b.dataset.polSuggest); return true; }
+        if ((b = t("[data-pol-reasons-more] > summary"))) { s.polReasonsOpen = !b.parentElement.open; return false; }
         if ((b = t("[data-pol-auto]"))) { dispatch("policy_make_automatic", { id: b.dataset.polAuto }); return true; }
         if (t("[data-pol-approve-open]")) { s.polApproveOpen = true; dispatch("policy_approve_preview", {}); drawExecute(); return true; }
         if (t("[data-pol-approve-cancel]")) { s.polApproveOpen = false; drawExecute(); return true; }

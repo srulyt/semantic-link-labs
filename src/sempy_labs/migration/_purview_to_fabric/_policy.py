@@ -301,6 +301,31 @@ def profiles() -> List[Dict[str, Any]]:
     return [summary(p) for p in found]
 
 
+# One line per shipped profile for its card. Kept out of the profile files, so the
+# profiles' hashes (what an adopted policy pins) do not change.
+_ONE_LINE = {
+    "microsoft-default": "Today's recommendations as rules; defers glossary terms, "
+    "classifications, data products and CDEs.",
+    "fabric-first": "Microsoft default, with glossary terms, CDEs and classifications "
+    "as Fabric tags now.",
+    "conservative": "Nothing approved automatically; labels, admins, new workspaces "
+    "and guided work are asked.",
+    "fast-lift-and-shift": "Fewer stops: uncurated and stale items land, labels apply "
+    "where none exist.",
+}
+
+
+def one_line(profile: Dict[str, Any]) -> str:
+    """A profile's one-line summary: the shipped line, else its first sentence."""
+
+    found = _ONE_LINE.get(str(profile.get("id") or ""))
+    if found:
+        return found
+    text = " ".join(str(profile.get("description") or "").split())
+    first = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0]
+    return first if len(first) <= 120 else first[:117].rstrip() + "\u2026"
+
+
 def summary(profile: Dict[str, Any]) -> Dict[str, Any]:
     counts = {o: 0 for o in OUTCOMES}
     for rule in profile["rules"]:
@@ -312,6 +337,7 @@ def summary(profile: Dict[str, Any]) -> Dict[str, Any]:
         "version": profile["version"],
         "publisher": profile.get("publisher"),
         "description": profile.get("description"),
+        "summary": one_line(profile),
         "extends": profile.get("extends"),
         "hash": profile["hash"],
         "rules": len(profile["rules"]),
@@ -2605,7 +2631,7 @@ def suggest(reason: Dict[str, Any], policy: Optional["Policy"]) -> Optional[Dict
         if rule is None or rule.get("safety"):
             return None
         return {
-            "label": f"Decide instead of asking ({reason['decisions']} decision(s))",
+            "label": "Decide instead of asking",
             "edit": {rule["id"]: {"outcome": "decide"}},
         }
     drafts = {

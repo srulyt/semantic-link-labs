@@ -2226,7 +2226,9 @@ class MigrationSession:
             return
         kinds = {spec["kind"] for spec in glance.COMING_LATER}
         targets = (
-            ((policy.mappings or {}).get("concepts") or {}) if policy is not None else {}
+            ((policy.mappings or {}).get("concepts") or {})
+            if policy is not None
+            else {}
         )
         person = Decisions(state, policy=False)
         overlay = evaluation.overlay if evaluation is not None else {}
