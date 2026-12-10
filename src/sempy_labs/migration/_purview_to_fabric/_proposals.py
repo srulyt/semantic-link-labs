@@ -46,6 +46,7 @@ INTENTS = (
     "rule",
     "destination",
     "template",
+    "policy_rule",
 )
 REVIEW_STATUSES = ("deferred", "excluded", "acknowledged")
 MAX_TEXT = 4000
@@ -320,6 +321,20 @@ def normalize_change(change: Any, ctx: PlanContext) -> Dict[str, Any]:
             aspect=template.ASPECT,
             value=dict(current.recorded, **value),
             current=current.recorded or None,
+        )
+        return result
+
+    if intent == "policy_rule":
+        # AC-56.11: a rule for the policy, proposed only (AC-92.14); a person adds it
+        # to their policy as a draft, simulates it and saves it.
+        from sempy_labs.migration._purview_to_fabric import _policy as policy_rules
+
+        try:
+            rule = policy_rules.validate_rule(value)
+        except policy_rules.PolicyError as exc:
+            raise _Invalid("; ".join(exc.reasons))
+        result.update(
+            subject=policy_rules.SUBJECT, aspect="policy_rule", value=rule, current=None
         )
         return result
 
@@ -672,7 +687,16 @@ def apply_direct(
                     "reason": "Rules are applied by a person after a preview; use propose().",
                 }
             )
-    valid = [c for c in valid if c["aspect"] != "rule"]
+        if isinstance(change, dict) and change.get("intent") == "policy_rule":
+            # AC-92.14: an agent can only propose a policy rule.
+            reasons.append(
+                {
+                    "index": index,
+                    "change": change,
+                    "reason": "A policy rule is added by a person after its simulation; use propose().",
+                }
+            )
+    valid = [c for c in valid if c["aspect"] not in ("rule", "policy_rule")]
     if reasons:
         raise ProposalError(
             f"{len(reasons)} of {len(reasons) + len(valid)} change(s) are not valid; "
@@ -692,7 +716,7 @@ def _apply_valid(
     decisions = [
         d
         for c in valid
-        if c["aspect"] not in ("note", "rule")
+        if c["aspect"] not in ("note", "rule", "policy_rule")
         for d in _decisions_of(c)
     ]
     for note in notes:
@@ -1013,6 +1037,7 @@ def _accept_changes(session, selection, note, ctx):
     suggested: List[Dict[str, Any]] = []
     notes: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     rule_changes: List[Dict[str, Any]] = []
+    policy_changes: List[Dict[str, Any]] = []
     accepted: Dict[str, Dict[str, Dict[str, Any]]] = {}
     keys: Dict[Tuple[str, str], int] = {}
     for _, change in found:
@@ -1034,6 +1059,18 @@ def _accept_changes(session, selection, note, ctx):
                     "proposal_id": proposal["proposal_id"],
                     "change_id": change["change_id"],
                     "reason": reason,
+                }
+            )
+            continue
+        if now["aspect"] == "policy_rule":
+            # A policy rule becomes the person's draft; it is saved with the policy
+            # (AC-92.14), so the suggestion is accepted as a draft.
+            policy_changes.append(
+                {
+                    "proposal_id": proposal["proposal_id"],
+                    "change_id": change["change_id"],
+                    "rule": now["value"],
+                    "suggested": _suggested_by(proposal, change, actor),
                 }
             )
             continue
@@ -1101,6 +1138,7 @@ def _accept_changes(session, selection, note, ctx):
         "not_accepted": not_accepted,
         # Suggested rules, still open: each is previewed and applied on confirmation.
         "rules": rule_changes,
+        "policy_rules": policy_changes,
         "plan_revision": (plan or {}).get("revision"),
         # The revised plan, for the tool to show without planning again.
         "plan": plan,

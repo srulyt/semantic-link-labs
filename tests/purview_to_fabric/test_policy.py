@@ -579,3 +579,136 @@ def test_evaluation_budget_100k():
     tracemalloc.stop()
     print(f"100k peak memory: {peak / 1e6:.0f} MB")
     assert peak <= 200 * 1024 * 1024
+
+
+# -- Decide as policy (FR-94) and agents (AC-56.11) -------------------------------------------
+def test_rows_say_who_decided_and_hidden_by_policy_filters():
+    """AC-94.5: a facet Decided by and a filter Hidden by policy in All items."""
+
+    ctl, widget, _ = hp.controller()
+    ctl.handle({"action": "policy_adopt", "profile": "microsoft-default"})
+    by = {r["decided_by"] for r in ctl.rows}
+    assert "rule" in by
+    value = ctl.session.policy_value()
+    value["user_rules"] = [
+        {
+            "id": "hide-tags",
+            "title": "Hide new tags",
+            "outcome": "hide",
+            "when": {"kind": "create_tag"},
+        }
+    ]
+    ctl.handle({"action": "policy_save", "draft": value})
+    ctl.handle({"action": "view", "view": "groups", "policy_hidden": True})
+    shown = widget.view_groups
+    assert shown["params"]["policy_hidden"] and shown["params"]["show_hidden"]
+    hidden = [r for r in ctl.rows if (r.get("review") or {}).get("rule")]
+    assert hidden and shown["rows_total"] == len(hidden)
+
+
+def test_policy_view_is_bounded_and_first_visit_only_without_a_policy():
+    """AC-94.1, AC-94.7: the first visit opens on Policy only with no policy adopted;
+    what the browser receives is aggregate."""
+
+    ctl, widget, _ = hp.controller(policy_first=True)
+    assert widget.policy["first"] is True and widget.policy["adopted"] is False
+    ctl.handle({"action": "policy_adopt", "profile": "microsoft-default"})
+    assert widget.policy["first"] is False and widget.policy["adopted"] is True
+    assert len(widget.policy["rules"]) <= policy.MAX_RULES
+    ctl.handle({"action": "policy_clear"})
+    assert widget.policy["adopted"] is False and widget.policy["first"] is False
+
+
+def test_by_rule_pages_operations_with_why():
+    """AC-94.4."""
+
+    ctl, widget, _ = hp.controller()
+    ctl.handle({"action": "policy_adopt", "profile": "microsoft-default"})
+    ctl.handle({"action": "policy_byrule", "rule": "reuse-same-named-domain"})
+    page = widget.policy["byrule"]
+    assert page["total"] >= 1 and page["rows"][0]["policy"]["rule"]
+
+
+def test_a_rule_from_a_worklist_card_and_from_a_manual_rule():
+    """AC-94.3, AC-94.6: drafts from a card no rule covers and from a manual rule."""
+
+    from sempy_labs.migration._purview_to_fabric._policy_ui import (
+        automatic_rule,
+        draft_rule,
+    )
+
+    members = [
+        {
+            "kind": "create_shortcut",
+            "account": "acct",
+            "inputs": [{"aspect": "connection", "value": ""}],
+        }
+    ]
+    rule = draft_rule("group.x", members, "acct")
+    assert (
+        rule["then"] == {"accept": "connection"} and rule["when"]["account"] == "acct"
+    )
+    policy.validate_rule(rule)
+    concept = draft_rule("defer.glossary_terms", [])
+    assert (
+        concept["outcome"] == "defer" and concept["when"]["concept"] == "glossary_term"
+    )
+    manual = {
+        "name": "Defer sandbox",
+        "criteria": {"query": "sandbox", "kind": "create_shortcut"},
+        "action": {"intent": "review", "value": {"status": "deferred"}},
+    }
+    auto = automatic_rule(manual)
+    assert auto["outcome"] == "defer" and auto["when"]["name"] == {
+        "contains": "sandbox"
+    }
+    policy.validate_rule(auto)
+    assert (
+        automatic_rule(dict(manual, action={"intent": "include", "value": False}))
+        is None
+    )
+
+
+def test_an_agent_can_only_propose_a_policy_rule():
+    """AC-92.14, AC-56.11: a direct policy rule is refused; a proposal accepted by a
+    person becomes a draft, saved only by the person."""
+
+    from tests.purview_to_fabric.test_agent import _connect, _shared
+    from sempy_labs.migration._purview_to_fabric._proposals import ProposalError
+
+    agent, controller, widget, *_ = _shared()
+    agent.plan()
+    rule = {
+        "id": "agent-hide-tmp",
+        "title": "Hide tmp items",
+        "outcome": "hide",
+        "when": {"name": {"tokens": ["tmp"]}},
+    }
+    with pytest.raises(ProposalError) as refused:
+        agent.change([{"intent": "policy_rule", "value": rule}])
+    assert "added by a person" in refused.value.reasons[0]["reason"]
+    with pytest.raises(ProposalError) as invalid:
+        agent.propose(
+            [
+                {
+                    "intent": "policy_rule",
+                    "value": dict(rule, when={"name": {"regex": "x"}}),
+                }
+            ],
+            rationale="Noise.",
+        )
+    assert "regular expressions" in invalid.value.reasons[0]["reason"]
+    agent.propose([{"intent": "policy_rule", "value": rule}], rationale="Noise.")
+    _connect(controller)
+    row = next(
+        r for r in widget.view_suggestions["rows"] if r["intent"] == "policy_rule"
+    )
+    controller.handle(
+        {
+            "action": "suggestion_accept",
+            "items": [f"{row['proposal_id']}|{row['change_id']}"],
+        }
+    )
+    assert widget.policy["new_rule"]["id"] == "agent-hide-tmp"
+    assert controller.session.policy_value() is None
+    assert agent.query("policy")["rows"] == []

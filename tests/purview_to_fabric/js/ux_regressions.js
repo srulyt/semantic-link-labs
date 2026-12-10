@@ -170,8 +170,9 @@ const live = require("./live.js");
   out(!!$('[data-testid="decisions-left"]') && /\d/.test($('[data-testid="decisions-left"]').textContent), "Decide shows the decisions-left hero");
   await click($('[data-dtab="worklist"]'));
   out(!!$('[data-testid="wl-rail"]') && !!$('[data-testid="wl-card"]'), "the Worklist is a rail of decisions plus one card");
-  const outside = [...doc.querySelectorAll(".slls-p2f-pane.active button, .slls-p2f-pane.active select, .slls-p2f-pane.active input, .slls-p2f-pane.active summary")].filter((e) => !e.closest('[data-testid="wl-card"]') && !e.closest(".slls-p2f-wl-rail")).length;
-  out(outside <= 6, "the Worklist has at most 6 controls outside the card (" + outside + ")");
+  const outside = [...doc.querySelectorAll(".slls-p2f-pane.active button, .slls-p2f-pane.active select, .slls-p2f-pane.active input, .slls-p2f-pane.active summary")].filter((e) => !e.closest('[data-testid="wl-card"]') && !e.closest(".slls-p2f-wl-rail") && !e.closest('[data-testid="decide-tabs"] [role="tablist"]')).length;
+  // The Decide views (Policy, What's left, By rule, ...) are navigation, not controls of the Worklist.
+  out(outside <= 6, "the Worklist has at most 6 controls outside the card and the Decide views (" + outside + ")");
   const railTab = [...doc.querySelectorAll(".slls-p2f-wl-row")].filter((b) => b.tabIndex === 0).length;
   out(railTab <= 1, "the rail is one tab stop");
   const railRows = $$("[data-wl-pick]");

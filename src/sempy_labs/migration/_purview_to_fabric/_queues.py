@@ -44,6 +44,7 @@ FACETS = (
     "assignee",
     "wave",
     "priority",
+    "decided_by",
 )
 GROUP_PAGE = 20
 # Impact: the customer's priority first, then how much other work waits for it.
@@ -204,6 +205,7 @@ def enrich(
                     k: review.get(k)
                     for k in ("status", "reason", "until", "status_before")
                 },
+                rule=review.get("by_policy"),
                 by=provenance.get("actor"),
                 at=provenance.get("decided_at"),
             )
@@ -291,6 +293,13 @@ def matching(
         if ok and params.get("suggested") and not row.get("suggested"):
             ok = False
         if ok and params.get("resurfaced") and not row.get("resurfaced"):
+            ok = False
+        if (
+            ok
+            and params.get("policy_hidden")
+            and not (row.get("review") or {}).get("rule")
+        ):
+            # Hidden by policy: hidden rows a rule deferred or hid (AC-94.5).
             ok = False
         if ok and params.get("changed") and not row.get("changed"):
             ok = False

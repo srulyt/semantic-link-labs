@@ -251,6 +251,12 @@ def with_uncurated(n: int = 3):
         EXTRA_ENTITIES.clear()
 
 
+def policy_first():
+    """The happy path as a first visit: Decide opens on Policy (AC-94.1)."""
+
+    return controller(policy_first=True)
+
+
 def _uc(values):
     def answer(call):
         return FakeResponse(200, {"value": values})
@@ -566,6 +572,7 @@ def controller(
     fabric: Optional["HappyFabric"] = None,
     actor: Optional[str] = None,
     plan: bool = True,
+    policy_first: bool = False,
 ):
     """A controller connected to the happy-path estate, inventoried and planned.
 
@@ -603,6 +610,8 @@ def controller(
     ctl = _widget.MigrationController(
         widget, factory, fabric.list_workspaces, lakehouses
     )
+    # Decide opens on Policy on a first visit (AC-94.1); other tests start on What's left.
+    ctl.open_policy_first = policy_first
     ctl.handle(
         {
             "action": "connect",

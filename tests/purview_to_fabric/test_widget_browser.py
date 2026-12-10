@@ -198,3 +198,10 @@ def test_the_read_only_assessment_in_the_real_widget():
         "assessment.js",
         P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":controller",
     )
+
+
+def test_decide_as_policy_and_the_policy_approve_in_the_real_widget():
+    _run(
+        "policy.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":policy_first",
+    )

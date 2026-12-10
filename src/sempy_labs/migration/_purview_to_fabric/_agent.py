@@ -51,6 +51,7 @@ VIEWS = (
     "template",
     "closeout",
     "assessment",
+    "policy",
 )
 _HUMAN_ONLY = (
     "approve",
@@ -801,8 +802,9 @@ class PurviewToFabricSession:
             ``comments``, ``events``, ``object_map`` (each Purview asset with what it
             becomes in Fabric, where it lands and what happens to its curation),
             ``closeout`` (every populated source field with its closeout outcome;
-            generating it re-reads Fabric and writes nothing) or ``assessment`` (the
-            read-only assessment: reconciliation, coverage and effort counts).
+            generating it re-reads Fabric and writes nothing), ``assessment`` (the
+            read-only assessment: reconciliation, coverage and effort counts) or
+            ``policy`` (the adopted policy's rules, each with its outcome and reach).
         filters : dict, default=None
             ``{column: value}`` equality filters; a list value matches any of its
             values, e.g. ``{"status": ["needs_decision", "blocked"]}``.
@@ -863,6 +865,23 @@ class PurviewToFabricSession:
         elif view == "template":
             rows = self._template_rows()
             fields = ("name", "kind")
+        elif view == "policy":
+            # The adopted policy's rules with their reach (FR-92); agents read it and
+            # can propose a rule with the intent 'policy_rule' (AC-56.11).
+            from sempy_labs.migration._purview_to_fabric import _policy as policy_rules
+
+            compiled = self._session.policy()
+            rows = (
+                [
+                    dict(r, profile=compiled.ref)
+                    for r in policy_rules.rules_view(
+                        compiled, self._session.policy_evaluation()
+                    )
+                ]
+                if compiled
+                else []
+            )
+            fields = ("title", "id", "outcome")
         elif view == "object_map":
             rows = self._object_map_rows()
             fields = ("name", "collection", "location_path", "object_key")
@@ -1238,29 +1257,31 @@ class PurviewToFabricSession:
     ) -> Dict[str, Any]:
         """Suggest plan changes for a person to review in the tool.
 
-        Each change is an intent, checked against the current plan:
+            Each change is an intent, checked against the current plan:
 
-        * ``{"intent": "include", "op_id": ..., "value": true|false}``
-        * ``{"intent": "choice", "op_id": ..., "value": <one of the offered values>}``
-        * ``{"intent": "value", "op_id": ..., "value": "<name or description>"}``
-        * ``{"intent": "description", "op_id": "domain|...", "value": "<text>"}``
-        * ``{"intent": "input", "op_id": ..., "aspect": "<input>", "value": ...}``
-        * ``{"intent": "match", "source_key": ..., "value": {"workspace_id", "item_id"} | null}``
-        * ``{"intent": "wave", "op_id": ..., "value": "<wave>" | null}``
-        * ``{"intent": "priority", "op_id" | "source_key": ..., "value": {"level", "rationale", "evidence", "evidence_source"} | null}``
-        * ``{"intent": "assign", "op_id": ..., "value": {"object_id" | "upn" | "name", "scope"} | null}``
-        * ``{"intent": "note", "op_id": ..., "value": "<text>"}`` (a comment once accepted)
-        * ``{"intent": "review", "op_id": ..., "value": {"status": "deferred" | "excluded" | "acknowledged", "reason", "until"} | null}``
-          (hide, or reopen with null; excluding needs a reason)
-        * ``{"intent": "rule", "value": {"name", "criteria": {...}, "action": {"intent", "aspect", "value"}}}``
-        * ``{"intent": "destination", "group": "<gid from query('destinations')>", "value": <entry> | null}`` where an entry is
-          ``{"workspace": {"id","name"} | {"new": {"name","capacity_id"}}, "lakehouse": {"id","name"} | {"new": {"name"}} | null, "domain": {"id","name"}}``
-          (proposals only: a person applies a rule after its preview)
+            * ``{"intent": "include", "op_id": ..., "value": true|false}``
+            * ``{"intent": "choice", "op_id": ..., "value": <one of the offered values>}``
+            * ``{"intent": "value", "op_id": ..., "value": "<name or description>"}``
+            * ``{"intent": "description", "op_id": "domain|...", "value": "<text>"}``
+            * ``{"intent": "input", "op_id": ..., "aspect": "<input>", "value": ...}``
+            * ``{"intent": "match", "source_key": ..., "value": {"workspace_id", "item_id"} | null}``
+            * ``{"intent": "wave", "op_id": ..., "value": "<wave>" | null}``
+            * ``{"intent": "priority", "op_id" | "source_key": ..., "value": {"level", "rationale", "evidence", "evidence_source"} | null}``
+            * ``{"intent": "assign", "op_id": ..., "value": {"object_id" | "upn" | "name", "scope"} | null}``
+            * ``{"intent": "note", "op_id": ..., "value": "<text>"}`` (a comment once accepted)
+            * ``{"intent": "review", "op_id": ..., "value": {"status": "deferred" | "excluded" | "acknowledged", "reason", "until"} | null}``
+              (hide, or reopen with null; excluding needs a reason)
+            * ``{"intent": "rule", "value": {"name", "criteria": {...}, "action": {"intent", "aspect", "value"}}}``
+        * ``{"intent": "policy_rule", "value": {"id", "title", "outcome", "when": {...}, "then": {...}}}``
+          (proposal only: a person adds it to the policy as a draft and saves it)
+            * ``{"intent": "destination", "group": "<gid from query('destinations')>", "value": <entry> | null}`` where an entry is
+              ``{"workspace": {"id","name"} | {"new": {"name","capacity_id"}}, "lakehouse": {"id","name"} | {"new": {"name"}} | null, "domain": {"id","name"}}``
+              (proposals only: a person applies a rule after its preview)
 
-        A change may carry its own ``rationale``. :meth:`explain` lists what each
-        operation allows. Invalid changes raise :class:`ProposalError` with the
-        reasons (nothing is proposed) unless ``strict=False``, which proposes the
-        valid ones and returns the others under ``skipped``.
+            A change may carry its own ``rationale``. :meth:`explain` lists what each
+            operation allows. Invalid changes raise :class:`ProposalError` with the
+            reasons (nothing is proposed) unless ``strict=False``, which proposes the
+            valid ones and returns the others under ``skipped``.
         """
 
         return self._run(
