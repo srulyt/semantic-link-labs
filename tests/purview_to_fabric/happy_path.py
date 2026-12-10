@@ -625,9 +625,17 @@ def controller(
     return ctl, widget, fabric
 
 
-def needs_sign_in():
+def restarted_with_policy():
+    """A migration with Microsoft default adopted, opened again after a kernel restart
+    (Fabric round 13): Purview cannot be read and nothing is planned yet."""
+
+    return needs_sign_in(profile="microsoft-default")
+
+
+def needs_sign_in(profile=None):
     """The saved migration opened again after a kernel restart: the notebook identity
-    cannot read Purview, so a sign-in is needed (device code faked)."""
+    cannot read Purview, so a sign-in is needed (device code faked). With ``profile``
+    that profile was adopted before the restart."""
 
     from sempy_labs.migration._purview_to_fabric import _widget
     from sempy_labs.migration._purview_to_fabric._auth import (
@@ -640,6 +648,8 @@ def needs_sign_in():
     from tests.purview_to_fabric.test_widget import _stand_in
 
     first, _, fabric = controller()
+    if profile:
+        first.handle({"action": "policy_adopt", "profile": profile})
     store = first.session.store
     migration_id = first.session.state.migration["migration_id"]
 

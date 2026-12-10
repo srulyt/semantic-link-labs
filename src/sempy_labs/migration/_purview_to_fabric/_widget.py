@@ -995,6 +995,15 @@ function render({ model, el }) {
     function needPlan(box) {
         if (!connected()) { box.innerHTML = `<div class="slls-p2f-empty">Connect to a Purview account first.</div>`; return true; }
         if (!(model.get("snapshot") || {}).snapshot_id) { box.innerHTML = `<div class="slls-p2f-empty">Run an inventory first.</div>`; return true; }
+        if (!plan().plan_id && !model.get("busy") && !s.savedAsked) {
+            // A view that needs the plan loads the saved one (no planning, no Purview).
+            s.savedAsked = true;
+            setTimeout(() => dispatch("plan", { saved: true }), 0);
+        }
+        if (!plan().plan_id && (model.get("busy") || s.pending)) {
+            box.innerHTML = `<div data-testid="plan-loading">${card(I.book, "Loading the saved plan\u2026", K.skeleton(4))}</div>`;
+            return true;
+        }
         if (!plan().plan_id) {
             box.innerHTML = card(I.book, "Plan", `<p class="slls-p2f-hint">Planning matches assets to Fabric items and reads the destination's current state. It never changes anything.</p><button class="slls-p2f-btn primary" data-plan ${busyAttr()}>${I.play}<span>Build plan</span></button>`);
             return true;
@@ -3023,7 +3032,7 @@ function render({ model, el }) {
             }
             if (s.tab === "inventory" && plan().plan_id && !(model.get("explore") || {}).rows) dispatch("explore", { path: [] });
             if (["decide", "inventory"].includes(s.tab) && plan().plan_id && (model.get("decide") || {}).stale) dispatch("view", { view: "groups" });
-            if (["decide", "tasks", "execute"].includes(s.tab) && !plan().plan_id && (model.get("snapshot") || {}).snapshot_id && !model.get("busy")) dispatch("plan");
+            if (["decide", "tasks", "execute"].includes(s.tab) && !plan().plan_id && (model.get("snapshot") || {}).snapshot_id && !model.get("busy") && !s.savedAsked) { s.savedAsked = true; dispatch("plan", { saved: true }); }
             pollReviews();
             return;
         }
@@ -3824,6 +3833,8 @@ function render({ model, el }) {
         connectPane.querySelectorAll("[data-form]").forEach((input) => { input.value = s.form[input.dataset.form] || ""; });
         draw();
     });
+    // A new connection may need its saved plan loaded again.
+    model.on("change:connection", () => { if (!plan().plan_id) s.savedAsked = false; });
     model.on("change:tab", () => { s.tab = model.get("tab") || s.tab; draw(); });
     ["dark_mode", "workspaces", "lakehouses", "picker_loading", "connection", "preflight", "snapshot", "extractions", "coverage", "snapshots", "events", "operations", "progress", "busy", "status", "plan", "execution", "history", "undo", "reassessment", "landing", "tasks", "readiness", "closeout", "device_code", "suggestions", "decide", "detail", "dest_view", "dest_pick", "connections", "home", "explore", "wl_card", "objects", "policy", ...VIEW_TRAITS].forEach((name) => model.on(`change:${name}`, () => scheduleDraw(name)));
     model.on("change:policy", () => {
@@ -6076,7 +6087,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         except Exception:
             pass
         try:
-            plan = session.saved_plan()
+            plan = session.saved_plan(hold=True)
         except Exception:
             plan = None
         latest = session.latest_plan()
@@ -7339,6 +7350,26 @@ class MigrationController(DestinationsMixin, PolicyMixin):
 
     def plan(self, data: Dict[str, Any]) -> None:
         session = self._require_session()
+        if data.get("saved"):
+            # Opening a view that needs the plan: the plan held, else the saved
+            # revision (no planning, no Purview read), else a plan is built.
+            held = session.held_plan()
+            if held is None:
+                self._status("Loading the saved plan\u2026 Nothing is changed.")
+                try:
+                    held = session.saved_plan(hold=True)
+                except Exception:  # noqa: BLE001 - not readable: plan as usual
+                    held = None
+            if held is not None:
+                self._publish_plan(held)
+                stats = self.widget.plan.get("stats") or {}
+                self._status(
+                    f"Showing the saved plan revision {held.get('revision')}: "
+                    f"{stats.get('total', 0):,} operation(s). Nothing was planned "
+                    "again; Refresh plan reads Fabric again.",
+                    "success",
+                )
+                return
         # Building the plan again adopts what others (people or agents) decided since.
         try:
             saved = session.store.load_collections(

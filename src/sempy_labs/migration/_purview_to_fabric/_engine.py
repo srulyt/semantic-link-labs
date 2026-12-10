@@ -1433,12 +1433,18 @@ class MigrationSession:
         self._saved_ops = (plan["plan_id"], operations)
         return operations
 
-    def saved_plan(self) -> Optional[Dict[str, Any]]:
+    def saved_plan(self, hold: bool = False) -> Optional[Dict[str, Any]]:
         """The latest saved plan, read back without planning, when it still describes
         the current inventory and no decision or task changed since; else None.
 
+        With an adopted policy, its derived decisions are not stored: after a kernel
+        restart they are evaluated again, in memory, over the saved operations (Fabric
+        is read, Purview is not, nothing is written). The saved plan is used only when
+        that gives exactly the decisions it was planned with.
+
         It has no asset matches (planning computes them); reading operations,
-        approvals and tasks is what it is for.
+        approvals and tasks is what it is for. With ``hold`` it becomes the plan this
+        session holds (see :meth:`held_plan`), so views show it without planning.
         """
 
         state = self._require_connected()
@@ -1451,12 +1457,33 @@ class MigrationSession:
             or not plan_storage.is_stored(latest)
         ):
             return None
-        if latest.get("inputs") != self._plan_inputs(state):
+        restore = (
+            latest.get("inputs") != self._plan_inputs(state)
+            and not getattr(state, "policy_overlay", None)
+            and self.policy_value() is not None
+        )
+        if latest.get("inputs") != self._plan_inputs(state) and not restore:
             return None  # planned from other decisions or task outcomes
         try:
             operations = self.saved_operations(plan=latest)
         except plan_storage.PlanStorageError:
             return None
+        if restore:
+            try:
+                self._restore_policy(state, operations)
+            except Exception:  # noqa: BLE001 - unreadable Fabric: plan as usual
+                self._clear_policy_overlay(state)
+                return None
+            if latest.get("inputs") != self._plan_inputs(state):
+                self._clear_policy_overlay(state)
+                return None  # Fabric (or the policy) changed since it was planned
+        if self._policy_eval is not None:
+            policy_rules.annotate(
+                operations,
+                self._policy_eval,
+                Decisions(state, policy=False),
+                Decisions(state),
+            )
         plan = dict(latest)
         plan["operations"] = operations
         plan["deferred"] = latest.get("deferred") or []
@@ -1465,7 +1492,32 @@ class MigrationSession:
         plan["approved"] = self.approved_operations()
         plan["approved_now"] = self.approved_operations(current_session=True)
         plan["source_freshness"] = self.source_freshness(snapshot)
+        if hold:
+            self._held_plan = (
+                plan,
+                self._plan_inputs(state),
+                snapshot["snapshot_id"],
+                state.migration["migration_id"],
+            )
         return plan
+
+    def _restore_policy(
+        self, state: contract.MigrationState, operations: List[Dict[str, Any]]
+    ) -> None:
+        """The policy's derived decisions over saved operations, in memory only."""
+
+        planner = self._policy_planner(state)
+        self._policy_reads = {}
+        evaluation = self._evaluate_policy(state, planner, operations)
+        overlay = evaluation.overlay if evaluation is not None else {}
+        self._policy_eval = evaluation
+        self._policy_overlay = overlay
+        state.policy_overlay = overlay
+
+    def _clear_policy_overlay(self, state: contract.MigrationState) -> None:
+        self._policy_eval = None
+        self._policy_overlay = {}
+        state.policy_overlay = {}
 
     @staticmethod
     def _plan_inputs(state: contract.MigrationState) -> str:

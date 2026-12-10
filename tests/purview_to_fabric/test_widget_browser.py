@@ -123,6 +123,13 @@ def test_requests_are_never_lost_and_approving_updates_tiles_in_the_real_widget(
     )
 
 
+def test_after_a_restart_decide_shows_the_saved_plan_with_its_policy():
+    _run(
+        "restart_policy.js",
+        P2F_LIVE_FACTORY=os.path.join(HERE, "happy_path.py") + ":restarted_with_policy",
+    )
+
+
 def test_home_sign_in_kept_ticks_and_working_marks_in_the_real_widget():
     _run(
         "round9_ux.js",

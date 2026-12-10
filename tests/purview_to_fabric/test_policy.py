@@ -1287,3 +1287,38 @@ def test_policy_notes_are_not_stored_in_plan_rows():
     assert storage.op_hash(plan["operations"][0]) == storage.op_hash(
         storage.stored_form(plan["operations"][0])
     )
+
+
+def test_after_a_restart_the_saved_plan_shows_with_its_policy():
+    """Fabric round 13: after a kernel restart (no Purview, nothing planned), the saved
+    revision is shown with the policy evaluated again in memory: the same decisions
+    left and Policy tabs, no planning, no new revision, no Purview read."""
+
+    first, before, _ = hp.controller()
+    first.handle({"action": "policy_adopt", "profile": "microsoft-default"})
+    first.handle({"action": "decide_view", "tab": "worklist"})
+    expected = before.decide["worklist"]["left"]
+    revision = before.plan["revision"]
+    ctl, widget, _ = hp.restarted_with_policy()
+    session = ctl.session
+    plans = len(session.state.records("plans"))
+    assert widget.connection.get("purview_sign_in_needed")
+    ctl.handle({"action": "home_summary"})
+    assert not (widget.home or {}).get("partial") and widget.home.get("queues")
+    ctl.handle({"action": "plan", "saved": True})
+    ctl.handle({"action": "decide_view", "tab": "worklist"})
+    assert widget.plan["revision"] == revision
+    assert widget.decide["worklist"]["left"] == expected
+    assert widget.policy["adopted"] and widget.policy["counts"]["decisions"] == expected
+    assert session._plan_cache is None  # nothing was planned
+    assert len(session.state.records("plans")) == plans
+
+
+def test_a_saved_plan_whose_policy_decisions_changed_is_planned_again():
+    """When Fabric changed since the plan was saved (the policy decides otherwise), the
+    saved revision is not shown as current."""
+
+    ctl, _, fabric = hp.restarted_with_policy()
+    fabric.connections.clear()
+    assert ctl.session.saved_plan() is None
+    assert not ctl.session.state.policy_overlay
