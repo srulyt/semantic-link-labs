@@ -177,6 +177,14 @@ def patch(
     if _conflict_index(decisions) != cache.conflicts:
         raise NotLocal("a conflict appeared or was resolved")
     changed = changed_keys(cache, decisions)
+    if any(aspect == "policy" for _, aspect in changed):
+        # The mapping table changes what is planned (FR-93); rules alone do not.
+        from sempy_labs.migration._purview_to_fabric._planning import Planner
+
+        probe = Planner.__new__(Planner)
+        probe.decisions = decisions
+        if probe.mappings != planner.mappings:
+            raise NotLocal("the policy's mapping table changed")
     previous = planner.decisions
     includes = set()
     rebuild: Set[str] = set()
@@ -417,6 +425,7 @@ def _rebuild_landing(
             landing._plan_mirror(source)
         new = planner.ops[before:]
         del planner.ops[before:]
+        planner.apply_landing_mapping(new)
         if [o["op_id"] for o in new if o["op_id"] in unit_ids] != list(unit_ids):
             raise NotLocal("planning it changed other operations")
         for op in new:

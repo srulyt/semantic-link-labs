@@ -978,6 +978,8 @@ class LandingPlanner:
             edit_value=name,
             landing={"representation": "Mirrored database", "metadata": "replication"},
         )
+        # The policy's landing mapping is applied per source (FR-93, AC-93.1).
+        op["landing_source"] = unit["source"]
         chosen = self.p.decisions.get(op_id, "tables")
         selected = [n for n in names if chosen is None or n in set(chosen)]
         scope = self.p.decisions.get(op_id, "scope") or "selected"
@@ -1228,11 +1230,28 @@ class LandingPlanner:
 
         from sempy_labs.migration._purview_to_fabric._planning import TAGS_PER_ITEM
 
+        from sempy_labs.migration._purview_to_fabric import _mappings
+
         keys = [v["object_key"] for v in views]
-        tags = sorted(
-            {k.split(":", 2)[2] for k in self.p._related(keys, "tagged")},
-            key=str.casefold,
+        native = (
+            _mappings.concept_target(self.p.mappings, "native_tag").get("to") == "tag"
         )
+        own = (
+            {k.split(":", 2)[2] for k in self.p._related(keys, "tagged")}
+            if native
+            else set()
+        )
+        # Concepts the policy maps to tags, on the database and its tables: the
+        # mirrored database is the item that owns them (FR-93).
+        table_keys = keys + [t["key"] for t in unit.get("tables") or []]
+        usage: Dict[str, int] = {}
+        mapped: Dict[str, Any] = {}
+        for concept, tag in self.p._mapped_tags(table_keys):
+            mapped.setdefault(tag.casefold(), (concept, tag))
+            usage[tag.casefold()] = usage.get(tag.casefold(), 0) + 1
+        entry = {"item": {"tags": []}, "tags": set(own), "mapped": mapped}
+        self.p._rank_mapped_tags(entry, usage)
+        tags = sorted(entry["tags"], key=str.casefold)
         if not tags:
             return
         definitions = [
@@ -1258,6 +1277,11 @@ class LandingPlanner:
         )
         self.p._apply_edits(op)
         self.p.ops.append(op)
+        if entry.get("deferred_tags"):
+            op["warnings"].append(
+                f"{len(entry['deferred_tags'])} mapped tag(s) are deferred by the "
+                f"10-per-item limit: {', '.join(entry['deferred_tags'][:5])}"
+            )
         if len(tags) > TAGS_PER_ITEM:
             _block(
                 op,
@@ -1456,6 +1480,8 @@ class LandingPlanner:
             ],
             landing={"representation": "Mirrored database", "metadata": "replication"},
         )
+        # The policy's landing mapping is applied per source (FR-93, AC-93.1).
+        op["landing_source"] = unit["source"]
         if self.p._applied_id(op["op_id"]):
             # Replication was started once; a table-scope change does not start it again.
             op["status"] = DONE
@@ -1548,6 +1574,7 @@ class LandingPlanner:
                 "table_recognition": representation == "Tables",
             },
         )
+        op["landing_source"] = source
         op["choices"] = [
             {"value": "Files", "label": "Files (exposes files, not tables)"}
         ] + (

@@ -2084,7 +2084,14 @@ class MigrationSession:
             Decisions(state, aliases, policy=False),
             self._concepts(planner),
         )
-        evaluation.checks = policy_rules.checks(planner)
+        evaluation.checks = policy_rules.checks(
+            planner,
+            {
+                "new_tags": int(
+                    (planner.__dict__.get("_tags") or {}).get("creates") or 0
+                )
+            },
+        )
         return evaluation
 
     def _apply_policy(self, state, planner, ops, aliases, stage) -> bool:
@@ -2141,9 +2148,48 @@ class MigrationSession:
                     update = {"version": shipped["version"], "hash": shipped["hash"]}
             except policy_rules.PolicyError:
                 update = None
+        tags = [
+            op
+            for op in plan["operations"]
+            if op.get("kind") == "create_tag"
+            and op.get("status") not in ("applied", "noop")
+        ]
+        names = sorted(
+            {
+                str(
+                    (op.get("after") or {}).get("name")
+                    or op.get("destination_label")
+                    or ""
+                )
+                for op in tags
+            },
+            key=lambda n: -len(n),
+        )
+        budget = {
+            "creates": len(tags),
+            "longest": [[n, len(n)] for n in names[:3]],
+            "over_items": sum(
+                1
+                for op in plan["operations"]
+                if op.get("kind") == "apply_item_tags"
+                and any("10-per-item limit" in str(w) for w in op.get("warnings") or [])
+            ),
+            "too_long": sum(
+                1
+                for op in tags
+                if any(
+                    "not a valid Fabric tag name" in str(b)
+                    for b in op.get("blockers") or []
+                )
+            ),
+            "per_item": 10,
+            "name_limit": 40,
+            "tenant_limit": 10000,
+        }
         return {
             "adopted": policy is not None,
             "problem": self.policy_problem,
+            "tag_budget": budget,
             "profile": ref or None,
             "label": policy.label if policy else None,
             "edits": len(value.get("edits") or {}),

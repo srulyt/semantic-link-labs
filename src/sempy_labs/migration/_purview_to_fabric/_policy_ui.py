@@ -109,6 +109,7 @@ class PolicyMixin:
             "checks": summary.get("checks") or [],
             "seconds": summary.get("seconds"),
             "mappings": summary.get("mappings"),
+            "tag_budget": summary.get("tag_budget"),
             "value": value,
             "profiles": session.profiles(),
             "manual": manual,

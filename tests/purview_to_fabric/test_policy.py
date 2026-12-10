@@ -712,3 +712,144 @@ def test_an_agent_can_only_propose_a_policy_rule():
     assert widget.policy["new_rule"]["id"] == "agent-hide-tmp"
     assert controller.session.policy_value() is None
     assert agent.query("policy")["rows"] == []
+
+
+# -- Mappings (FR-93) -------------------------------------------------------------------------
+def _tag_names(plan):
+    return {
+        t
+        for o in plan["operations"]
+        if o["kind"] == "apply_item_tags"
+        for t in (o.get("after") or {}).get("tags", [])
+    }
+
+
+def _mapped_value(**concepts):
+    value = policy.adopt("microsoft-default")
+    value["mappings"] = {
+        "concepts": concepts,
+        "tag_names": {
+            "classification": {
+                "MICROSOFT.PERSONAL.*": "PII",
+                "*": "{classification_short}",
+            }
+        },
+    }
+    return value
+
+
+def test_default_profile_projects_no_deferred_concept():
+    """AC-84.6 (as amended), AC-93.1: the defaults reproduce today's behaviour."""
+
+    ctl, _, _ = hp.controller()
+    before = _tag_names(ctl.session.plan())
+    after = _tag_names(ctl.session.adopt_profile("microsoft-default"))
+    assert before == after == {"certified"}
+
+
+def test_terms_and_classifications_mapped_to_tags():
+    """AC-93.1, AC-93.2: mapped concepts become ordinary tag operations on items."""
+
+    ctl, _, _ = hp.controller()
+    session = ctl.session
+    plan = session.save_policy(
+        _mapped_value(glossary_term="tag", classification={"to": "tag"})
+    )
+    names = _tag_names(plan)
+    assert {"PII", "Customer", "certified"} <= names
+    creates = {
+        o["after"]["name"] for o in plan["operations"] if o["kind"] == "create_tag"
+    }
+    assert "PII" in creates
+    reasons = {d["capability"]: d["reason"] for d in plan["deferred"]}
+    assert reasons["Term assignments"].startswith("Mapped to Fabric tags")
+    assert session.last_plan_reason == "the policy's mapping table changed"
+    budget = session.policy_summary(plan)["tag_budget"]
+    assert budget["creates"] >= 2 and budget["name_limit"] == 40
+
+
+def test_mapped_tags_ranked_and_the_rest_deferred():
+    """AC-93.3, R69: classifications first, then CDEs, data products, terms by usage."""
+
+    from sempy_labs.migration._purview_to_fabric._planning import Planner
+
+    planner = Planner.__new__(Planner)
+    planner.deferred = {}
+    mapped = {f"t{i}": ("glossary_term", f"T{i}") for i in range(10)}
+    mapped["pii"] = ("classification", "PII")
+    mapped["cde"] = ("cde", "CDE: Revenue")
+    entry = {
+        "item": {"tags": [{"displayName": "existing"}]},
+        "tags": {"native"},
+        "mapped": mapped,
+    }
+    usage = {f"t{i}": i for i in range(10)}
+    planner._rank_mapped_tags(entry, usage)
+    kept = entry["tags"] - {"native"}
+    assert len(kept) == 8 and {"PII", "CDE: Revenue", "T9", "T8"} <= kept
+    assert "T0" in entry["deferred_tags"] and len(entry["deferred_tags"]) == 4
+    assert planner.deferred["Mapped tags over the 10-per-item limit"]["count"] == 4
+
+
+def test_tag_names_over_40_characters_are_blocked_not_truncated():
+    """AC-93.3, AC-49.4."""
+
+    ctl, _, _ = hp.controller()
+    value = _mapped_value(glossary_term="tag")
+    value["mappings"]["tag_names"][
+        "glossary_term"
+    ] = "A very long prefix that breaks the limit: {term}"
+    plan = ctl.session.save_policy(value)
+    long = [
+        o
+        for o in plan["operations"]
+        if o["kind"] == "create_tag" and len(o["after"]["name"]) > 40
+    ]
+    assert long and all(o["status"] == "blocked" for o in long)
+    assert all("never truncated" in o["blockers"][-1] for o in long)
+
+
+def test_landing_mapping_defers_or_guides_a_source_family():
+    """AC-93.1: a family mapped to defer stays out of the plan; guided is by hand."""
+
+    ctl, _, _ = hp.controller()
+    session = ctl.session
+    value = policy.adopt("microsoft-default")
+    value["mappings"] = {"landing": {"azure_data_lake_storage_gen2": "defer"}}
+    plan = session.save_policy(value)
+    adls = [
+        o
+        for o in plan["operations"]
+        if o.get("landing_source") == "Azure Data Lake Storage Gen2"
+    ]
+    assert adls and all(o["status"] == "deferred" for o in adls)
+    value["mappings"] = {"landing": {"azure_data_lake_storage_gen2": "guided"}}
+    plan = session.save_policy(value)
+    adls = [
+        o
+        for o in plan["operations"]
+        if o.get("landing_source") == "Azure Data Lake Storage Gen2"
+    ]
+    assert adls and all(o["status"] == "guided" for o in adls)
+
+
+@pytest.mark.parametrize(
+    "mappings, reason",
+    [
+        ({"concepts": {"lineage": "tag"}}, "Unknown concept 'lineage'"),
+        ({"concepts": {"glossary_term": "label"}}, "maps to one of defer, tag, ignore"),
+        (
+            {"landing": {"teradata": "mirror"}},
+            "landing.teradata is one of default, defer, guided",
+        ),
+        ({"tag_names": {"glossary_term": "{owner}"}}, "Unknown placeholder {owner}"),
+    ],
+)
+def test_mappings_name_only_supported_representations(mappings, reason):
+    """AC-93.2: a mapping to anything the engine does not support is refused."""
+
+    with pytest.raises(policy.PolicyError) as refused:
+        policy.validate_policy(
+            dict(policy.adopt("microsoft-default"), mappings=mappings)
+        )
+    assert any(reason in r for r in refused.value.reasons)

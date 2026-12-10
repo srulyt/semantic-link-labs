@@ -1556,7 +1556,9 @@ function render({ model, el }) {
             const cur = (dm.landing || {})[f] || (m.landing || {})[f] || "default";
             return `<tr><td>${esc(label(f))}</td><td><select class="slls-p2f-input" data-pol-landing="${esc(f)}" aria-label="${esc(label(f))} lands">${(p.landing_targets || []).map((x) => option(x, x === "default" ? "default (coverage contract)" : label(x), cur)).join("")}</select></td></tr>`;
         });
-        return `<div data-testid="policy-mappings">` + card(I.workflow, "Purview concepts become", `<p class="slls-p2f-hint">A concept mapped to a tag becomes ordinary Fabric tags: names of up to 40 characters (never truncated), 10 per item (ranked), within the tenant limit. Defer keeps it in the migration record.</p>` + table(["Concept", "Becomes", "Tag name"], conc, "")) +
+        const tb = p.tag_budget || {};
+        const budget = `<div class="pol-strip" data-testid="policy-tag-budget"><span><b>${esc(num(tb.creates))}</b> new tag(s) planned (tenant limit ${esc(num(tb.tenant_limit || 10000))})</span> \u00b7 <span>${esc(num(tb.over_items))} item(s) over ${esc(num(tb.per_item || 10))} tags (the rest deferred, ranked)</span> \u00b7 <span>${esc(num(tb.too_long))} name(s) over ${esc(num(tb.name_limit || 40))} characters (blocked, never truncated)</span>${(tb.longest || []).length ? ` \u00b7 <span class="slls-p2f-muted">longest: ${tb.longest.map(([n, l]) => `${esc(n)} (${esc(l)})`).join(", ")}</span>` : ""}</div>`;
+        return `<div data-testid="policy-mappings">` + budget + card(I.workflow, "Purview concepts become", `<p class="slls-p2f-hint">A concept mapped to a tag becomes ordinary Fabric tags: names of up to 40 characters (never truncated), 10 per item (ranked), within the tenant limit. Defer keeps it in the migration record.</p>` + table(["Concept", "Becomes", "Tag name"], conc, "")) +
             card(I.database, "Sources land as", `<p class="slls-p2f-hint">Only narrows what the coverage contract supports: a source can be deferred or made guided, never mirrored where no mirror path exists.</p>` + table(["Source", "Landing"], fams, "No sources to land yet.")) + `</div>`;
     }
     function polStructure() {

@@ -548,6 +548,7 @@ class Planner:
             ((self.state.migration or {}).get("destination") or {}).get("workspace_id"),
         ).build()
         self._plan_deferred()
+        self.apply_landing_mapping(self.ops)
         self._supersede()
         self._apply_organization()
         self.pre_propagation = {
@@ -568,6 +569,57 @@ class Planner:
             "deferred": sorted(self.deferred.values(), key=lambda d: d["capability"]),
             "fingerprint": plan_fingerprint(self.ops),
         }
+
+    # -- the policy's mapping table (FR-93) --------------------------------------------------
+    @property
+    def mappings(self) -> Dict[str, Any]:
+        """The effective mapping table: the adopted policy's, else the defaults (which
+        reproduce the behaviour before policies existed, AC-93.1)."""
+
+        cached = self.__dict__.get("_mappings")
+        if cached is None:
+            from sempy_labs.migration._purview_to_fabric import _mappings
+            from sempy_labs.migration._purview_to_fabric import _policy as policy
+
+            value = self.decisions.get(policy.SUBJECT, policy.ASPECT)
+            cached = _mappings.merge({}, {})
+            if isinstance(value, dict) and (
+                value.get("profile") or value.get("user_rules") or value.get("mappings")
+            ):
+                try:
+                    cached = policy.Policy(value).mappings
+                except Exception:  # noqa: BLE001 - an invalid policy maps nothing new
+                    pass
+            self._mappings = cached
+        return cached
+
+    def apply_landing_mapping(self, ops: List[Dict[str, Any]]) -> None:
+        """A source family the policy maps to defer or guided (AC-93.1): its landing
+        is kept out of the plan, or done by hand. It only narrows what is supported."""
+
+        from sempy_labs.migration._purview_to_fabric import _mappings
+        from sempy_labs.migration._purview_to_fabric._policy import slug_key
+
+        mappings = self.mappings
+        if set((mappings.get("landing") or {}).values()) <= {"default"}:
+            return
+        for op in ops:
+            source = op.get("landing_source")
+            if not source or op["status"] in (DONE, NOOP):
+                continue
+            target = _mappings.landing_target(mappings, slug_key(source))
+            if target == "defer":
+                op["status"] = DEFERRED
+                op["blockers"].append(
+                    f"Deferred by the policy's landing mapping for {source}: kept in "
+                    "Purview, not landed now."
+                )
+            elif target == "guided":
+                op["status"] = GUIDED
+                op["blockers"].append(
+                    f"Landed by hand, by the policy's landing mapping for {source}; "
+                    "acknowledge it once done."
+                )
 
     def include_is_local(self, op_id: str) -> bool:
         """Whether an include decision on ``op_id`` changes only that operation's
@@ -1166,28 +1218,84 @@ class Planner:
         return None
 
     # -- tags (FR-29, FR-49) -----------------------------------------------------------------
+    # Purview concepts a policy can map to Fabric tags (FR-93), with the relations
+    # that attach them to an asset (never through its columns, AC-93.2).
+    _CONCEPT_RELATIONS = (
+        ("classification", ("classified_as",)),
+        ("cde", ("related_critical_data_element",)),
+        ("data_product", ("related_data_product",)),
+        ("glossary_term", ("has_term",)),
+    )
+
+    def _mapped_tags(self, keys: List[str]) -> List[Tuple[str, str]]:
+        """``[(concept, tag name)]`` for the concepts the policy maps to tags."""
+
+        from sempy_labs.migration._purview_to_fabric import _mappings
+
+        mappings = self.mappings
+        found: List[Tuple[str, str]] = []
+        for concept, relations in self._CONCEPT_RELATIONS:
+            if _mappings.concept_target(mappings, concept).get("to") != "tag":
+                continue
+            for relation in relations:
+                for to_key in self._related(keys, relation):
+                    obj = self.by_key.get(to_key) or {}
+                    raw = str(obj.get("name") or to_key.rsplit(":", 1)[-1])
+                    short = raw.split(".")[-1].replace("_", " ").strip().title()
+                    name = _mappings.tag_name(
+                        mappings,
+                        concept,
+                        {
+                            "term": raw,
+                            "classification": raw,
+                            "classification_short": short,
+                        },
+                    )
+                    if name:
+                        found.append((concept, name))
+        return found
+
     def _plan_tags(self, matches, workspace_ops) -> None:
+        from sempy_labs.migration._purview_to_fabric import _mappings
+
         wanted: Dict[Tuple[str, str], Dict[str, Any]] = {}
         names: Dict[str, str] = {}
+        native = (
+            _mappings.concept_target(self.mappings, "native_tag").get("to") == "tag"
+        )
+        usage: Dict[str, int] = {}
         for match in matches:
             keys = [v["object_key"] for v in self._asset_views(match["source_key"])]
-            tags = [k.split(":", 2)[2] for k in self._related(keys, "tagged")]
-            if not tags:
+            tags = (
+                [k.split(":", 2)[2] for k in self._related(keys, "tagged")]
+                if native
+                else []
+            )
+            mapped = self._mapped_tags(keys)
+            if not tags and not mapped:
                 continue
             if not match["item_level"]:
                 self._defer(
                     "Table and column tag assignments",
                     "Fabric tags apply to items, not tables or columns; preserved.",
-                    len(tags),
+                    len(tags) + len(mapped),
                 )
                 continue
             entry = wanted.setdefault(
                 (match["item"]["workspaceId"], match["item"]["id"]),
-                {"item": match["item"], "tags": set(), "sources": set()},
+                {"item": match["item"], "tags": set(), "sources": set(), "mapped": {}},
             )
             entry["tags"].update(tags)
             entry["sources"].add(match["source_key"])
+            for concept, name in mapped:
+                entry["mapped"].setdefault(name.casefold(), (concept, name))
+                if concept == "glossary_term":
+                    usage[name.casefold()] = usage.get(name.casefold(), 0) + 1
             for tag in tags:
+                names.setdefault(tag.casefold(), tag)
+        for entry in wanted.values():
+            self._rank_mapped_tags(entry, usage)
+            for tag in entry["tags"]:
                 names.setdefault(tag.casefold(), tag)
         if not wanted:
             return
@@ -1224,6 +1332,12 @@ class Planner:
             )
             self._apply_edits(op)
             self.ops.append(op)
+            if entry.get("deferred_tags"):
+                op["warnings"].append(
+                    f"{len(entry['deferred_tags'])} mapped tag(s) are deferred by the "
+                    f"10-per-item limit: {', '.join(entry['deferred_tags'][:5])}"
+                    + ("\u2026" if len(entry["deferred_tags"]) > 5 else "")
+                )
             if "tags" not in item:
                 _block(
                     op,
@@ -1293,6 +1407,45 @@ class Planner:
                         BLOCKED,
                         f"Domain tag '{tag}' is not available in {where} (or its parent domain).",
                     )
+
+    _TAG_RANK = ("classification", "cde", "data_product", "glossary_term")
+
+    def _rank_mapped_tags(self, entry: Dict[str, Any], usage: Dict[str, int]) -> None:
+        """Mapped tags fill what the 10-per-item limit leaves after the item's own tags
+        and its native tags: classifications first, then CDEs, data products, then terms
+        by how many assets use them; the rest are deferred (AC-93.3, R69)."""
+
+        mapped = entry.pop("mapped", {})
+        if not mapped:
+            return
+        item = entry["item"]
+        current = {
+            str(t.get("displayName") or t.get("name") or "").casefold()
+            for t in item.get("tags") or []
+        }
+        own = {t.casefold() for t in entry["tags"]}
+        room = TAGS_PER_ITEM - len(current | own)
+        ranked = sorted(
+            (
+                (self._TAG_RANK.index(concept), -usage.get(folded, 0), folded, name)
+                for folded, (concept, name) in mapped.items()
+                if folded not in own
+            )
+        )
+        new = [r for r in ranked if r[2] not in current]
+        kept = {r[2] for r in new[: max(0, room)]} | {
+            r[2] for r in ranked if r[2] in current
+        }
+        rest = [r[3] for r in new[max(0, room) :]]  # noqa: E203
+        entry["tags"].update(r[3] for r in ranked if r[2] in kept)
+        if rest:
+            self._defer(
+                "Mapped tags over the 10-per-item limit",
+                "Ranked classifications, critical data elements, data products, then "
+                "terms by usage; the rest are kept in the migration record.",
+                len(rest),
+            )
+            entry["deferred_tags"] = rest
 
     def _tag_state(self) -> Dict[str, Any]:
         """The Fabric tag catalog, read once per plan, and the tag definitions planned
@@ -1612,6 +1765,17 @@ class Planner:
 
     # -- deferred metadata (FR-29) ----------------------------------------------------------------
     def _plan_deferred(self) -> None:
+        from sempy_labs.migration._purview_to_fabric import _mappings
+
+        mapped = {
+            concept
+            for concept, _ in self._CONCEPT_RELATIONS
+            if _mappings.concept_target(self.mappings, concept).get("to") == "tag"
+        }
+        as_tags = (
+            "Mapped to Fabric tags by the policy where it is on an item (FR-93); its "
+            "definition, owners and status stay in the migration record."
+        )
         counts: Dict[str, int] = {}
         for obj in self.objects:
             counts[obj["object_type"]] = counts.get(obj["object_type"], 0) + 1
@@ -1664,6 +1828,15 @@ class Planner:
                 "Preserved; no lakehouse, share or domain substitute.",
             ),
         ):
+            concept = {
+                "glossary_term": "glossary_term",
+                "term": "glossary_term",
+                "critical_data_element": "cde",
+                "classification": "classification",
+                "data_product": "data_product",
+            }.get(object_type)
+            if concept in mapped:
+                reason = as_tags
             if counts.get(object_type):
                 self._defer(label, reason, counts[object_type])
         relation_counts: Dict[str, int] = {}
@@ -1685,6 +1858,13 @@ class Planner:
                 "Preserved; never turned into permissions.",
             ),
         ):
+            concept = {
+                "has_term": "glossary_term",
+                "related_term": "glossary_term",
+                "classified_as": "classification",
+            }.get(relation)
+            if concept in mapped:
+                reason = as_tags
             if relation_counts.get(relation):
                 self._defer(label, reason, relation_counts[relation])
         endorsed = [
