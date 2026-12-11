@@ -40,6 +40,7 @@ class Recording:
         self.total: Optional[float] = None
         # Work of other threads (parallel reads): reported, not part of the total.
         self.details: Dict[str, List[float]] = {}
+        self.messages: List[str] = []
         self._lock = threading.Lock()
 
     def detail(self, name: str, seconds: float = 0.0) -> None:
@@ -68,6 +69,7 @@ class Recording:
         return {
             "action": self.action,
             "seconds": round(self.total, 3),
+            "messages": list(self.messages[:40]),
             "phases": [
                 {"phase": k, "seconds": round(v, 3), "calls": self.calls[k]}
                 for k, v in phases
@@ -125,6 +127,15 @@ def note(name: str) -> None:
         rec.calls[name] = rec.calls.get(name, 0) + 1
 
 
+def message(text: str) -> None:
+    """A diagnostic line kept with the action's timings and logged at INFO."""
+
+    logger.info("Purview to Fabric: %s", text)
+    rec = current()
+    if rec is not None:
+        rec.messages.append(text)
+
+
 def timed(name: str) -> Callable[[Callable], Callable]:
     """Decorate a function so its calls are counted under ``name``."""
 
@@ -175,6 +186,7 @@ def report(count: int = 10) -> str:
     lines = []
     for result in recent()[:count]:
         lines.append(f"{result['action']}: {result['seconds']:.2f} s")
+        lines.extend(f"    ! {m}" for m in result.get("messages") or [])
         lines.extend(
             f"    {p['phase']:<32} {p['seconds']:8.3f} s  x{p.get('calls', '')}"
             + ("  (parallel)" if p.get("parallel") else "")

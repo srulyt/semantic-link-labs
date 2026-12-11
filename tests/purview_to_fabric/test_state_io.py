@@ -516,7 +516,8 @@ def test_each_delta_table_is_opened_once_per_store(tmp_path, monkeypatch):
 
     monkeypatch.setattr(deltalake, "DeltaTable", Counting)
     reader = _LocalLakehouse(str(tmp_path))
-    read(reader.load, mid)
+    # The collections read in the background are waited for here too.
+    read(lambda m: reader.load(m).resolve_all(), mid)
     first = len(opened)
     assert first == len(set(opened))
     read(reader.load_collections, mid, ["decisions", "plans"])

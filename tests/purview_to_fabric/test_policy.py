@@ -1607,3 +1607,142 @@ def test_ages_are_as_of_the_inventory_so_outcomes_do_not_drift_with_the_clock():
     assert round(age()) == 100
     with mock.patch("time.time", return_value=time.time() + 400 * 86400):
         assert round(age()) == 100
+
+
+# -- Fabric round 16 ------------------------------------------------------------------------
+def _restart(ctl, fabric):
+    """A new kernel over the same saved state and Fabric (no Purview sign-in)."""
+
+    from tests.purview_to_fabric import fakes
+
+    old = ctl.session
+    session, _ = fakes.make_session(
+        store=old.store,
+        fabric=fabric,
+        token=old.token_provider,
+        migration_id=old.state.migration["migration_id"],
+    )
+    session.purview_account = old.purview_account
+    session.connect()
+    return session
+
+
+def test_a_decision_that_changes_no_operation_still_updates_the_saved_plan():
+    """A policy edit whose decisions plan the same operations keeps the revision (same
+    signature), but what it was planned from changed: the saved revision says so, or
+    every restart rejects it and plans again (Fabric round 16)."""
+
+    ctl, _, fabric = _adopted()
+    session = ctl.session
+    before = session.latest_plan()
+    value = session.policy_value()
+    value["user_rules"] = [
+        {
+            "id": "my-noop",
+            "title": "Hide nothing that exists",
+            "outcome": "hide",
+            "when": {"name": "no-such-name-anywhere"},
+        }
+    ]
+    session.save_policy(value)
+    assert session.latest_plan()["signature"] == before["signature"]
+    restarted = _restart(ctl, fabric)
+    assert restarted.saved_plan() is not None, restarted.saved_plan_rejected
+
+
+def test_a_rejected_saved_plan_names_the_decisions_and_reads_that_differ():
+    """When the policy decides differently after a restart, the reason names the first
+    operations (saved and now), the facts that matched now and the Fabric read that
+    changed, in the session and in the action's timings (Fabric round 16)."""
+
+    from sempy_labs.migration._purview_to_fabric import _timings
+
+    ctl, _, fabric = _adopted()
+    fabric.connections.clear()
+    with _timings.recording("check") as rec:
+        restarted = _restart(ctl, fabric)
+        assert restarted.saved_plan() is None
+    assert restarted.saved_plan_rejected == "policy_decides_differently"
+    text = "\n".join(restarted.saved_plan_diagnostics)
+    assert "policy differ" in text and "policy decision(s) differ" in text
+    assert " -> now " in text and "Fabric read 'connections'" in text
+    assert any("saved plan not used" in m for m in rec.messages)
+    assert "plan.saved_differs:policy" in rec.phases
+
+
+def test_an_unreadable_fact_keeps_the_saved_plan_s_decisions():
+    """A Fabric read the rules need that fails on restart (throttled, twice) leaves its
+    facts unknown: the saved plan is shown with the decisions it was planned with,
+    not replaced by a plan built from unknown facts (Fabric round 16)."""
+
+    from sempy_labs.migration._purview_to_fabric._fabric import FabricOperationError
+
+    ctl, _, fabric = _adopted()
+    saved = ctl.session.latest_plan()
+    calls = []
+
+    def throttled(*args, **kwargs):
+        calls.append(1)
+        raise FabricOperationError("throttled", "429", 429, 0.01)
+
+    fabric.list_connections = throttled
+    restarted = _restart(ctl, fabric)
+    plan = restarted.saved_plan()
+    assert plan is not None and plan["plan_id"] == saved["plan_id"]
+    assert restarted.saved_plan_facts_unread == ["connections"] and len(calls) == 2
+
+
+def test_policy_decisions_are_the_same_from_the_local_copy_and_a_live_read(
+    tmp_path, monkeypatch
+):
+    """The inventory opened from the notebook's local copy gives exactly the policy's
+    decisions and outcomes of a live read, and both accept the saved plan."""
+
+    import threading
+
+    from sempy_labs.migration._purview_to_fabric import _state
+    from tests.purview_to_fabric import fakes
+    from tests.purview_to_fabric.test_plan_storage import _LocalLakehouse
+
+    pytest.importorskip("deltalake")
+    monkeypatch.setattr(_state, "_disk_cache_folder", lambda: str(tmp_path / "kept"))
+    monkeypatch.setattr(_state, "MAINTENANCE_IDLE_SECONDS", 0.0)
+    folder = str(tmp_path / "lh")
+    fabric = fakes.FakeFabric()
+    session, _ = fakes.make_session(
+        store=_LocalLakehouse(folder), fabric=fabric, fabric_assets=True
+    )
+    session.connect()
+    session.inventory()
+    session.plan()
+    session.adopt_profile("microsoft-default")
+
+    def kernel():
+        store = _LocalLakehouse(folder)
+        reads = []
+        original = store._read_rows
+        store._read_rows = lambda c, m, **k: reads.append(c) or original(c, m, **k)
+        again, _ = fakes.make_session(
+            store=store,
+            fabric=fabric,
+            token=session.token_provider,
+            migration_id=session.state.migration["migration_id"],
+        )
+        again.purview_account = session.purview_account
+        again.connect()
+        plan = again.saved_plan()
+        store._maintain_when_idle()
+        for thread in threading.enumerate():
+            if thread.name == "p2f-cache":
+                thread.join()
+        decided = sorted(r["decision_id"] for r in again.state.policy_overlay.values())
+        outcomes = {
+            k: (e["outcome"], e["rule"]) for k, e in again._policy_eval.outcomes.items()
+        }
+        return plan, decided, outcomes, reads
+
+    live = kernel()
+    cached = kernel()
+    assert "source_objects" in live[3] and "source_objects" not in cached[3]
+    assert live[0] is not None and cached[0] is not None
+    assert live[1] == cached[1] and live[2] == cached[2]

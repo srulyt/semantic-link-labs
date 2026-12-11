@@ -599,13 +599,24 @@ class MigrationSession:
         source data) that still holds a tenant ID in clear; how many."""
 
         count = 0
+        pending = set(state.pending_collections())
         for name in contract.COLLECTIONS:
-            if name in contract.SOURCE_COLLECTIONS:
+            if name in contract.SOURCE_COLLECTIONS or name in pending:
                 continue
             for record in list(state.collections[name].values()):
                 if contract.has_clear_tenant_id(record):
                     state.put(name, record)
                     count += 1
+        if pending:
+            # Collections still being read are re-keyed when they arrive (saved with
+            # the next save).
+
+            def rekey(name: str) -> None:
+                for record in list(state.collections[name].values()):
+                    if contract.has_clear_tenant_id(record):
+                        state.put(name, record)
+
+            state.on_resolve = rekey
         return count
 
     def use_purview_token_provider(self, provider: Callable[..., str]) -> None:
@@ -771,19 +782,37 @@ class MigrationSession:
             for c in self.preflight_result["checks"]
         ]
         state = self.state
-        earlier = [
-            e
-            for e in (state.records("events", kind="preflight") if state else [])
-            if e.get("actor") == self._actor_name()
-        ]
-        latest = max(earlier, key=lambda e: e.get("at") or "", default=None)
-        if (
-            latest is not None
-            and (latest.get("properties") or {}).get("checks") == checks
-        ):
-            # The same result as this person's last preflight: nothing new to record
-            # (each save is a Delta commit; opening the tool saved twice).
-            return self.preflight_result
+        identity = self._actor_identity()
+        subject = (
+            contract.key_identity_subject(
+                f"visit|{identity.get('tenant_id')}|{identity['object_id']}"
+            )
+            if state is not None and identity.get("object_id")
+            else None
+        )
+        if subject is not None:
+            # This person's last preflight result, kept as a small decision (the
+            # history is read in the background when a migration opens): the same
+            # result is not recorded again (each save is a Delta commit).
+            last = Decisions(state, policy=False).get(subject, "preflight")
+            digest = contract.payload_hash(checks)[:16]
+            if isinstance(last, dict) and last.get("checks") == digest:
+                return self.preflight_result
+            state.put(
+                "decisions",
+                dict(
+                    contract.make_decision(
+                        state.migration["migration_id"],
+                        None,
+                        subject,
+                        "preflight",
+                        {"value": {"checks": digest}},
+                        self._actor_name(),
+                        reason="Preflight result",
+                    ),
+                    based_on=None,
+                ),
+            )
         self._event("preflight", {"checks": checks})
         self._try_save("The preflight result")
         return self.preflight_result
@@ -1467,15 +1496,45 @@ class MigrationSession:
                 plan, chain, self._plan_rows(chain, op_ids), op_ids
             )
         if "operations" in plan:
-            return plan["operations"]
-        if self._saved_ops is not None and self._saved_ops[0] == plan["plan_id"]:
-            return self._saved_ops[1]
-        chain = self._chain(plan)
-        operations = plan_storage.assemble(plan, chain, self._plan_rows(chain))
-        self._saved_ops = (plan["plan_id"], operations)
+            operations = plan["operations"]
+        elif self._saved_ops is not None and self._saved_ops[0] == plan["plan_id"]:
+            operations = self._saved_ops[1]
+        else:
+            chain = self._chain(plan)
+            operations = plan_storage.assemble(plan, chain, self._plan_rows(chain))
+            self._saved_ops = (plan["plan_id"], operations)
+        self._remember_groups(operations)
         return operations
 
+    def _remember_groups(self, operations: List[Dict[str, Any]]) -> None:
+        """Keep the Entra groups a plan resolved for domain roles (see
+        CachedReadsFabric.find_groups)."""
+
+        remembered = getattr(self._planning_fabric, "remembered_groups", None)
+        if remembered is None:
+            return
+        for op in operations:
+            if op.get("kind") not in ("assign_domain_role", "set_domain_certifiers"):
+                continue
+            for principal in (
+                (op.get("after") or {}).get("principals")
+                if isinstance(op.get("after"), dict)
+                else None
+            ) or []:
+                if (
+                    isinstance(principal, dict)
+                    and principal.get("type") == "Group"
+                    and principal.get("id")
+                    and principal.get("name")
+                ):
+                    remembered[str(principal["name"]).casefold()] = {
+                        "id": principal["id"],
+                        "name": principal["name"],
+                    }
+
     saved_plan_rejected: Optional[str] = None
+    saved_plan_diagnostics: List[str] = []
+    saved_plan_facts_unread: List[str] = []
 
     @_timed("plan.load_saved")
     def saved_plan(self, hold: bool = False) -> Optional[Dict[str, Any]]:
@@ -1549,14 +1608,39 @@ class MigrationSession:
             except Exception:  # noqa: BLE001 - unreadable Fabric: plan as usual
                 self._clear_policy_overlay(state)
                 return rejected("policy_facts_unreadable")
+            failed = {
+                k: v
+                for k, v in self._policy_read_failures.items()
+                if k in (self._policy_reads or {})
+            }
+            if latest.get("inputs") != self._plan_inputs(state) and failed:
+                # Facts the rules need cannot be read now (for example throttled admin
+                # reads): the decisions the revision was planned with stand, rather
+                # than a plan built from unknown facts replacing it.
+                kept = self._overlay_from_saved(latest)
+                if kept is not None:
+                    self._policy_overlay = kept
+                    state.policy_overlay = kept
+                    if latest.get("inputs") == self._plan_inputs(state):
+                        timings.note(
+                            "plan.saved_policy_kept:" + ",".join(sorted(failed))
+                        )
+                        self.saved_plan_facts_unread = sorted(failed)
             if latest.get("inputs") != self._plan_inputs(state):
                 # Fabric (or the policy) changed since it was planned. The rules'
                 # decisions over the saved plan are kept: the plan built next starts
                 # from them (built once, not built again for them), and from the saved
                 # rows as the revision it is written against (not read again).
+                self.saved_plan_diagnostics = self._explain_rejection(state, latest)
+                for line in self.saved_plan_diagnostics:
+                    timings.message(f"saved plan not used: {line}")
                 self._keep_saved_index(latest, operations)
                 asked = asked[:2] + (self._plan_inputs(state),)
-                return rejected("policy_decides_differently")
+                return rejected(
+                    "policy_facts_unreadable"
+                    if failed
+                    else "policy_decides_differently"
+                )
         self.saved_plan_rejected = None
         if self._policy_eval is not None:
             policy_rules.annotate(
@@ -1633,6 +1717,133 @@ class MigrationSession:
         self._policy_eval = None
         self._policy_overlay = {}
         state.policy_overlay = {}
+
+    def _plan_basis(self, state: contract.MigrationState) -> Dict[str, Any]:
+        """What a plan revision records about what it was planned from: the inputs
+        digest, its parts, the policy's decisions and what their facts were read from
+        (so a later check that decides differently can say exactly why)."""
+
+        overlay = getattr(state, "policy_overlay", None) or {}
+        return {
+            "inputs": self._plan_inputs(state),
+            "inputs_parts": self._plan_input_parts(state),
+            "policy_decisions": {
+                f"{subject}\x1f{aspect}": [
+                    r["provenance"]["policy"]["rule"],
+                    r["destination"]["value"],
+                ]
+                for (subject, aspect), r in sorted(overlay.items())
+            },
+            "policy_reads": self._policy_reads_summary(),
+        }
+
+    @staticmethod
+    def _plan_input_parts(state: contract.MigrationState) -> Dict[str, Any]:
+        decisions = sorted(
+            [d["record_id"], d.get("revision")]
+            for d in state.records("decisions")
+            if d.get("choice") not in incremental.NO_PLAN_EFFECT
+            or d.get("choice") in incremental.POLICY_ASPECTS
+        )
+        return {
+            "decisions": contract.payload_hash(decisions)[:16],
+            "decision_ids": decisions,
+            "tasks": contract.payload_hash(incremental.tasks_key(state))[:16],
+            "policy": contract.payload_hash(
+                sorted(
+                    r["decision_id"]
+                    for r in (getattr(state, "policy_overlay", None) or {}).values()
+                )
+            )[:16],
+        }
+
+    def _explain_rejection(
+        self, state: contract.MigrationState, plan: Dict[str, Any]
+    ) -> List[str]:
+        """Why a saved revision's inputs differ now: which part (decisions, task
+        outcomes, the policy's decisions), the first operations the policy decides
+        differently (before and after, with the facts that matched now), and which
+        Fabric reads differ. Logged at INFO and kept in the action's timings."""
+
+        lines: List[str] = []
+        before = plan.get("inputs_parts") or {}
+        now = self._plan_input_parts(state)
+        if not before:
+            lines.append(
+                "the saved revision predates recorded plan inputs (saved by an earlier "
+                "version); it is planned once and then compared exactly"
+            )
+            return lines
+        for part in ("decisions", "tasks", "policy"):
+            if before.get(part) != now.get(part):
+                timings.note(f"plan.saved_differs:{part}")
+                lines.append(f"{part} differ")
+        if before.get("decisions") != now.get("decisions"):
+            old = {tuple(x) for x in before.get("decision_ids") or []}
+            new = {tuple(x) for x in now.get("decision_ids") or []}
+            lines.append(
+                f"decisions only in the saved revision: {sorted(old - new)[:5]}; "
+                f"only now: {sorted(new - old)[:5]}"
+            )
+        stored = plan.get("policy_decisions")
+        if before.get("policy") != now.get("policy") and stored is not None:
+            current = {
+                f"{subject}\x1f{aspect}": [
+                    r["provenance"]["policy"]["rule"],
+                    r["destination"]["value"],
+                ]
+                for (subject, aspect), r in (
+                    getattr(state, "policy_overlay", None) or {}
+                ).items()
+            }
+            keys = sorted(set(stored) | set(current))
+            differing = [
+                k
+                for k in keys
+                if contract.canonical_json(stored.get(k))
+                != contract.canonical_json(current.get(k))
+            ]
+            lines.append(f"{len(differing):,} policy decision(s) differ")
+            outcomes = getattr(self._policy_eval, "outcomes", {}) or {}
+            for key in differing[:5]:
+                subject, _, aspect = key.partition("\x1f")
+                matched = (outcomes.get(subject) or {}).get("matched")
+                lines.append(
+                    f"  {subject} [{aspect}]: saved {safe_detail(contract.canonical_json(stored.get(key)), 160)}"
+                    f" -> now {safe_detail(contract.canonical_json(current.get(key)), 160)}"
+                    + (f"; facts now {matched}" if matched else "")
+                )
+            reads_before = plan.get("policy_reads") or {}
+            reads_now = self._policy_reads_summary()
+            for name in sorted(set(reads_before) | set(reads_now)):
+                if reads_before.get(name) != reads_now.get(name):
+                    lines.append(
+                        f"  Fabric read '{name}': saved {reads_before.get(name)} -> "
+                        f"now {reads_now.get(name)}"
+                    )
+        return lines
+
+    def _overlay_from_saved(
+        self, plan: Dict[str, Any]
+    ) -> Optional[Dict[Tuple[str, str], Dict[str, Any]]]:
+        """The policy's decisions a saved revision was planned with, as derived
+        records (None when a rule they name no longer exists)."""
+
+        stored = plan.get("policy_decisions")
+        policy = self.policy()
+        if stored is None or policy is None:
+            return None
+        rules = {r["id"]: r for r in policy.rules}
+        overlay = {}
+        for key, (rule_id, value) in stored.items():
+            subject, _, aspect = key.partition("\x1f")
+            rule = rules.get(rule_id)
+            if rule is None:
+                return None
+            overlay[(subject, aspect)] = policy_rules.virtual_record(
+                subject, aspect, value, rule, policy
+            )
+        return overlay
 
     @staticmethod
     def _plan_inputs(state: contract.MigrationState) -> str:
@@ -2021,12 +2232,25 @@ class MigrationSession:
             )
             record["signature"] = signature
             record["deferred"] = built["deferred"]
-            record["inputs"] = self._plan_inputs(state)
+            record.update(self._plan_basis(state))
             latest = self._save_plan(
                 state, "migration", record, built["operations"], "plan_revised"
             )
-        elif plan_storage.is_stored(latest) and "operations" not in latest:
-            self._read_index_ahead(latest)
+        else:
+            if latest.get("inputs") != self._plan_inputs(state) and state.get(
+                "plans", latest["plan_id"]
+            ):
+                # The same operations, planned from changed decisions (a policy edit
+                # that changes no operation): the revision says what it is planned
+                # from now, or every restart would reject it and plan again.
+                stage("Saving what the plan revision is planned from")
+                latest = state.update(
+                    "plans", latest["plan_id"], **self._plan_basis(state)
+                )
+                self._try_save("The plan revision")
+            if plan_storage.is_stored(latest) and "operations" not in latest:
+                self._read_index_ahead(latest)
+        self._remember_groups(built["operations"])
         plan = dict(latest)
         plan["operations"] = built["operations"]
         plan["deferred"] = built["deferred"]
@@ -2222,15 +2446,68 @@ class MigrationSession:
         return index, unverified
 
     def _policy_read(self, key: str, read: Callable[[], Any], default: Any) -> Any:
+        """A Fabric read the rules' facts need, once per plan. A failure is retried
+        once (a second kernel minutes later met throttled admin reads); a read that
+        still fails is recorded in ``_policy_read_failures`` and its facts are
+        unknown (AC-92.11), never treated as empty."""
+
         reads = self._policy_reads
         if reads is None:
             reads = self._policy_reads = {}
         if key not in reads:
-            try:
-                reads[key] = read()
-            except Exception:  # noqa: BLE001 - an unreadable fact is unknown (AC-92.11)
-                reads[key] = default
+            for attempt in (1, 2):
+                try:
+                    reads[key] = read()
+                    self._policy_read_failures.pop(key, None)
+                    break
+                except Exception as exc:  # noqa: BLE001 - unknown facts (AC-92.11)
+                    reads[key] = default
+                    self._policy_read_failures[key] = (
+                        getattr(exc, "kind", None) or type(exc).__name__
+                    )
+                    if attempt == 1:
+                        wait = getattr(exc, "retry_after", None) or 1.0
+                        time.sleep(min(float(wait), 10.0))
+            if key in self._policy_read_failures:
+                timings.note(
+                    f"policy.read_failed:{key}:{self._policy_read_failures[key]}"
+                )
         return reads[key]
+
+    @property
+    def _policy_read_failures(self) -> Dict[str, str]:
+        found = self.__dict__.get("_read_failures")
+        if found is None:
+            found = self.__dict__["_read_failures"] = {}
+        return found
+
+    def _policy_reads_summary(self) -> Dict[str, Any]:
+        """What the rules' facts were read from (counts and hashes, no content), kept
+        with a plan revision: a later check that decides differently names the read
+        that changed."""
+
+        reads = self._policy_reads or {}
+
+        def ids(found):
+            if not isinstance(found, list):
+                return None
+            keys = sorted(str(x.get("id")) for x in found if isinstance(x, dict))
+            return [len(keys), contract.payload_hash(keys)[:12]]
+
+        summary: Dict[str, Any] = {
+            "labels": ids(reads.get("labels")),
+            "connections": ids(reads.get("connections")),
+            "failed": {
+                k: v
+                for k, v in sorted(self._policy_read_failures.items())
+                if k in reads
+            },
+        }
+        evaluation = self._policy_eval
+        destinations = getattr(evaluation, "destinations", None)
+        if isinstance(destinations, dict):
+            summary["destinations"] = len(destinations)
+        return summary
 
     @_timed("policy.context")
     def _policy_context(
@@ -2272,8 +2549,13 @@ class MigrationSession:
             dest._dest_cache = self._policy_reads.get("directory")
             try:
                 recs = dest.recommendations()
-            except Exception:  # noqa: BLE001 - no directory: nothing is recommended
+                self._policy_read_failures.pop("directory", None)
+            except Exception as exc:  # noqa: BLE001 - no directory: nothing recommended
                 recs = {}
+                self._policy_read_failures["directory"] = (
+                    getattr(exc, "kind", None) or type(exc).__name__
+                )
+                timings.note(f"policy.read_failed:directory:{type(exc).__name__}")
             self._policy_reads["directory"] = dest._dest_cache
         index, unverified = (None, set())
         if wants & {"curated", "has_owner", "has_description", "has_term"}:
@@ -2334,8 +2616,12 @@ class MigrationSession:
         if dest is not None:
             ctx.directory = dest._dest_directory()
             ctx.lakehouses = dest._dest_lakehouses
-        if "accept" in wants or "connection_found" in wants:
-            connections = self._policy_read("connections", fabric.list_connections, [])
+        if ("accept" in wants or "connection_found" in wants) and (
+            self._policy_read("connections", fabric.list_connections, None) is not None
+        ):
+            # Unreadable connections leave connection facts unknown: no rule matches
+            # "no connection found" on a read that failed.
+            connections = self._policy_reads["connections"]
 
             matched: Dict[Any, Any] = {}
 

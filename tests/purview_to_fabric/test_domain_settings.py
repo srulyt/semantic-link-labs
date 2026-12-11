@@ -438,3 +438,33 @@ def test_unreadable_domain_roles_need_a_recorded_review():
     session.decide(op["op_id"], "attest", True)
     fabric.fail["list_domain_role_assignments"] = [fakes.fabric_error("denied", 403)]
     assert _undo_op(session, [domain_op], domain_op)["status"] == "ready"
+
+
+def test_a_kernel_without_a_group_lookup_plans_the_groups_the_saved_plan_resolved():
+    """Fabric round 16: a second kernel had no Graph credential, so its plan deferred a
+    domain role the first kernel had recommended (deferred 80 -> 81). Groups that cannot
+    be looked up now are the ones the saved plan resolved; a lookup that runs and finds
+    none still finds none."""
+
+    fabric = fakes.FakeFabric(admin=True)
+    fabric.groups = [{"id": "g-fin", "name": "gov-finance-admins"}]
+    session, _ = _session(fabric)
+    first = _ops(session)[f"domain_admins|{FINANCE}"]
+    assert first["recommendation"]["confidence"] == "high"
+    fabric.groups = None  # a new kernel: no Graph credential
+    restarted, _ = fakes.make_session(
+        store=session.store,
+        fabric=fabric,
+        migration_id=session.state.migration["migration_id"],
+        fabric_assets=True,
+        uc_domains_via_products=True,
+    )
+    restarted.connect()
+    restarted.saved_operations()  # opening reads the saved plan
+    again = _ops(restarted)[f"domain_admins|{FINANCE}"]
+    assert again == first
+    fabric.groups = []  # looked up: the group is gone
+    restarted.read_cache.invalidate()
+    gone = _ops(restarted)[f"domain_admins|{FINANCE}"]
+    assert gone["status"] == "deferred"
+    assert "no Entra group named 'gov-finance-admins'" in gone["note"]

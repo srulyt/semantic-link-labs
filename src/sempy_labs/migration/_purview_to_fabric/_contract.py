@@ -728,6 +728,28 @@ def _copy(value: Any) -> Any:
         return copy.deepcopy(value)
 
 
+# Collections only ever appended to with new records: a record is added without
+# waiting for the collection's saved records to be read (see MigrationState.defer).
+APPEND_ONLY = ("events",)
+
+
+class _Collections(dict):
+    """The state's collections; a collection still being read (deferred) is waited for
+    on first access."""
+
+    def __init__(self, owner: "MigrationState", *args: Any) -> None:
+        super().__init__(*args)
+        self._owner = owner
+
+    def __getitem__(self, name: str) -> Dict[str, Dict[str, Any]]:
+        if name in self._owner._pending:
+            self._owner._resolve(name)
+        return dict.__getitem__(self, name)
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return self[name] if name in self else default
+
+
 class MigrationState:
     """In-memory view of one migration's state.
 
@@ -739,9 +761,12 @@ class MigrationState:
     def __init__(self, document: Optional[Dict[str, Any]] = None):
         self.extra: Dict[str, Any] = {}
         self.upgraded_from: Optional[int] = None
-        self.collections: Dict[str, Dict[str, Dict[str, Any]]] = {
-            name: {} for name in COLLECTIONS
-        }
+        # Collections whose saved records are still being read: {name: future}.
+        self._pending: Dict[str, Any] = {}
+        self.on_resolve: Optional[Callable[[str], None]] = None
+        self.collections: Dict[str, Dict[str, Dict[str, Any]]] = _Collections(
+            self, {name: {} for name in COLLECTIONS}
+        )
         self._dirty: Dict[str, set] = {name: set() for name in COLLECTIONS}
         # A change counter per collection keys the cache of filtered reads (one
         # snapshot's source objects are read by many steps of one action).
@@ -772,7 +797,11 @@ class MigrationState:
             scrubbed = scrub_tenant_record(collection, record)
             if scrubbed is not None:
                 record = scrubbed
-        current = self.collections[collection].get(record_id)
+        if collection in APPEND_ONLY and collection in self._pending:
+            # A new record: added without waiting for the saved ones (merged later).
+            current = dict.__getitem__(self.collections, collection).get(record_id)
+        else:
+            current = self.collections[collection].get(record_id)
         if current is not None:
             if canonical_json(_comparable(current)) == canonical_json(
                 _comparable(record)
@@ -785,7 +814,7 @@ class MigrationState:
         else:
             record["revision"] = int(record.get("revision") or 1)
         record["contract_version"] = CONTRACT_VERSION
-        self.collections[collection][record_id] = record
+        dict.__getitem__(self.collections, collection)[record_id] = record
         self._dirty[collection].add(record_id)
         self._changed(collection)
         return record
@@ -842,11 +871,59 @@ class MigrationState:
         return records[0] if records else None
 
     def pending_records(self) -> Dict[str, List[Dict[str, Any]]]:
+        # This session's records only: a collection still being read is not waited for.
         return {
-            name: [self.collections[name][rid] for rid in sorted(ids)]
+            name: [dict.__getitem__(self.collections, name)[rid] for rid in sorted(ids)]
             for name, ids in self._dirty.items()
             if ids
         }
+
+    # -- deferred collections -----------------------------------------------------
+    def defer(self, name: str, future: Any) -> None:
+        """``future.result()`` gives the saved records of ``name``; they are merged
+        on the collection's first access (records this session added are kept)."""
+
+        self._pending[name] = future
+
+    def pending_collections(self) -> List[str]:
+        return sorted(self._pending)
+
+    def resolve_all(self) -> None:
+        for name in list(self._pending):
+            self._resolve(name)
+
+    def _resolve(self, name: str) -> None:
+        from sempy_labs.migration._purview_to_fabric._timings import phase
+
+        future = self._pending.get(name)
+        if future is None:
+            return
+        with phase(f"state.wait.{name}"):
+            records = future.result()
+        self._pending.pop(name, None)
+        newer = [
+            r for r in records if int(r.get("contract_version") or 1) > CONTRACT_VERSION
+        ]
+        if newer:
+            raise StateCompatibilityError(
+                f"The saved '{name}' records were written by a newer version of the "
+                "tool (contract version "
+                f"{max(int(r['contract_version']) for r in newer)})."
+            )
+        held = dict.__getitem__(self.collections, name)
+        dirty = self._dirty[name]
+        for record in records:
+            record_id = record.get("record_id")
+            if not record_id or record_id in dirty:
+                continue
+            current = held.get(record_id)
+            if current is None or int(record.get("revision", 1)) > int(
+                current.get("revision", 1)
+            ):
+                held[record_id] = record
+        self._changed(name)
+        if self.on_resolve is not None:
+            self.on_resolve(name)
 
     def mark_saved(self) -> None:
         self._dirty = {name: set() for name in COLLECTIONS}

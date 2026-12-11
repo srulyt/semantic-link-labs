@@ -647,6 +647,10 @@ def refresh_reviews(session: Any) -> contract.MigrationState:
     since this one loaded; reads only those small collections."""
 
     state = session._require_connected()
+    if set(REVIEW_COLLECTIONS) & set(state.pending_collections()):
+        # Being read in the background since the migration opened: that read is the
+        # refresh (a second read would queue behind it).
+        return state
     try:
         saved = session.store.load_collections(
             state.migration["migration_id"], REVIEW_COLLECTIONS

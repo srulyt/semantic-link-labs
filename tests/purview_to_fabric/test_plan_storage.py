@@ -18,6 +18,7 @@ from sempy_labs.migration._purview_to_fabric._state import (
     LakehouseStateStore,
     MemoryStateStore,
 )
+from sempy_labs.migration._purview_to_fabric import _state
 from tests.purview_to_fabric import fakes
 
 
@@ -592,8 +593,13 @@ def test_a_restarted_kernel_opens_the_inventory_and_plan_without_reading_them(
     restarted._read_table = lambda c, *a, **k: reads.append(c) or original_table(
         c, *a, **k
     )
-    state = restarted.load(migration_id)
-    assert not {"source_objects", "relationships"} & set(reads)
+    from sempy_labs.migration._purview_to_fabric import _timings
+
+    with _timings.recording("open") as rec:
+        state = restarted.load(migration_id)
+    assert not {"source_objects", "relationships"} & set(reads), [
+        k for k in rec.details if k.startswith("cache.")
+    ]
     for name in ("source_objects", "relationships"):
         assert contract.canonical_json(
             sorted(state.records(name), key=lambda r: r["record_id"])
@@ -617,3 +623,47 @@ def test_a_restarted_kernel_opens_the_inventory_and_plan_without_reading_them(
     again = restarted.load(migration_id)
     assert "source_objects" in reads
     assert again.get("source_objects", "added") is not None
+
+
+def test_opening_does_not_wait_for_history_comments_and_suggestions(tmp_path):
+    """Fabric round 16: every table read is a Spark job and they queue, so the history,
+    comments, review requests and suggestions are read in the background. Connecting
+    and the preflight complete while those reads are held back; their saved records
+    are merged with this session's new events on first use."""
+
+    import threading
+
+    pytest.importorskip("deltalake")
+    folder = str(tmp_path)
+    session = _session(_LocalLakehouse(folder))
+    session.plan()
+    saved_events = {e["record_id"] for e in session.state.records("events")}
+    gate = threading.Event()
+    store = _LocalLakehouse(folder)
+    store.disk_cache = False
+    original = store._read_rows
+
+    def held(collection, migration_id, **kwargs):
+        if collection in _state.DEFERRED_ON_OPEN:
+            assert gate.wait(30)
+        return original(collection, migration_id, **kwargs)
+
+    store._read_rows = held
+    reopened, _ = fakes.make_session(
+        store=store,
+        fabric=session.fabric,
+        token=session.token_provider,
+        migration_id=session.state.migration["migration_id"],
+    )
+    reopened.purview_account = session.purview_account
+    reopened.connect()
+    reopened.preflight()
+    state = reopened.state
+    assert set(state.pending_collections()) == set(_state.DEFERRED_ON_OPEN)
+    assert not gate.is_set()
+    gate.set()
+    events = {e["record_id"] for e in state.records("events")}
+    assert saved_events < events  # the saved ones and this session's
+    assert (
+        not state.pending_collections() or "events" not in state.pending_collections()
+    )

@@ -1968,10 +1968,11 @@ def virtual_record(
     provenance (the rule, the profile and its version) is shared by the rule's records.
     """
 
+    # The value's canonical JSON, not its repr: equal values always get the same ID
+    # (repr depends on the order of a dict's keys), also after a JSON round trip.
     digest = hashlib.blake2b(
-        f"{subject}\x1f{aspect}\x1f{rule['id']}\x1f{policy.ref}\x1f{value!r}".encode(
-            "utf-8", "surrogatepass"
-        ),
+        f"{subject}\x1f{aspect}\x1f{rule['id']}\x1f{policy.ref}\x1f"
+        f"{contract.canonical_json(value)}".encode("utf-8", "surrogatepass"),
         digest_size=12,
     ).hexdigest()
     provenance = rule.get("_provenance")

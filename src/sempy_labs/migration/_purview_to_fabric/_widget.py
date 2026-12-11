@@ -1140,7 +1140,7 @@ function render({ model, el }) {
     function homeTour(h) {
         if (s.toured) return;
         s.toured = true;
-        if (!((h.asks || {}).for_me) && !((h.asks || {}).run_for_me)) startTour(false);
+        if (!((h.asks || {}).loading) && !((h.asks || {}).for_me) && !((h.asks || {}).run_for_me)) startTour(false);
     }
     // ---------------------------------------------------------------- Explore: drill down by source and account
     function exploreHtml() {
@@ -6121,6 +6121,13 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         }
 
     def home_summary(self, data: Dict[str, Any]) -> None:
+        try:
+            self._home_summary_now(data)
+        finally:
+            if self._history_due and self.session is not None and self.session.state:
+                self._publish_history_views()
+
+    def _home_summary_now(self, data: Dict[str, Any]) -> None:
         """Home on open: the funnel, requests and what changed since the last visit,
         read from the saved plan revision. Light: nothing is planned and Fabric is not
         read; when no current saved plan exists, only requests are shown."""
@@ -6160,11 +6167,15 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         )
         ctx = PlanContext(session, plan)
         queues.enrich(operations, ctx.ops, ctx.decisions, self._asset_index(), {})
-        self._publish_home(
-            rows=operations,
-            ctx=ctx,
-            saved={"revision": plan.get("revision"), "at": plan.get("created_at")},
-        )
+        saved = {"revision": plan.get("revision"), "at": plan.get("created_at")}
+        self._asks_quick, self._asks_later = True, False
+        try:
+            self._publish_home(rows=operations, ctx=ctx, saved=saved)
+        finally:
+            self._asks_quick = False
+        if self._asks_later:
+            # The requests arrived (waited for here): Home again, with them.
+            self._publish_home(rows=operations, ctx=ctx, saved=saved)
 
     def _home_asks(self) -> Dict[str, Any]:
         """Decisions others asked of this person, and answers to their own requests."""
@@ -6174,6 +6185,13 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         session = self.session
         if session is None or session.state is None:
             return {}
+        if getattr(self, "_asks_quick", False) and set(
+            proposals.REVIEW_COLLECTIONS
+        ) & set(session.state.pending_collections()):
+            # Requests are still being read in the background: Home is shown first
+            # and its requests right after (see home_summary).
+            self._asks_later = True
+            return {"loading": True}
         me = session._actor_identity()
         views = [self._ask_view(c, me) for c in proposals.asks(session.state)]
         runs = [v for v in views if v["open"] and v["mine"] and v["mode"] == "run"]
@@ -6471,12 +6489,26 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         self.widget.coverage = coverage or {}
         self._publish_view("assets")
         self.widget.snapshots = _snapshot_summaries(state)
-        self.widget.events = _event_rows(state)
         from sempy_labs.migration._purview_to_fabric._report import operation_summary
 
         self.widget.operations = operation_summary(state)
         report = session.report()
         self.widget.report_md = render_markdown(report)
+        if set(state.pending_collections()) & {"events", "comments", "proposals"}:
+            # The history, requests and diagnostics need what is still being read
+            # in the background: published with Home (opening does not wait).
+            self._history_due = True
+            return
+        self._publish_history_views()
+
+    _history_due = False
+
+    def _publish_history_views(self) -> None:
+        """The history, requests and diagnostics views."""
+
+        state = self.session.state
+        self._history_due = False
+        self.widget.events = _event_rows(state)
         self.widget.diagnostics = json.dumps(
             export_diagnostics(state), indent=1, default=str
         )
@@ -7145,7 +7177,10 @@ class MigrationController(DestinationsMixin, PolicyMixin):
 
         self.widget.operations = operation_summary(session.state)
         self.widget.events = _event_rows(session.state)
-        self._publish_history()
+        if self._history_due:
+            self._publish_history_views()
+        else:
+            self._publish_history()
         self._publish_handoff()
         self._refresh_closeout(plan)
         self._publish_policy()

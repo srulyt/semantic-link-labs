@@ -44,6 +44,7 @@ NO_PLAN_EFFECT = frozenset(
         "rule",
         "view",
         "visit",
+        "preflight",
         "auth",
         "evidence",
         "defer",

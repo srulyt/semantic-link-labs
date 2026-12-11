@@ -347,6 +347,28 @@ class CachedReadsFabric:
     def __init__(self, fabric: "FabricAdapter", cache: FabricReadCache):
         self._fabric = fabric
         self._cache = cache
+        # Entra groups the session's saved plan resolved, by name (casefolded): used
+        # when groups cannot be looked up now (see find_groups).
+        self.remembered_groups: Dict[str, Dict[str, Any]] = {}
+
+    def find_groups(self, names):
+        """Groups by name. When they cannot be looked up now (a kernel without the
+        Purview sign-in has no Graph credential), the groups the saved plan resolved
+        are used, so the same inventory plans the same domain settings in every kernel
+        (a second kernel deferred a domain role the first had recommended)."""
+
+        key = ("find_groups", repr((names,)), repr([]))
+        found = self._cache.get(key, lambda: self._fabric.find_groups(names))
+        if found is None and self.remembered_groups:
+            from sempy_labs.migration._purview_to_fabric._timings import note
+
+            note("groups.remembered")
+            return [
+                dict(self.remembered_groups[str(n).casefold()])
+                for n in names
+                if str(n).casefold() in self.remembered_groups
+            ]
+        return found
 
     def __getattr__(self, name: str):
         attr = getattr(self._fabric, name)

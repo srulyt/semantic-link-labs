@@ -1034,6 +1034,10 @@ def _lease_error(exc: BaseException) -> LeaseUnavailableError:
     )
 
 
+# Read in the background when a migration opens (merged on first use): the history,
+# comments and review requests, and suggestions. In Fabric every table read is a Spark
+# job and they queue: these held up opening by about 20 s.
+DEFERRED_ON_OPEN = ("events", "comments", "proposals", "suggestions")
 # The inventory tables: large, and changed only by a new inventory.
 DISK_CACHED = ("source_objects", "relationships")
 _DISK_CACHE_MAGIC = b"p2f-state-cache-3\n"
@@ -1155,11 +1159,15 @@ class _DiskCache:
     def _write(self, tag: Any, write: Callable[[Any], Any], replace: bool) -> None:
         try:
             os.makedirs(self.folder, mode=0o700, exist_ok=True)
-            used = sum(
-                os.path.getsize(os.path.join(self.folder, n))
-                for n in os.listdir(self.folder)
-            )
-            if used > _DISK_CACHE_BUDGET:
+
+            def size(name: str) -> int:
+                # Another table's file may be replaced meanwhile (written at once).
+                try:
+                    return os.path.getsize(os.path.join(self.folder, name))
+                except OSError:
+                    return 0
+
+            if sum(size(n) for n in os.listdir(self.folder)) > _DISK_CACHE_BUDGET:
                 return
             name = self._file(tag)
             temp = f"{name}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -1233,6 +1241,9 @@ class LakehouseStateStore(StateStore):
     # The inventory tables' decoded records are kept on local disk per version (see
     # _DiskCache); False reads them from the lakehouse every time.
     disk_cache = True
+    # Collections not needed to open a migration are read in the background (see
+    # DEFERRED_ON_OPEN); False reads every collection before opening.
+    defer_on_open = True
 
     # Reads are cached per table version: a table no session wrote since this store
     # last read it is not read again (each Spark read costs about a second).
@@ -1924,8 +1935,9 @@ class LakehouseStateStore(StateStore):
         # Every table is read at once: each read waits mostly on storage (in Fabric a
         # Spark job each; read one after another, opening took 41 s). The largest
         # (the inventory) first.
+        later = [c for c in DEFERRED_ON_OPEN if self.defer_on_open]
         names = sorted(
-            (c for c in COLLECTIONS if c not in LAZY_COLLECTIONS),
+            (c for c in COLLECTIONS if c not in LAZY_COLLECTIONS and c not in later),
             key=lambda c: (c not in SOURCE_COLLECTIONS, c),
         )
         from sempy_labs.migration._purview_to_fabric._timings import paused_gc
@@ -1942,8 +1954,9 @@ class LakehouseStateStore(StateStore):
             results = {c: f.result() for c, f in futures.items()}
         version = 0
         for collection in COLLECTIONS:
-            if collection in LAZY_COLLECTIONS:
-                document[collection] = []  # read in pieces (load_plan_operations)
+            if collection in LAZY_COLLECTIONS or collection in later:
+                # read in pieces (load_plan_operations), or in the background
+                document[collection] = []
                 continue
             found, records = results[collection]
             version = max(version, found)
@@ -1952,7 +1965,29 @@ class LakehouseStateStore(StateStore):
             return None
         document["contract_version"] = version or CONTRACT_VERSION
         check_document(document)
-        return MigrationState(document)
+        state = MigrationState(document)
+        if later and version in (0, CONTRACT_VERSION):
+            # Read after what opening needs (they would queue for the same Spark
+            # slots): history, comments, suggestions. Each is merged on first use.
+            pool = self.__dict__.get("_later_pool")
+            if pool is None:
+                pool = self.__dict__["_later_pool"] = (
+                    concurrent.futures.ThreadPoolExecutor(
+                        len(DEFERRED_ON_OPEN), thread_name_prefix="p2f-later"
+                    )
+                )
+            for collection in later:
+                state.defer(
+                    collection,
+                    pool.submit(lambda c=collection: read(c)[1]),
+                )
+        elif later:
+            # Saved by an earlier contract version: everything is read now.
+            for collection in later:
+                found, records = read(collection)
+                for record in records:
+                    state.collections[collection][record["record_id"]] = record
+        return state
 
     def _append(self, collection: str, rows: List[Dict[str, Any]]) -> None:
         """Append rows to a collection's Delta table.
