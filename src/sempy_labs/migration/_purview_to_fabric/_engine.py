@@ -5,6 +5,7 @@ source, a Fabric adapter and a state store - so the same engine runs inside a
 Fabric notebook and offline against fakes.
 """
 
+from sempy_labs.migration._purview_to_fabric._timings import phase
 from sempy_labs.migration._purview_to_fabric._timings import timed as _timed
 import concurrent.futures
 import contextlib
@@ -764,15 +765,25 @@ class MigrationSession:
         self.preflight_result = run_preflight(
             self.fabric, self.connection.get("workspace_id"), self.source.experiences
         )
-        self._event(
-            "preflight",
-            {
-                "checks": [
-                    {k: c[k] for k in ("operation", "result")}
-                    for c in self.preflight_result["checks"]
-                ]
-            },
-        )
+        checks = [
+            {k: c[k] for k in ("operation", "result")}
+            for c in self.preflight_result["checks"]
+        ]
+        state = self.state
+        earlier = [
+            e
+            for e in (state.records("events", kind="preflight") if state else [])
+            if e.get("actor") == self._actor_name()
+        ]
+        latest = max(earlier, key=lambda e: e.get("at") or "", default=None)
+        if (
+            latest is not None
+            and (latest.get("properties") or {}).get("checks") == checks
+        ):
+            # The same result as this person's last preflight: nothing new to record
+            # (each save is a Delta commit; opening the tool saved twice).
+            return self.preflight_result
+        self._event("preflight", {"checks": checks})
         self._try_save("The preflight result")
         return self.preflight_result
 
@@ -1148,6 +1159,26 @@ class MigrationSession:
         if snapshot is None:
             return None
         sid = snapshot["snapshot_id"]
+        versions = getattr(state, "_versions", {}) or {}
+        key = (
+            id(state),
+            sid,
+            snapshot.get("status"),
+            None if critical_sources is None else tuple(sorted(critical_sources)),
+            tuple(
+                versions.get(c, 0)
+                for c in ("source_objects", "relationships", "extractions", "decisions")
+            ),
+        )
+        kept = getattr(self, "_coverage_kept", None)
+        if kept is not None and kept[0] == key:
+            # Opening the tool asked twice (the Inventory view and the report).
+            return dict(kept[1])
+        coverage = self._coverage_now(state, snapshot, sid, critical_sources)
+        self._coverage_kept = (key, coverage)
+        return dict(coverage)
+
+    def _coverage_now(self, state, snapshot, sid, critical_sources):
         objects = state.records("source_objects", snapshot_id=sid)
         relationships = state.records("relationships", snapshot_id=sid)
         extractions = state.records("extractions", snapshot_id=sid)
@@ -1675,13 +1706,14 @@ class MigrationSession:
         stage("Matching assets to Fabric items")
         matches = self.matches()
         stage("Planning operations and reading the destination")
+        # Superseding generations read their own decisions; re-plan until the
+        # mapping from base operation to generation is stable. It starts from the last
+        # plan's (applied and undone work made every plan build twice).
+        aliases = self._prior_aliases(snapshot["snapshot_id"])
         planner = Planner(
-            state, snapshot["snapshot_id"], self._planning_fabric, matches
+            state, snapshot["snapshot_id"], self._planning_fabric, matches, aliases
         )
         built = planner.build()
-        # Superseding generations read their own decisions; re-plan until the
-        # mapping from base operation to generation is stable.
-        aliases: Dict[str, str] = {}
         for _ in range(3):
             found = {
                 op["base_op"]: op["op_id"]
@@ -1691,23 +1723,101 @@ class MigrationSession:
             if found == aliases:
                 break
             aliases = found
-            planner = Planner(
-                state, snapshot["snapshot_id"], self._planning_fabric, matches, aliases
-            )
-            built = planner.build()
+            with phase("plan.rebuild_for_generations"):
+                planner = Planner(
+                    state,
+                    snapshot["snapshot_id"],
+                    self._planning_fabric,
+                    matches,
+                    aliases,
+                )
+                built = planner.build()
         if not self._reuse_reads or self._policy_reads is None:
             self._policy_reads = {}
-        for _ in range(3):
-            # Rules decide on what this plan holds; their decisions can change what is
-            # planned, so plan again until the policy's decisions are stable.
-            if not self._apply_policy(
-                state, planner, built["operations"], aliases, stage
-            ):
+        # Rules decide on what this plan holds; their decisions can change what is
+        # planned, so the plan follows until the policy's decisions are stable: patched
+        # where the change is provably local, otherwise planned again.
+        changed = self._apply_policy(
+            state, planner, built["operations"], aliases, stage
+        )
+        operations, fingerprint = built["operations"], built["fingerprint"]
+        for attempt in range(3):
+            self._cache_plan(state, snapshot, planner, built, matches, aliases, stage)
+            if not changed:
                 break
-            planner = Planner(
-                state, snapshot["snapshot_id"], self._planning_fabric, matches, aliases
+            cache = self._plan_cache
+            try:
+                if cache is None:
+                    raise incremental.NotLocal("no plan to patch")
+                with phase("plan.patch_for_policy"):
+                    post = self._post_steps(state, snapshot)
+                    operations, fingerprint = incremental.patch(cache, state, post)
+                    for _ in range(2):
+                        if not self._apply_policy(
+                            state, cache.planner, operations, aliases, stage
+                        ):
+                            break
+                        operations, fingerprint = incremental.patch(cache, state, post)
+                break
+            except incremental.NotLocal:
+                if attempt == 2:
+                    operations, fingerprint = built["operations"], built["fingerprint"]
+                    break
+            with phase("plan.rebuild_for_policy"):
+                planner = Planner(
+                    state,
+                    snapshot["snapshot_id"],
+                    self._planning_fabric,
+                    matches,
+                    aliases,
+                )
+                built = planner.build()
+            operations, fingerprint = built["operations"], built["fingerprint"]
+            changed = self._apply_policy(
+                state, planner, built["operations"], aliases, stage
             )
-            built = planner.build()
+        self.last_plan_mode = "full"
+        self.last_plan_reason = "a full plan was requested"
+        return self._finish_plan(
+            state,
+            snapshot,
+            operations,
+            fingerprint,
+            built["deferred"],
+            matches,
+            stage,
+        )
+
+    def _prior_aliases(self, snapshot_id: str) -> Dict[str, str]:
+        """The generation aliases of the last plan of this snapshot (a starting point;
+        planning corrects them)."""
+
+        cache = getattr(self, "_plan_cache", None)
+        if cache is not None and cache.snapshot_id == snapshot_id:
+            return dict(cache.aliases or {})
+        held = getattr(self, "_held_plan", None)
+        if held is not None and held[2] == snapshot_id:
+            return {
+                op["base_op"]: op["op_id"]
+                for op in held[0].get("operations") or []
+                if op.get("supersedes") and op.get("base_op")
+            }
+        return {}
+
+    def _post_steps(self, state, snapshot) -> Callable[..., None]:
+        def post_steps(operations, presence):
+            self._annotate_permissions(operations)
+            self._block_source_dependent(state, snapshot, operations)
+            self._annotate_drift(state, operations, cached=presence)
+
+        return post_steps
+
+    def _cache_plan(
+        self, state, snapshot, planner, built, matches, aliases, stage
+    ) -> None:
+        """Annotate a built plan with what Fabric allows and what changed there, and
+        keep it as the base of incremental re-planning."""
+
         stage("Checking permissions and changes in Fabric")
         self._annotate_permissions(built["operations"])
         self._block_source_dependent(state, snapshot, built["operations"])
@@ -1728,17 +1838,6 @@ class MigrationSession:
         except Exception:
             # Incremental re-planning is an optimization; without it every change plans in full.
             self._plan_cache = None
-        self.last_plan_mode = "full"
-        self.last_plan_reason = "a full plan was requested"
-        return self._finish_plan(
-            state,
-            snapshot,
-            built["operations"],
-            built["fingerprint"],
-            built["deferred"],
-            matches,
-            stage,
-        )
 
     def _replan(self) -> Dict[str, Any]:
         """The plan after recorded decisions: patched from the last full plan when every
@@ -1756,11 +1855,7 @@ class MigrationSession:
             self._stage("Planning every operation again")
             return self.plan(progress=self.progress)
 
-        def post_steps(operations, presence):
-            self._annotate_permissions(operations)
-            self._block_source_dependent(state, snapshot, operations)
-            self._annotate_drift(state, operations, cached=presence)
-
+        post_steps = self._post_steps(state, snapshot)
         self._stage("Updating the plan for what changed")
         evaluated = False
         try:
@@ -1775,9 +1870,16 @@ class MigrationSession:
         except incremental.NotLocal as exc:
             if not evaluated and self.policy_value() is not None:
                 # The rules decide on the plan held so far, so the full plan below is
-                # built with their decisions once, not built again for them.
+                # built with their decisions once, not built again for them. The plan
+                # shown is that plan (no private copy of the cache is needed to read it).
+                held = getattr(self, "_held_plan", None)
+                ops = (
+                    held[0]["operations"]
+                    if held is not None and held[0].get("operations")
+                    else cache.operations()
+                )
                 self._apply_policy(
-                    state, cache.planner, cache.operations(), cache.aliases, self._stage
+                    state, cache.planner, ops, cache.aliases, self._stage
                 )
             self._stage(f"Planning every operation again ({exc})")
             plan = self.plan(progress=self.progress)

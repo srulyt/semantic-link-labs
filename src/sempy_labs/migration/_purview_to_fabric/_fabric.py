@@ -929,12 +929,22 @@ class SemanticLinkFabricAdapter(FabricAdapter):
 
     def find_items_by_name(self, name):
         if not hasattr(self, "_item_index"):
+            import concurrent.futures
+
             index: Dict[str, List[Dict[str, Any]]] = {}
-            for workspace in self.list_workspaces():
+
+            def items_of(workspace):
                 try:
-                    items = self.list_workspace_items(workspace["id"])
+                    return self.list_workspace_items(workspace["id"])
                 except FabricOperationError:
-                    continue
+                    return []
+
+            workspaces = self.list_workspaces()
+            # A few workspaces at a time (one at a time, the first plan after opening
+            # the tool spent 9 s here in Fabric); few enough not to be throttled.
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                listed = list(pool.map(items_of, workspaces))
+            for workspace, items in zip(workspaces, listed):
                 for item in items:
                     item.setdefault("workspaceId", workspace["id"])
                     key = str(item.get("displayName") or "").casefold()
@@ -1924,7 +1934,22 @@ def run_preflight(
     never ``authorized`` (AC-02.2). Services remain authoritative at execution.
     """
 
+    import concurrent.futures
+
     checks: List[Dict[str, Any]] = []
+    capacities: List[Any] = []
+    accessible: List[Dict[str, str]] = []
+    # The probes are independent reads: run at once (one after another they took
+    # about 4 s of opening the tool in Fabric).
+    probes = {
+        "domains": fabric.probe_admin_domains,
+        "capacities": lambda: capacities.extend(fabric.list_capacities()),
+        "tags": fabric.probe_tags,
+        "workspaces": lambda: accessible.extend(fabric.list_workspaces()),
+    }
+    with concurrent.futures.ThreadPoolExecutor(len(probes)) as pool:
+        futures = {k: pool.submit(check_from_probe, f) for k, f in probes.items()}
+        probed = {k: f.result() for k, f in futures.items()}
 
     for experience, info in purview_experiences.items():
         state = info.get("state")
@@ -1944,7 +1969,7 @@ def run_preflight(
             }
         )
 
-    domains, domains_detail = check_from_probe(fabric.probe_admin_domains)
+    domains, domains_detail = probed["domains"]
     checks.append(
         {
             "operation": "Read Fabric domains",
@@ -1967,10 +1992,7 @@ def run_preflight(
             ),
         }
     )
-    capacities: List[Any] = []
-    capacity_result, capacity_detail = check_from_probe(
-        lambda: capacities.extend(fabric.list_capacities())
-    )
+    capacity_result, capacity_detail = probed["capacities"]
     if capacity_result == AUTHORIZED and not capacities:
         capacity_result = DENIED_PERMISSION
         capacity_detail = (
@@ -1995,7 +2017,7 @@ def run_preflight(
             "detail": "Checked by the service when an approved operation runs.",
         }
     )
-    tags, tags_detail = check_from_probe(fabric.probe_tags)
+    tags, tags_detail = probed["tags"]
     checks.append(
         {
             "operation": "Read Fabric tags",
@@ -2015,10 +2037,7 @@ def run_preflight(
         }
     )
 
-    accessible: List[Dict[str, str]] = []
-    workspaces_result, workspaces_detail = check_from_probe(
-        lambda: accessible.extend(fabric.list_workspaces())
-    )
+    workspaces_result, workspaces_detail = probed["workspaces"]
     destination_visible = (
         any(w["id"] == destination_workspace_id for w in accessible)
         if destination_workspace_id

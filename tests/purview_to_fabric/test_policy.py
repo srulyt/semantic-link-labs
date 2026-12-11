@@ -1477,3 +1477,40 @@ def test_actions_pause_the_garbage_collector_and_restore_it():
             assert not gc.isenabled()
         assert not gc.isenabled()
     assert gc.isenabled()
+
+
+def test_a_policy_change_after_the_first_build_is_patched_not_rebuilt():
+    """When the rules decide differently on the plan just built, the plan follows by an
+    incremental patch where that is provably local, not by building every operation
+    again (in Fabric one adopt built the plan six times)."""
+
+    from unittest import mock
+
+    from sempy_labs.migration._purview_to_fabric import _incremental
+    from sempy_labs.migration._purview_to_fabric._planning import Planner
+
+    ctl, _, _ = _adopted("fabric-first")
+    session = ctl.session
+    expected = session.plan()
+    original = type(session)._apply_policy
+    calls = []
+
+    def changed_once(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        calls.append(result)
+        return True if len(calls) == 1 else result
+
+    with (
+        mock.patch.object(type(session), "_apply_policy", changed_once),
+        mock.patch.object(
+            Planner, "build", autospec=True, side_effect=Planner.build
+        ) as built,
+        mock.patch.object(
+            _incremental, "patch", side_effect=_incremental.patch
+        ) as patched,
+    ):
+        plan = session.plan()
+    assert built.call_count == 1 and patched.call_count >= 1
+    assert [(o["op_id"], o["status"]) for o in plan["operations"]] == [
+        (o["op_id"], o["status"]) for o in expected["operations"]
+    ]

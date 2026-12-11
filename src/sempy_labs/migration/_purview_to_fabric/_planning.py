@@ -529,7 +529,7 @@ class Planner:
         return [to_key for _, to_key in sorted(found)]
 
     # -- build ------------------------------------------------------------------
-    @_timed("plan.build")
+    @_timed("plan.build_definitions")
     def build_definitions(self) -> None:
         """The planning steps before landing: domains and their settings, workspace
         domains, descriptions, tags and labels of matched items."""

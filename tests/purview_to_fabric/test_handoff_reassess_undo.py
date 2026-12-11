@@ -562,3 +562,26 @@ def test_independently_changed_assignments_block_their_reversal():
     op = _undo_ops(session.plan_undo([TAGS]))[TAGS]
     assert op["status"] == "blocked"
     assert "changed after the migration" in " ".join(op["blockers"])
+
+
+def test_a_plan_with_generations_is_built_once():
+    """A plan holding a superseding generation starts from the last plan's generations:
+    it is built once, not once without them and again with them (Fabric round 14)."""
+
+    from unittest import mock
+
+    from sempy_labs.migration._purview_to_fabric._planning import Planner
+
+    session, _, http = _executed()
+    _edit_lakehouse_description(http, "Curated sales data v2")
+    session.reassess()
+    first = session.plan()
+    assert any(o.get("supersedes") for o in first["operations"])
+    with mock.patch.object(
+        Planner, "build", autospec=True, side_effect=Planner.build
+    ) as built:
+        again = session.plan()
+    assert built.call_count == 1
+    assert [o["op_id"] for o in again["operations"]] == [
+        o["op_id"] for o in first["operations"]
+    ]

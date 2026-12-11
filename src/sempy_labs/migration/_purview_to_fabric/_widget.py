@@ -6534,13 +6534,14 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         session = self.session
         if session is not None:
             session.progress = self._report_stage
-        store = getattr(self.session, "store", None)
-        hold = getattr(store, "hold_maintenance", None)
         recorded = timings.recording(str(action))
         rec = recorded.__enter__()
+        self._holds = contextlib.ExitStack()
+        self._held_store = None
         try:
             # Background table maintenance waits until the action ends (the tool idle).
-            with quiet_logs(), hold() if callable(hold) else contextlib.nullcontext():
+            self._hold_store()
+            with quiet_logs(), self._holds:
                 with (
                     timings.paused_gc()
                     if action not in _GC_KEPT_ACTIONS
@@ -6574,6 +6575,23 @@ class MigrationController(DestinationsMixin, PolicyMixin):
                     "action": (data or {}).get("action"),
                     "ok": not failed,
                 }
+
+    def _hold_store(self) -> None:
+        """Hold the session store's background work (maintenance, keeping reads on
+        disk) until the action ends; called again once connecting opened a store."""
+
+        store = getattr(self.session, "store", None)
+        holds = getattr(self, "_holds", None)
+        if (
+            store is None
+            or holds is None
+            or store is getattr(self, "_held_store", None)
+        ):
+            return
+        hold = getattr(store, "hold_maintenance", None)
+        if callable(hold):
+            holds.enter_context(hold())
+            self._held_store = store
 
     def _publish_timings(self, rec: Any) -> None:
         """Log the action's per-phase timings (INFO) and keep the latest on the widget's
@@ -6771,6 +6789,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         self._noticed = None
         self._glance_reset()
         self.session = self.session_factory(form)
+        self._hold_store()
         not_tried = False
         if form.get("auth_mode") in (None, "", "default", "device_code"):
             if self.purview_provider is not None:

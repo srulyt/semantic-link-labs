@@ -541,3 +541,68 @@ def test_a_saved_plan_missing_a_decision_is_not_read_as_current():
     late["provenance"]["decided_at"] = "2000-01-01T00:00:00.000+00:00"
     reader.state.put("decisions", late)
     assert reader.saved_plan() is None
+
+
+def _cached_store(tmp_path, monkeypatch):
+    import threading
+
+    from sempy_labs.migration._purview_to_fabric import _state
+
+    pytest.importorskip("deltalake")
+    monkeypatch.setattr(_state, "_disk_cache_folder", lambda: str(tmp_path / "kept"))
+
+    def settle():
+        for thread in threading.enumerate():
+            if thread.name == "p2f-cache":
+                thread.join()
+
+    return _LocalLakehouse(str(tmp_path / "lh")), settle
+
+
+def test_a_restarted_kernel_opens_the_inventory_and_plan_without_reading_them(
+    tmp_path, monkeypatch
+):
+    """The inventory tables and each plan revision's rows are kept on local disk: the
+    next kernel of the session reads neither (Fabric round 14: opening took 41 s of
+    reads); a table another session changed is read again."""
+
+    store, settle = _cached_store(tmp_path, monkeypatch)
+    session = _session(store)
+    plan = session.plan()
+    migration_id = session.state.migration["migration_id"]
+    reopened = _LocalLakehouse(str(tmp_path / "lh"))
+    first = reopened.load(migration_id)  # reads and keeps the inventory
+    settle()
+    reads = []
+    restarted = _LocalLakehouse(str(tmp_path / "lh"))
+    original = restarted._read_rows
+    restarted._read_rows = lambda c, m: reads.append(c) or original(c, m)
+    original_table = restarted._read_table
+    restarted._read_table = lambda c, *a, **k: reads.append(c) or original_table(
+        c, *a, **k
+    )
+    state = restarted.load(migration_id)
+    assert not {"source_objects", "relationships"} & set(reads)
+    for name in ("source_objects", "relationships"):
+        assert contract.canonical_json(
+            sorted(state.records(name), key=lambda r: r["record_id"])
+        ) == contract.canonical_json(
+            sorted(first.records(name), key=lambda r: r["record_id"])
+        )
+    rows = restarted.load_plan_operations(migration_id, [plan["plan_id"]])
+    index = restarted.load_plan_operation_index(migration_id, [plan["plan_id"]])
+    assert "plan_operations" not in reads
+    assert len(rows) == len(index) == len(plan["operations"])
+    assert {r["op_hash"] for r in index} == {
+        plan_storage.op_hash(op) for op in plan["operations"]
+    }
+    # Another session changes the inventory table: it is read again.
+    first.put(
+        "source_objects",
+        dict(first.records("source_objects")[0], record_id="added", object_key="k"),
+    )
+    store.save(first)
+    reads.clear()
+    again = restarted.load(migration_id)
+    assert "source_objects" in reads
+    assert again.get("source_objects", "added") is not None

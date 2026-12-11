@@ -754,3 +754,27 @@ def test_a_replan_for_a_decision_reuses_reads_and_a_new_plan_reads_again():
     assert len(reads) == planned
     session.plan()
     assert len(reads) == 2 * planned
+
+
+def test_reopening_saves_once_when_the_preflight_is_unchanged():
+    """Opening the tool saved twice (the connection, then the same preflight result);
+    an unchanged preflight is not recorded again (Fabric round 14)."""
+
+    store = MemoryStateStore()
+    fabric = fakes.FakeFabric()
+    session, _ = fakes.make_session(fabric=fabric, store=store)
+    session.connect()
+    session.preflight()
+    again, _ = fakes.make_session(
+        fabric=fabric,
+        store=store,
+        migration_id=session.state.migration["migration_id"],
+    )
+    saves = []
+    original = store.save
+    store.save = lambda state: saves.append(1) or original(state)
+    again.connect()
+    again.preflight()
+    assert len(saves) == 1
+    kinds = [e["kind"] for e in again.state.records("events")]
+    assert kinds.count("preflight") == 1 and kinds.count("connected") == 2

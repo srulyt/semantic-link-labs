@@ -167,6 +167,62 @@ def _read_delta(
     return table.to_pandas(filters=filters or None, columns=columns)
 
 
+def _frame_rows(frame: Any) -> List[Dict[str, Any]]:
+    """A pandas frame's rows as dicts of Python values; several times faster than
+    ``to_dict(orient="records")`` on the hundreds of thousands of source rows."""
+
+    columns = [str(c) for c in frame.columns]
+    if not len(frame):
+        return []
+    values = [frame[c].tolist() for c in frame.columns]
+    return [dict(zip(columns, row)) for row in zip(*values)]
+
+
+def _decode_records(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The records of saved rows (their ``record_json``), decoded in one parse; a row
+    that does not decode is named."""
+
+    texts = [row["record_json"] for row in rows]
+    if not texts:
+        return []
+    try:
+        if all(isinstance(t, str) for t in texts):
+            found = json.loads("[" + ",".join(texts) + "]")
+            if len(found) == len(texts) and all(isinstance(r, dict) for r in found):
+                return found
+    except ValueError:
+        pass
+    records = []
+    for row in rows:
+        try:
+            records.append(json.loads(row["record_json"]))
+        except (TypeError, ValueError) as exc:
+            raise StateCompatibilityError(
+                f"Record '{row['record_id']}' of the saved state is corrupted."
+            ) from exc
+    return records
+
+
+def _arrow_on(spark: Any) -> None:
+    """Convert between pandas and Spark through Arrow (row by row, the inventory's
+    hundreds of thousands of rows take many seconds); Spark falls back by itself."""
+
+    try:
+        conf = spark.conf
+        if str(conf.get("spark.sql.execution.arrow.pyspark.enabled", "false")) != (
+            "true"
+        ):
+            conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
+            conf.set("spark.sql.execution.arrow.pyspark.fallback.enabled", "true")
+    except Exception:
+        pass
+
+
+def _spark_to_pandas(frame: Any) -> Any:
+    _arrow_on(getattr(frame, "sparkSession", None))
+    return frame.toPandas()
+
+
 def _reader_features(table: Any) -> set:
     try:
         return set(table.protocol().reader_features or [])
@@ -978,6 +1034,125 @@ def _lease_error(exc: BaseException) -> LeaseUnavailableError:
     )
 
 
+# The inventory tables: large, and changed only by a new inventory.
+DISK_CACHED = ("source_objects", "relationships")
+_DISK_CACHE_MAGIC = b"p2f-state-cache-2\n"
+# Above this many bytes in the folder nothing more is kept (each file is replaced, or
+# gone with the session).
+_DISK_CACHE_BUDGET = 1_500_000_000
+
+
+def _disk_cache_folder() -> str:
+    import tempfile
+
+    return os.path.join(tempfile.gettempdir(), "sll-purview-to-fabric")
+
+
+def clear_disk_cache() -> None:
+    """Forget every kept read (after the saved rows were rewritten)."""
+
+    import shutil
+
+    shutil.rmtree(_disk_cache_folder(), ignore_errors=True)
+
+
+class _DiskCache:
+    """Decoded records kept on the notebook's local disk, so the next kernel of the
+    same session (a ``%pip install`` restarts it) neither reads nor decodes them again:
+    an inventory table per Delta version, and the rows of each plan revision (never
+    changed once written). Files are private to the user (0600 in a 0700 folder of the
+    temp directory) and gone with the session; any problem reading one reads the
+    lakehouse instead."""
+
+    def __init__(self, *scope: str) -> None:
+        import hashlib
+
+        self.folder = _disk_cache_folder()
+        self.key = hashlib.sha256("|".join(scope).encode()).hexdigest()[:32]
+
+    def _file(self, tag: Any) -> str:
+        return os.path.join(self.folder, f"{self.key}.{tag}.pickle")
+
+    def get(self, tag: Any) -> Any:
+        import pickle
+
+        if tag is None:
+            return None
+        name = self._file(tag)
+        try:
+            with open(name, "rb") as handle:
+                if handle.read(len(_DISK_CACHE_MAGIC)) != _DISK_CACHE_MAGIC:
+                    return None
+                found = pickle.load(handle)
+            if isinstance(found, tuple) and len(found) == 2:
+                if found[0] == f"{self.key}|{tag}":
+                    return found[1]
+        except FileNotFoundError:
+            return None
+        except Exception:
+            try:
+                os.remove(name)
+            except OSError:
+                pass
+        return None
+
+    def _blob(self, tag: Any, value: Any) -> Optional[bytes]:
+        import pickle
+
+        try:
+            return pickle.dumps(
+                (f"{self.key}|{tag}", value), protocol=pickle.HIGHEST_PROTOCOL
+            )
+        except Exception:
+            return None
+
+    def put(self, tag: Any, value: Any, replace: bool = False) -> None:
+        """Keep ``value`` (serialized now, written in the background); ``replace``
+        removes the other tags of this scope (older versions)."""
+
+        blob = self._blob(tag, value)
+        if blob is not None:
+            threading.Thread(
+                target=self._write,
+                args=(tag, blob, replace),
+                daemon=True,
+                name="p2f-cache",
+            ).start()
+
+    def put_now(self, tag: Any, value: Any, replace: bool = False) -> None:
+        blob = self._blob(tag, value)
+        if blob is not None:
+            self._write(tag, blob, replace)
+
+    def _write(self, tag: Any, blob: bytes, replace: bool) -> None:
+        try:
+            os.makedirs(self.folder, mode=0o700, exist_ok=True)
+            used = sum(
+                os.path.getsize(os.path.join(self.folder, n))
+                for n in os.listdir(self.folder)
+            )
+            if used + len(blob) > _DISK_CACHE_BUDGET:
+                return
+            name = self._file(tag)
+            temp = f"{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(handle, "wb") as out:
+                out.write(_DISK_CACHE_MAGIC)
+                out.write(blob)
+            os.replace(temp, name)
+            if replace:
+                for other in os.listdir(self.folder):
+                    if other.startswith(f"{self.key}.") and other != os.path.basename(
+                        name
+                    ):
+                        try:
+                            os.remove(os.path.join(self.folder, other))
+                        except OSError:
+                            pass
+        except Exception:
+            pass
+
+
 class LakehouseStateStore(StateStore):
     """Stores migration state as append-only Delta tables in a lakehouse.
 
@@ -1019,6 +1194,10 @@ class LakehouseStateStore(StateStore):
         # Outside Fabric the tables are read and written through OneLake with
         # deltalake and this storage token (``https://storage.azure.com``).
         self.onelake_token = onelake_token
+
+    # The inventory tables' decoded records are kept on local disk per version (see
+    # _DiskCache); False reads them from the lakehouse every time.
+    disk_cache = True
 
     # Reads are cached per table version: a table no session wrote since this store
     # last read it is not read again (each Spark read costs about a second).
@@ -1243,7 +1422,7 @@ class LakehouseStateStore(StateStore):
             self._delta_writer()
             with self._opened_delta(path) as table:
                 frame = _read_delta(path, None, filters, columns, table=table)
-            return frame.to_dict(orient="records")
+            return _frame_rows(frame)
         from pyspark.sql.functions import col
         from sempy_labs._helper_functions import _create_spark_session
 
@@ -1254,7 +1433,7 @@ class LakehouseStateStore(StateStore):
             )
         if columns:
             frame = frame.select(*columns)
-        return frame.toPandas().to_dict(orient="records")
+        return _frame_rows(_spark_to_pandas(frame))
 
     def _read_latest_records(self, collection: str, migration_id: str) -> tuple:
         """``(records, contract version)`` reading the record JSON of each record's
@@ -1313,9 +1492,58 @@ class LakehouseStateStore(StateStore):
         versions = tuple(self._version(self._path(n)) for n in REVIEW_TABLES)
         return None if None in versions else versions
 
+    def _kept_plan_rows(self, migration_id: str, plan_ids) -> tuple:
+        """``({plan_id: records}, missing plan IDs)`` from the disk cache."""
+
+        kept: Dict[str, List[Dict[str, Any]]] = {}
+        missing = []
+        for plan_id in plan_ids:
+            found = (
+                _DiskCache(self._path("plan_operations"), migration_id, plan_id).get(
+                    "rows"
+                )
+                if self.disk_cache
+                else None
+            )
+            if isinstance(found, list):
+                kept[plan_id] = found
+            else:
+                missing.append(plan_id)
+        return kept, missing
+
+    def _keep_plan_rows(self, migration_id: str, records) -> None:
+        """Keep the complete rows of plan revisions (never changed once written)."""
+
+        if not self.disk_cache:
+            return
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for record in records:
+            grouped.setdefault(record["plan_id"], []).append(record)
+        for plan_id, rows in grouped.items():
+            _DiskCache(self._path("plan_operations"), migration_id, plan_id).put(
+                "rows", rows
+            )
+
     def load_plan_operation_index(self, migration_id, plan_ids):
         if not plan_ids:
             return []
+        kept, missing = self._kept_plan_rows(migration_id, plan_ids)
+        if not missing:
+            # The index of rows kept whole: no read at all.
+            return [
+                {
+                    "record_id": r["record_id"],
+                    "revision": int(r.get("revision", 1)),
+                    "saved_at": "",
+                    **{
+                        k: v
+                        for k, v in _plan_operation_columns(r).items()
+                        if k in ("plan_id", "op_id", "position", "op_hash")
+                    },
+                }
+                for rows in kept.values()
+                for r in rows
+            ]
         rows = self._read_table(
             "plan_operations",
             [("migration_id", "=", migration_id), ("plan_id", "in", list(plan_ids))],
@@ -1339,13 +1567,26 @@ class LakehouseStateStore(StateStore):
     def load_plan_operations(self, migration_id, plan_ids, op_ids=None):
         if not plan_ids:
             return []
+        kept, missing = self._kept_plan_rows(migration_id, plan_ids)
+        wanted = None if op_ids is None else set(op_ids)
+        records = [
+            r
+            for rows in kept.values()
+            for r in rows
+            if wanted is None or r.get("op_id") in wanted
+        ]
+        if not missing:
+            return records
         filters = [
             ("migration_id", "=", migration_id),
-            ("plan_id", "in", list(plan_ids)),
+            ("plan_id", "in", list(missing)),
         ]
         if op_ids is not None:
             filters.append(("op_id", "in", list(op_ids)))
-        return self._latest(self._read_table("plan_operations", filters))
+        read = self._latest(self._read_table("plan_operations", filters))
+        if op_ids is None:
+            self._keep_plan_rows(migration_id, read)
+        return records + read
 
     def _read_rows(
         self, collection: str, migration_id: Optional[str]
@@ -1361,6 +1602,12 @@ class LakehouseStateStore(StateStore):
         cached = cache.get(key)
         if version is not None and cached and cached[0] == version:
             return list(cached[1])
+        every = cache.get(("rows", collection, None)) if migration_id else None
+        if version is not None and every and every[0] == version:
+            # Read already for every migration (finding the migration to open).
+            rows = [r for r in every[1] if r.get("migration_id") == migration_id]
+            cache[key] = (version, list(rows))
+            return rows
         rows = self._read_rows_uncached(path, migration_id)
         if version is not None:
             # Read after the version was taken: at least as new as the version says.
@@ -1387,17 +1634,17 @@ class LakehouseStateStore(StateStore):
                     ),
                     table=table,
                 )
-            return frame.to_dict(orient="records")
+            return _frame_rows(frame)
         from sempy_labs._helper_functions import _read_delta_table
 
         frame = _read_delta_table(path)
         if hasattr(frame, "toPandas"):
             if migration_id is not None:
                 frame = frame.filter(frame["migration_id"] == migration_id)
-            frame = frame.toPandas()
+            frame = _spark_to_pandas(frame)
         elif migration_id is not None:
             frame = frame[frame["migration_id"] == migration_id]
-        return frame.to_dict(orient="records")
+        return _frame_rows(frame)
 
     @staticmethod
     def _latest(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1412,15 +1659,7 @@ class LakehouseStateStore(StateStore):
                 str(current.get("saved_at") or ""),
             ):
                 latest[row["record_id"]] = row
-        records = []
-        for row in latest.values():
-            try:
-                records.append(json.loads(row["record_json"]))
-            except (TypeError, ValueError) as exc:
-                raise StateCompatibilityError(
-                    f"Record '{row['record_id']}' of the saved state is corrupted."
-                ) from exc
-        return records
+        return _decode_records(list(latest.values()))
 
     def list_migrations(self) -> List[Dict[str, Any]]:
         return self._latest(self._read_rows("migration", None))
@@ -1586,19 +1825,57 @@ class LakehouseStateStore(StateStore):
 
     def load(self, migration_id: str) -> Optional[MigrationState]:
         document: Dict[str, Any] = {"contract": CONTRACT_NAME}
+
+        def read(collection: str) -> tuple:
+            if collection == "plans":
+                return self._read_latest_records(collection, migration_id)[::-1]
+            kept = None
+            if collection in DISK_CACHED and self.disk_cache:
+                kept = _DiskCache(self._path(collection), migration_id)
+                version = self._version(self._path(collection))
+                hit = kept.get(
+                    version if version is not None and version >= 0 else None
+                )
+                if hit is not None:
+                    return hit
+            rows = self._read_rows(collection, migration_id)
+            found = max([0] + [int(r["contract_version"]) for r in rows])
+            result = (found, self._latest(rows))
+            if kept is not None and version is not None and version >= 0:
+                # Kept for the next kernel of this notebook session (a %pip install
+                # restarts it): the inventory is read and decoded once.
+                # Serialized when the tool's action ends (it takes seconds of the CPU
+                # the opening needs); nothing changes inventory records in place.
+                self._when_idle(lambda: kept.put_now(version, result, replace=True))
+            return result
+
+        # Every table is read at once: each read waits mostly on storage (in Fabric a
+        # Spark job each; read one after another, opening took 41 s). The largest
+        # (the inventory) first.
+        names = sorted(
+            (c for c in COLLECTIONS if c not in LAZY_COLLECTIONS),
+            key=lambda c: (c not in SOURCE_COLLECTIONS, c),
+        )
+        from sempy_labs.migration._purview_to_fabric._timings import paused_gc
+
+        # Decoding allocates millions of objects: the cyclic collector would scan them
+        # again and again (it doubled the decoding time).
+        with (
+            paused_gc(),
+            concurrent.futures.ThreadPoolExecutor(
+                min(8, len(names)), thread_name_prefix="p2f-load"
+            ) as pool,
+        ):
+            futures = {c: pool.submit(read, c) for c in names}
+            results = {c: f.result() for c, f in futures.items()}
         version = 0
         for collection in COLLECTIONS:
             if collection in LAZY_COLLECTIONS:
                 document[collection] = []  # read in pieces (load_plan_operations)
                 continue
-            if collection == "plans":
-                records, found = self._read_latest_records(collection, migration_id)
-                version = max(version, found)
-                document[collection] = records
-                continue
-            rows = self._read_rows(collection, migration_id)
-            version = max([version] + [int(r["contract_version"]) for r in rows])
-            document[collection] = self._latest(rows)
+            found, records = results[collection]
+            version = max(version, found)
+            document[collection] = records
         if not document["migration"]:
             return None
         document["contract_version"] = version or CONTRACT_VERSION
@@ -1655,6 +1932,7 @@ class LakehouseStateStore(StateStore):
             ]
         )
         spark = _create_spark_session()
+        _arrow_on(spark)
         writer = (
             spark.createDataFrame(frame, schema).write.mode("append").format("delta")
         )
@@ -1723,9 +2001,34 @@ class LakehouseStateStore(StateStore):
             with self._cache_lock:
                 self._holds -= 1
                 self._held_until = time.monotonic()
-                waiting = self._holds == 0 and bool(getattr(self, "_deferred", None))
+                waiting = self._holds == 0 and bool(
+                    getattr(self, "_deferred", None)
+                    or getattr(self, "_idle_jobs", None)
+                )
             if waiting:
                 self._maintain_when_idle()
+
+    def _when_idle(self, job: Callable[[], None]) -> None:
+        """Run ``job`` in the background once the tool has been idle (as deferred
+        maintenance); at once when the tool holds nothing (outside the widget)."""
+
+        self._cache()
+        with self._cache_lock:
+            if getattr(self, "_holds", 0) > 0:
+                self.__dict__.setdefault("_idle_jobs", []).append(job)
+                return
+        self._run_jobs([job])
+
+    @staticmethod
+    def _run_jobs(jobs: List[Callable[[], None]]) -> None:
+        def run():
+            for job in jobs:
+                try:
+                    job()
+                except Exception:
+                    pass
+
+        threading.Thread(target=run, daemon=True, name="p2f-cache").start()
 
     def _maintain_when_idle(self) -> None:
         """Run the deferred maintenance once the tool has been idle for
@@ -1748,6 +2051,9 @@ class LakehouseStateStore(StateStore):
                 return
             due = list(getattr(self, "_deferred", {}).items())
             self._deferred = {}
+            jobs, self._idle_jobs = getattr(self, "_idle_jobs", []), []
+        if jobs:
+            self._run_jobs(jobs)
         for path, spark in due:
             self._maintain_in_background(spark, path)
 
@@ -1905,6 +2211,8 @@ class LakehouseStateStore(StateStore):
         Delta versions keep the old rows until the table is vacuumed; this never
         vacuums."""
 
+        if apply:
+            clear_disk_cache()  # rows kept on disk would hold the old values
         counts: Dict[str, int] = {}
         for name in COLLECTIONS:
             if name in SOURCE_COLLECTIONS:
@@ -2039,6 +2347,10 @@ class LakehouseStateStore(StateStore):
                     failed = next((e for e in errors if e is not None), None)
                     if failed is not None:
                         raise failed
+        if pending.get("plan_operations"):
+            # A revision's rows are written whole and never change: kept for the next
+            # kernel, which then opens the plan without reading them.
+            self._keep_plan_rows(migration["migration_id"], pending["plan_operations"])
         state.mark_saved()
 
     def write_read_model(self, name, migration_id, rows, schema):
