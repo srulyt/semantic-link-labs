@@ -1,6 +1,8 @@
 # flake8: noqa: E501
 """Interactive Purview to Fabric migration tool (anywidget)."""
 
+from sempy_labs.migration._purview_to_fabric import _timings as timings
+from sempy_labs.migration._purview_to_fabric._timings import timed as _timed
 import contextlib
 import json
 import re
@@ -1152,7 +1154,7 @@ function render({ model, el }) {
             `<button class="slls-p2f-btn" data-explore-path="" ${plan().plan_id ? "" : "disabled"}>${I.refresh}<span>Refresh</span></button>`);
     }
     // ---------------------------------------------------------------- Decide: work queues, groups, bulk changes, details
-    const QUEUES = [["needs", "Needs decision"], ["suggestions", "Agent suggestions"], ["matching", "Asset matching"], ["ready", "Ready to approve"], ["blocked", "Blocked / attention"], ["drifted", "Changed in Fabric"], ["done", "Done"], ["hidden", "Hidden"]];
+    const QUEUES = [["needs", "Needs decision"], ["suggestions", "Agent suggestions"], ["matching", "Asset matching"], ["ready", "Ready to approve"], ["blocked", "Blocked / attention"], ["drifted", "Changed in Fabric"], ["done", "Done"], ["hidden", "Deferred & hidden"]];
     const FACET_LABEL = { kind: "Type", source: "Source", disposition: "Disposition", status: "Status", workspace: "Workspace", assignee: "Assignee", wave: "Wave", priority: "Priority", decided_by: "Decided by" };
     const REVIEW_LABEL = { deferred: "Deferred", excluded: "Excluded", acknowledged: "Acknowledged" };
     const decideView = () => model.get("decide") || {};
@@ -1165,7 +1167,7 @@ function render({ model, el }) {
         const views = (decideView().views || []).map((v) => `<div class="slls-p2f-row"><button class="slls-p2f-queue" style="flex:1" data-view-open="${esc(v.id)}" title="Saved by ${esc(v.by)}">${esc(v.name)}</button><button class="slls-p2f-caret" data-view-delete="${esc(v.id)}" aria-label="Delete the view ${esc(v.name)}" title="Delete">×</button></div>`).join("");
         const whereT = (destView().totals || {});
         const whereBtn = whereT.groups ? `<button class="slls-p2f-queue ${s.where ? "active" : ""}" data-where-open data-testid="queue-where">Where it goes<span class="n">${esc(num(whereT.unassigned + whereT.incomplete))}</span></button>` : "";
-        return `<div class="slls-p2f-rail" role="group" aria-label="Work queues">${QUEUES.map(([k, t]) => `<button class="slls-p2f-queue ${q === k && !s.where ? "active" : ""}" data-queue="${k}">${esc(t)}<span class="n">${esc(num(qs[k]))}</span></button>`).join("")}${whereBtn}
+        return `<div class="slls-p2f-rail" role="group" aria-label="Work queues">${QUEUES.map(([k, t]) => `<button class="slls-p2f-queue ${q === k && !s.where ? "active" : ""}" data-queue="${k}"${k === "hidden" ? ' title="Deferred, excluded, or nothing to change. The policy strip counts deferred and hidden apart."' : ""}>${esc(t)}<span class="n">${esc(num(qs[k]))}</span></button>`).join("")}${whereBtn}
             <div class="slls-p2f-railhead">Saved views</div>${views || '<div class="slls-p2f-muted" style="padding:0 10px">None yet.</div>'}
             <div class="slls-p2f-row" style="padding:4px 0"><input class="slls-p2f-input" data-view-name placeholder="Name this view" aria-label="View name" value="${esc(s.viewName || "")}"><button class="slls-p2f-btn" data-view-save ${busyAttr()}>Save</button></div></div>`;
     }
@@ -1203,7 +1205,7 @@ function render({ model, el }) {
         // A requested scope shows at once; the notebook's answer replaces it.
         p = Object.assign({}, p, s.pendingScope || {});
         const chip = (key, text) => `<button class="slls-p2f-chip on" data-clear-scope="${key}" data-testid="scope-chip" ${s.pendingScope ? "data-pending" : ""} title="Remove this filter" aria-label="Remove the filter ${esc(text)}">${esc(text)} \u00d7</button>`;
-        return (p.sub || p.sub_label ? chip("sub", p.sub_label || "This account or workspace") : "") + (p.reason ? chip("reason", `Blocker: ${p.reason_label || p.reason}`) : "") + (p.rule ? chip("rule", `Covered by rule: ${p.rule}`) : "");
+        return (p.sub || p.sub_label ? chip("sub", p.sub_label || "This account or workspace") : "") + (p.reason ? chip("reason", `Blocker: ${p.reason_label || p.reason}`) : "") + (p.rule ? chip("rule", `Covered by rule: ${p.rule}`) : "") + (p.out ? chip("out", `${p.out === "hidden" ? "Hidden" : "Deferred"}: ${p.out_label || "all"}`) : "");
     }
     function selectionCount() {
         if (s.allSel) return s.allSel.all.count;
@@ -1527,7 +1529,7 @@ function render({ model, el }) {
     function polOutReasons(c) {
         const open = s.polOpen;
         if (!open || !(c[`${open}_reasons`] || []).length) return "";
-        const list = c[`${open}_reasons`].map((r) => `<li class="pol-reason" data-testid="policy-out-reason"><span class="pol-rtext">${esc(r.text)}${r.rule ? ` <span class="slls-p2f-muted">(rule)</span>` : ""}</span><span class="num">${esc(num(r.ops))} operation${r.ops === 1 ? "" : "s"}</span><span></span><span>${r.rule ? `<button class="slls-p2f-link" data-pol-byrule="${esc(r.rule)}">By rule</button>` : ""}${open === "hidden" ? ` <button class="slls-p2f-link" data-pol-hidden-list data-testid="policy-hidden-list">List them in All items</button>` : ""}</span></li>`).join("");
+        const list = c[`${open}_reasons`].map((r) => `<li class="pol-reason" data-testid="policy-out-reason"><span class="pol-rtext">${esc(r.text)}${r.rule ? ` <span class="slls-p2f-muted">(rule)</span>` : ""}</span><span class="num">${esc(num(r.ops))} operation${r.ops === 1 ? "" : "s"}</span><span></span><span>${r.rule ? `<button class="slls-p2f-link" data-pol-byrule="${esc(r.rule)}">By rule</button>` : ""} <button class="slls-p2f-link" data-pol-out-list="${esc(open)}" data-rule="${esc(r.rule || "")}" data-text="${esc(r.rule ? "" : r.text)}" data-label="${esc(r.text)}" data-testid="policy-${esc(open)}-list">List them in All items</button></span></li>`).join("");
         return `<div class="pol-reasons" data-testid="policy-out-${open}"><div class="slls-p2f-muted">${open === "deferred" ? "Deferred because:" : "Hidden because:"}</div><ul class="pol-reasons-list">${list}</ul></div>`;
     }
     function polReasons() {
@@ -1547,11 +1549,24 @@ function render({ model, el }) {
         s.dtab = "policy"; s.polTab = "rules";
         polSimulate();
     }
+    // What a draft changes, in the units shown: decisions left before and after, then
+    // the operations whose outcome or task moves and the decisions the rules record.
+    function polDraftDiff(p) {
+        const before = decLeft(p.counts || {});
+        const after = p.sim.counts && p.sim.counts.decisions != null ? p.sim.counts.decisions : before;
+        const d = p.sim.diff;
+        const left = before === after ? `decisions left stay ${num(after)}` : `decisions left ${num(before)} \u2192 ${num(after)}`;
+        const was = p.counts || {};
+        const now = p.sim.counts || {};
+        const names = [["settled", "settled"], ["approve", "to approve"], ["review", "to review"], ["guided", "guided tasks"], ["waiting", "waiting"], ["deferred", "deferred"], ["hidden", "hidden"], ["left", "operations to decide"]];
+        const moved = names.map(([k, t]) => [t, (now[k] || 0) - (was[k] || 0)]).filter(([, n]) => n).map(([t, n]) => `${t} ${n > 0 ? "+" : "\u2212"}${num(Math.abs(n))}`);
+        return ` \u00b7 draft (not saved): ${left}${moved.length ? `; ${moved.join(", ")}` : ""}${d.decisions ? `; ${num(d.decisions)} rule decision${d.decisions === 1 ? "" : "s"} change` : ""}${p.sim.new_workspaces ? `; would plan ${num(p.sim.new_workspaces)} new workspace(s)` : ""}`;
+    }
     function polStrip() {
         const c = polCounts();
         const p = pol();
         const parts = polBuckets(c);
-        const diff = s.polDirty && p.sim && p.sim.diff ? ` \u00b7 this draft changes ${num(p.sim.diff.decisions)} decision(s) and ${num(p.sim.diff.outcomes)} outcome(s)${p.sim.new_workspaces ? ` and would plan ${num(p.sim.new_workspaces)} new workspace(s)` : ""}` : "";
+        const diff = s.polDirty && p.sim && p.sim.diff ? polDraftDiff(p) : "";
         const err = s.polDirty && p.sim && p.sim.error ? `<div class="slls-p2f-note bad">${p.sim.error.map(esc).join("<br>")}</div>` : "";
         return `<div class="pol-strip" data-testid="policy-strip" role="status" aria-live="polite">${polLeftLead(c)} \u00b7 ${parts.map(polChip).join(" \u00b7 ")}${s.polSimulating ? ' \u00b7 <span class="slls-p2f-muted">simulating\u2026</span>' : ""}<span class="slls-p2f-muted">${esc(diff)}</span></div>${polOutReasons(c)}${polReasons()}${err}`;
     }
@@ -1751,7 +1766,15 @@ function render({ model, el }) {
         if ((b = t("[data-pol-reset-op]"))) { dispatch("policy_reset_op", { op_id: b.dataset.polResetOp, aspect: b.dataset.aspect || null }); return true; }
         if ((b = t("[data-pol-rule-from]"))) { s.dtab = "policy"; s.polTab = "rules"; dispatch("policy_rule_from", { id: b.dataset.polRuleFrom, label: b.dataset.label }); drawDecide(); return true; }
         if ((b = t("[data-pol-open]"))) { s.polOpen = s.polOpen === b.dataset.polOpen ? null : b.dataset.polOpen; drawDecide(); return true; }
-        if (t("[data-pol-hidden-list]")) { s.dtab = "all"; s.allMode = "ops"; s.where = false; s.pick = {}; s.allSel = null; dispatch("view", { view: "groups", policy_hidden: true }); drawDecide(); return true; }
+        const outList = t("[data-pol-out-list]");
+        if (outList) {
+            // Exactly the operations of the reason clicked: its bucket and its rule (or the
+            // plan's own reason), as the strip counts them.
+            s.dtab = "all"; s.allMode = "ops"; s.where = false; s.pick = {}; s.allSel = null;
+            dispatch("view", { view: "groups", policy_hidden: false, out: outList.dataset.polOutList, out_rule: outList.dataset.rule || "", out_text: outList.dataset.text || "", out_label: outList.dataset.label || "" });
+            drawDecide();
+            return true;
+        }
         if ((b = t("[data-pol-suggest]"))) { polApplySuggest(b.dataset.polSuggest, Number(b.dataset.polSuggestI || 0)); return true; }
         if ((b = t("[data-pol-reasons-more] > summary"))) { s.polReasonsOpen = !b.parentElement.open; return false; }
         if ((b = t("[data-pol-auto]"))) { dispatch("policy_make_automatic", { id: b.dataset.polAuto }); return true; }
@@ -2257,7 +2280,7 @@ function render({ model, el }) {
         const more = (r.accounts_total || 0) > accounts.length ? `<p class="slls-p2f-muted">The ${esc(num(accounts.length))} largest of ${esc(num(r.accounts_total))} accounts are listed.</p>` : "";
         const status = !conns.length ? `<div class="slls-p2f-muted" data-testid="wl-conn-status">${s.connLoaded === "done" ? "No connections were listed for you." : "Loading your connections\u2026"}</div>` : "";
         const sel = picked.length ? picked : [];
-        return wlMapping(r) + note + status + `<div class="slls-p2f-toolbar" data-testid="conns-tools"><label class="slls-p2f-check" style="margin:0"><input type="checkbox" data-conns-all ${allOn ? "checked" : ""}><span>All ${esc(num(accounts.length))}</span></label>${one}<button class="slls-p2f-btn" data-conns-one-apply ${sel.length && s.connsOne ? busyAttr() : "disabled"}>Use it for ${esc(num(sel.length))} selected</button><button class="slls-p2f-btn primary" data-conns-apply data-testid="conns-apply" ${(sel.length ? sel : accounts).some((a) => pickOf(a)) ? busyAttr() : "disabled"}>${G.check}<span>Apply the chosen connections (${esc(num((sel.length ? sel : accounts).filter((a) => pickOf(a)).length))})</span></button><button class="slls-p2f-btn" data-conns-defer data-testid="conns-defer" ${busyAttr()}>Defer ${sel.length ? `${esc(num(sel.length))} selected` : "all"}</button>${tasks ? `<button class="slls-p2f-btn" data-pol-suggest="connection" data-pol-suggest-i="${esc((sug.suggestions || []).indexOf(tasks))}" data-testid="conns-tasks">Make guided tasks for all</button>` : ""}</div>` +
+        return wlMapping(r) + note + status + `<div class="slls-p2f-toolbar" data-testid="conns-tools"><label class="slls-p2f-check" style="margin:0"><input type="checkbox" data-conns-all ${allOn ? "checked" : ""}><span>All ${esc(num(accounts.length))}</span></label>${one}<button class="slls-p2f-btn" data-conns-one-apply ${sel.length && s.connsOne ? busyAttr() : "disabled"}>Use it for ${esc(num(sel.length))} selected</button><button class="slls-p2f-btn primary" data-conns-apply data-testid="conns-apply" ${(sel.length ? sel : accounts).some((a) => pickOf(a)) ? busyAttr() : "disabled"}>${G.check}<span>Apply the chosen connections (${esc(num((sel.length ? sel : accounts).filter((a) => pickOf(a)).length))})</span></button><button class="slls-p2f-btn" data-conns-defer data-testid="conns-defer" ${busyAttr()}>Defer ${sel.length ? `${esc(num(sel.length))} selected` : "all"}</button>${tasks ? `<button class="slls-p2f-btn" data-pol-suggest="connection" data-pol-suggest-i="${esc((sug.suggestions || []).indexOf(tasks))}" data-testid="conns-tasks" title="Opens a draft rule in Policy; nothing changes until you save it">Draft a rule: guided tasks for all\u2026</button>` : ""}</div>` +
             table(["", "Account", "Items", "Connection"], rows, "") + more + `<div class="slls-p2f-muted">${esc(num(chosen))} of ${esc(num(accounts.length))} have a connection chosen.</div>` + whyHtml(r, r.why);
     }
     function connsPickOf(a) {
@@ -2311,7 +2334,7 @@ function render({ model, el }) {
         const eyebrow = `<div class="slls-p2f-wl-eyebrow gl-eyebrow"><span class="gl-dot t-${esc(row.tier)}"></span><span>${esc(tierName)} \u00b7 decision ${esc(num(at + 1))} of ${esc(num(w.rows_total || rows.length))}${s.wlSkip && s.wlSkip[row.id] ? " \u00b7 postponed" : ""}</span>${row.done ? '<span class="gl-pill o-later">Deferred</span>' : tierPill(row.conf)}</div>`;
         const body = row.type === "conns" ? wlConnsCard(row) : row.type === "dest" ? wlDestCard(row) : row.type === "defer" ? wlDeferCard(row) : row.type === "curate" ? wlCurateCard(row) : row.type === "template" ? wlTemplateCard(row) : row.type === "review" ? wlReviewCard(row) : wlGroupCard(row);
         const side = s.side ? (detailHtml() || `<aside class="slls-p2f-detail slls-p2f-detail-empty" aria-label="Operation details">${K.empty("inbox", "Details", "Open an item to see its details, its curation, comments and agent suggestions here.")}</aside>`) : "";
-        const norule = pol().adopted && !["template", "review"].includes(row.type) && !row.done ? `<div class="pol-norule" data-testid="wl-no-rule">No rule settles this \u00b7 <button class="slls-p2f-link" data-pol-rule-from="${esc(row.id)}" data-label="${esc(row.label || row.title || "")}">Make a rule from this</button></div>` : "";
+        const norule = pol().adopted && !["template", "review"].includes(row.type) && !row.done ? `<div class="pol-norule" data-testid="wl-no-rule">No rule settles this \u00b7 <button class="slls-p2f-link" data-pol-rule-from="${esc(row.id)}" data-label="${esc(row.label || row.title || "")}" title="Opens a draft rule in Policy; nothing changes until you save it">Draft a rule from this</button></div>` : "";
         return templateBar(w.template) + `<div class="slls-p2f-wl gl-wl ${side ? "with-side" : ""}">${wlRail(rows, at)}<div class="slls-p2f-card slls-p2f-wl-card gl-card" data-testid="wl-card">${confirm}${eyebrow}<h2>${esc(wlHeading(row))}</h2>${askBandHtml(row)}${body}${norule}${askFormHtml(row)}</div>${side}</div>${pickerHtml()}`;
     }
     // ---------------------------------------------------------------- Objects and concepts (All items, Explore)
@@ -4010,6 +4033,7 @@ def _approval_state(
     return None
 
 
+@_timed("publish.rows")
 def _operation_rows(
     operations: List[Dict[str, Any]],
     tasks: Dict[str, Dict[str, Any]],
@@ -4205,7 +4229,7 @@ QUEUE_LABELS = {
     "blocked": "Blocked / attention",
     "drifted": "Changed in Fabric",
     "done": "Done",
-    "hidden": "Hidden",
+    "hidden": "Deferred & hidden",
 }
 # Actions that record decisions and therefore re-plan every operation.
 REPLANNING = frozenset(
@@ -4223,6 +4247,24 @@ REPLANNING = frozenset(
     }
 )
 # Paging, drilling down, opening details and checking for others' suggestions.
+# Long actions that mostly wait on Purview or Fabric keep the garbage collector on
+# (minutes of requests); every other action runs with it paused (see _timings).
+_GC_KEPT_ACTIONS = frozenset(
+    {
+        "inventory",
+        "execute",
+        "execute_continue",
+        "execute_wave",
+        "undo_execute",
+        "reassess",
+        "device_sign_in",
+        "landing_readiness",
+        "readiness",
+        "continuity",
+        "assessment",
+    }
+)
+
 _LIGHT_ACTIONS = frozenset(
     {
         "view",
@@ -4573,6 +4615,12 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         return rows
 
     def _publish_view(self, name: str) -> None:
+        from sempy_labs.migration._purview_to_fabric._timings import phase
+
+        with phase(f"publish.view.{name}"):
+            self._publish_view_now(name)
+
+    def _publish_view_now(self, name: str) -> None:
         if name == "groups":
             self._publish_groups()
             return
@@ -4600,6 +4648,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         )
 
     # -- suggestions, comments and review requests ---------------------------------
+    @_timed("publish.annotate")
     def _annotate(self) -> None:
         """Refresh comments, open suggestions and review requests from the state."""
 
@@ -5674,6 +5723,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         self._changed_cache = ((latest, previous), changed)
         return changed
 
+    @_timed("publish.rules")
     def _annotate_rules(self) -> None:
         from sempy_labs.migration._purview_to_fabric import _rules as rules
 
@@ -6011,6 +6061,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         self._source_change_cache = ((before, after), result)
         return result
 
+    @_timed("publish.home")
     def _publish_home(
         self, rows: Any = None, ctx: Any = None, saved: Optional[Dict[str, Any]] = None
     ) -> None:
@@ -6358,6 +6409,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
                 ("query", "queue", "sort")
                 + queues.FACETS
                 + ("sub", "sub_label", "reason", "reason_label", "rule")
+                + ("out", "out_rule", "out_text", "out_label")
             )
         if name == "items":
             keys = ("group", "sub")
@@ -6375,10 +6427,14 @@ class MigrationController(DestinationsMixin, PolicyMixin):
             if key in data:
                 params[key] = bool(data.get(key))
                 params["offset"] = 0
-        if data.get("policy_hidden"):
-            # Hidden by policy: every queue's hidden work (AC-94.5).
+        if data.get("policy_hidden") or data.get("out"):
+            # Hidden by policy, or one reason of the strip's deferred or hidden work:
+            # every queue's hidden work (AC-94.5).
             params["show_hidden"] = True
             params["queue"] = ""
+        if "out" in data and not data.get("out"):
+            for key in ("out_rule", "out_text", "out_label"):
+                params.pop(key, None)
         params.setdefault("offset", 0)
         if "offset" in data:
             params["offset"] = int(data.get("offset") or 0)
@@ -6480,15 +6536,23 @@ class MigrationController(DestinationsMixin, PolicyMixin):
             session.progress = self._report_stage
         store = getattr(self.session, "store", None)
         hold = getattr(store, "hold_maintenance", None)
+        recorded = timings.recording(str(action))
+        rec = recorded.__enter__()
         try:
             # Background table maintenance waits until the action ends (the tool idle).
             with quiet_logs(), hold() if callable(hold) else contextlib.nullcontext():
-                with time_limit(limit, on_stop=self._note_stop):
+                with (
+                    timings.paused_gc()
+                    if action not in _GC_KEPT_ACTIONS
+                    else contextlib.nullcontext()
+                ), time_limit(limit, on_stop=self._note_stop):
                     failed = self._handle(data) is False
         except ActionTimedOut:
             failed = True
             self._stopped(limit)
         finally:
+            recorded.__exit__(None, None, None)
+            self._publish_timings(rec)
             if session is not None:
                 session.progress = None
             if (
@@ -6510,6 +6574,27 @@ class MigrationController(DestinationsMixin, PolicyMixin):
                     "action": (data or {}).get("action"),
                     "ok": not failed,
                 }
+
+    def _publish_timings(self, rec: Any) -> None:
+        """Log the action's per-phase timings (INFO) and keep the latest on the widget's
+        ``timings`` trait, so a tester can send the breakdown from Fabric. Quick light
+        actions (paging, polls) are not kept."""
+
+        try:
+            result = rec.finish()
+            if result["action"] in _LIGHT_ACTIONS and result["seconds"] < 1.0:
+                return
+            timings.log(result)
+            recent = [result] + list(
+                (getattr(self.widget, "timings", None) or {}).get("recent") or []
+            )[:19]
+            self.widget.timings = {
+                "last": result,
+                "text": timings.text(result),
+                "recent": recent,
+            }
+        except Exception:  # noqa: BLE001 - diagnostics never fail an action
+            pass
 
     def _handle(self, data: Dict[str, Any]) -> Optional[bool]:
         action = (data or {}).get("action")
@@ -7076,6 +7161,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         self._publish_home()
         self._publish_handoff()
 
+    @_timed("publish.history")
     def _publish_history(self) -> None:
         session = self.session
         if session is None or session.state is None:
@@ -7123,6 +7209,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
                 self._scope_names[scope] = None
         return self._scope_names[scope] or scope
 
+    @_timed("publish.tasks")
     def _publish_tasks(
         self, plan: Dict[str, Any], operations: List[Dict[str, Any]]
     ) -> None:
@@ -7709,6 +7796,7 @@ class MigrationController(DestinationsMixin, PolicyMixin):
         self._status("Evidence recorded with your name and the time.", "success")
 
     # -- FR-90 closeout and FR-91 assessment ----------------------------------------
+    @_timed("publish.closeout")
     def _refresh_closeout(self, plan: Optional[Dict[str, Any]] = None) -> None:
         """Recheck a generated closeout's gate, so it shows STALE as soon as the plan,
         inventory or decisions change (AC-90.4). Never fails what called it."""
@@ -7913,6 +8001,14 @@ def _widget_class():
             wl_card = traitlets.Dict(default_value={}).tag(sync=True)
             policy = traitlets.Dict(default_value={}).tag(sync=True)
             objects = traitlets.Dict(default_value={}).tag(sync=True)
+            # Support diagnostics: the per-phase timings of the latest actions.
+            timings = traitlets.Dict(default_value={}).tag(sync=True)
+
+            def send_state(self, key=None):
+                from sempy_labs.migration._purview_to_fabric._timings import phase
+
+                with phase("publish.serialize"):
+                    return super().send_state(key)
 
         _WIDGET_CLASS = type(
             "_PurviewToFabricWidget",

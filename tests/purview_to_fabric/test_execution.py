@@ -733,3 +733,24 @@ def test_tags_are_applied_with_their_source_identity_recorded():
     assert tag_task["result"]["id"] == next(
         t["id"] for t in fabric.tags if t["displayName"] == "pii"
     )
+
+
+def test_a_replan_for_a_decision_reuses_reads_and_a_new_plan_reads_again():
+    """A plan only a recorded decision caused (a policy, a mapping) reuses the last
+    plan's Fabric reads, as an incremental plan does; an explicit plan reads again."""
+
+    fabric = fakes.FakeFabric()
+    reads = _counting_reads(fabric)
+    session, _ = fakes.make_session(
+        fabric=fabric, store=MemoryStateStore(), fabric_assets=True
+    )
+    session.connect()
+    session.inventory()
+    session.plan()
+    planned = len(reads)
+    assert planned
+    session.adopt_profile("fabric-first")  # changes the mappings: a full re-plan
+    assert session.last_plan_mode == "full"
+    assert len(reads) == planned
+    session.plan()
+    assert len(reads) == 2 * planned

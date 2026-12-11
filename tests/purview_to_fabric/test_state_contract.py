@@ -295,3 +295,24 @@ def test_upgrade_keeps_the_original_recoverable_and_records_its_version(
     saved = json.loads((tmp_path / f"{migration_id}.json").read_text(encoding="utf-8"))
     assert saved["contract_version"] == contract.CONTRACT_VERSION
     assert saved["upgraded_from"] == 0
+
+
+def test_filtered_reads_follow_every_change():
+    """Filtered reads are cached per collection change: a put, an adopted record and a
+    discard are all seen."""
+
+    state, _, sid = _state()
+    objects = state.records("source_objects", snapshot_id=sid)
+    again = state.records("source_objects", snapshot_id=sid)
+    assert again == objects and again is not objects
+    again.clear()  # a caller's list is its own
+    assert len(state.records("source_objects", snapshot_id=sid)) == len(objects)
+    added = dict(objects[0], record_id="obj-new", object_key="k-new")
+    state.put("source_objects", added)
+    assert len(state.records("source_objects", snapshot_id=sid)) == len(objects) + 1
+    state.mark_saved()
+    other = dict(added, record_id="obj-other", object_key="k-other")
+    state.merge_from({"source_objects": [other]})
+    assert len(state.records("source_objects", snapshot_id=sid)) == len(objects) + 2
+    state.discard("source_objects", lambda r: r["record_id"] != "obj-other")
+    assert len(state.records("source_objects", snapshot_id=sid)) == len(objects) + 1

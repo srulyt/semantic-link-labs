@@ -7,6 +7,7 @@ so it is shared, undoable and re-planned like every other decision. Everything t
 browser receives is paged and kept well below the message budget.
 """
 
+from sempy_labs.migration._purview_to_fabric._timings import timed as _timed
 import time
 from typing import Any, Dict, List, Optional
 
@@ -372,6 +373,7 @@ class DestinationsMixin(GlanceMixin):
                 ),
             }
 
+    @_timed("publish.worklist")
     def _worklist(self) -> Dict[str, Any]:
         """The finite list of decisions left, for the Worklist view.
 
@@ -910,6 +912,7 @@ class DestinationsMixin(GlanceMixin):
             return
         self.bulk({"op": "reopen", "selection": {"op_ids": [r["op_id"] for r in rows]}})
 
+    @_timed("publish.destinations")
     def _publish_destinations(self) -> None:
         """Publish totals and one page of the destination map."""
 
@@ -1498,6 +1501,7 @@ def _not_a_decision(members: List[Dict[str, Any]], open_dest: set) -> bool:
     open Where it goes card asks). An operation a rule asks about is a decision."""
 
     from sempy_labs.migration._purview_to_fabric import _queues as queues
+    from sempy_labs.migration._purview_to_fabric._policy import open_after_tasks
 
     for row in members:
         note = row.get("policy") or {}
@@ -1507,7 +1511,11 @@ def _not_a_decision(members: List[Dict[str, Any]], open_dest: set) -> bool:
                 return False
             continue
         if note.get("task"):
-            asked = [q for q in asked if q not in note["task"]]
+            waits = "connection" in note["task"] and "connection" in asked
+            asked = open_after_tasks(asked, note)
+            if waits and row.get("destination_group") not in open_dest:
+                # Its landing waits for the connection task; Where it goes asks nothing.
+                asked = [q for q in asked if q != "destination"]
         if any(
             q != "destination" or row.get("destination_group") not in open_dest
             for q in asked

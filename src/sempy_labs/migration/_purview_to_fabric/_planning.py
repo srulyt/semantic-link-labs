@@ -11,6 +11,7 @@ source values, destination, before/after, dependencies and attestations), so a
 change to any of them invalidates the approval of that operation only (FR-12).
 """
 
+from sempy_labs.migration._purview_to_fabric._timings import timed as _timed
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -528,6 +529,7 @@ class Planner:
         return [to_key for _, to_key in sorted(found)]
 
     # -- build ------------------------------------------------------------------
+    @_timed("plan.build")
     def build_definitions(self) -> None:
         """The planning steps before landing: domains and their settings, workspace
         domains, descriptions, tags and labels of matched items."""
@@ -546,6 +548,7 @@ class Planner:
         # What incremental planning may plan again without landing (_incremental.py).
         self.definition_ids = {op["op_id"] for op in self.ops}
 
+    @_timed("plan.build")
     def build(self) -> Dict[str, Any]:
         self.__dict__.pop("_tags", None)
         self.build_definitions()

@@ -2421,6 +2421,28 @@ def _left_reason(code: str, title: Optional[str] = None) -> str:
     return f"{aspect} to choose"
 
 
+def open_after_tasks(asked: List[str], note: Dict[str, Any]) -> List[str]:
+    """The questions still to decide once the guided tasks a rule made are taken out.
+    When creating the Fabric connection is a task, the operation's own other questions
+    (a backing storage path) are asked once the connection exists, since nothing lands
+    without it; where its source group lands stays a decision."""
+
+    tasks = set(note.get("task") or ())
+    if not tasks:
+        return list(asked)
+    rest = [q for q in asked if q not in tasks]
+    if "connection" in tasks and "connection" in asked:
+        rest = [q for q in rest if q == "destination"]
+    return rest
+
+
+def task_covers(asked: List[str], note: Dict[str, Any]) -> bool:
+    """Whether every open question of an operation is a guided task (Run > Guided
+    work), so it is not a decision."""
+
+    return bool(asked) and bool(note.get("task")) and not open_after_tasks(asked, note)
+
+
 def _bucket(
     op: Dict[str, Any],
     review: Optional[str],
@@ -2449,7 +2471,7 @@ def _bucket(
             return "review"
     elif resolved:
         return "approve"
-    if asked and set(asked) <= set(note.get("task") or ()):
+    if task_covers(asked, note):
         return "guided"
     if asked:
         return "left"
@@ -2457,6 +2479,35 @@ def _bucket(
     if not blockers or any(b.startswith(_PREREQUISITE) for b in blockers):
         return "waiting"
     return "blocked"
+
+
+OWN_DECISION_TEXT = "Deferred or excluded by your own decision"
+
+
+def out_bucket(op: Dict[str, Any], review: Optional[str]) -> Optional[str]:
+    """``hidden`` or ``deferred`` when an open operation is out of the plan (as the
+    strip counts it), else None. ``review`` is its review status, if any."""
+
+    if op.get("status") in _DONE:
+        return None
+    if review == "excluded" or not op.get("included", True):
+        return "hidden"
+    if review == "deferred" or op.get("status") == "deferred":
+        return "deferred"
+    return None
+
+
+def out_key(op: Dict[str, Any], note: Dict[str, Any]) -> Tuple[str, str]:
+    """``(rule, text)`` a deferred or hidden operation is listed under: the rule that
+    deferred or hid it, else the plan's own reason (or the person's decision)."""
+
+    if note.get("outcome") in ("defer", "hide") and note.get("rule"):
+        return note["rule"], str(note.get("title") or note["rule"])
+    text = next(
+        (str(b) for b in op.get("blockers") or [] if str(b).strip()),
+        OWN_DECISION_TEXT,
+    )
+    return "", text.split(":")[0].strip()[:120]
 
 
 class _Tally:
@@ -2488,14 +2539,7 @@ class _Tally:
         bucket = _bucket(op, review, note, settled, asked, resolved)
         self.counts[bucket] += 1
         if bucket in self.out:
-            if note.get("outcome") in ("defer", "hide") and note.get("rule"):
-                key = (note["rule"], note.get("title") or note["rule"])
-            else:
-                text = next(
-                    (str(b) for b in op.get("blockers") or [] if str(b).strip()),
-                    "Deferred or excluded by your own decision",
-                )
-                key = ("", text.split(":")[0].strip()[:120])
+            key = out_key(op, note)
             found = self.out[bucket]
             found[key] = found.get(key, 0) + 1
         if bucket == "hidden":
@@ -2511,7 +2555,7 @@ class _Tally:
             return
         asks = note.get("outcome") == "ask" and not note.get("exception")
         if note.get("task") and not asks:
-            asked = [q for q in asked if q not in note["task"]]
+            asked = open_after_tasks(asked, note)
         where = self._where(op)
         dest = (
             self.queues.question_unit(op, "destination", where)
@@ -2709,7 +2753,7 @@ def suggestions(reason: Dict[str, Any], policy: Optional["Policy"]) -> List[Dict
     if reason["code"] == "connection":
         found.append(
             {
-                "label": "Make guided tasks to create them",
+                "label": "Draft a rule: guided tasks to create them",
                 "rule": {
                     "id": "my-connection-tasks",
                     "title": "Ask someone to create the missing connections (a guided "
@@ -2738,7 +2782,7 @@ def suggest(reason: Dict[str, Any], policy: Optional["Policy"]) -> Optional[Dict
         if rule is None or rule.get("safety"):
             return None
         return {
-            "label": "Decide instead of asking",
+            "label": "Draft an edit: decide instead of asking",
             "edit": {rule["id"]: {"outcome": "decide"}},
         }
     drafts = {
@@ -2772,13 +2816,13 @@ def suggest(reason: Dict[str, Any], policy: Optional["Policy"]) -> Optional[Dict
         )
         if existing is not None:
             return {
-                "label": "Make guided work tasks",
+                "label": "Draft an edit: make guided work tasks",
                 "edit": {existing["id"]: {"outcome": "settle", "enabled": True}},
             }
     draft = drafts.get(code)
     if draft is None:
         return None
-    return {"label": "Make a rule from this", "rule": dict(draft, priority=0)}
+    return {"label": "Draft a rule from this", "rule": dict(draft, priority=0)}
 
 
 def diff(old: Evaluation, new: Evaluation) -> Dict[str, Any]:
@@ -2791,11 +2835,19 @@ def diff(old: Evaluation, new: Evaluation) -> Dict[str, Any]:
         if contract.canonical_json(a) != contract.canonical_json(b):
             changed_decisions += 1
     moved: Dict[str, int] = {}
+
+    def shown(entry: Dict[str, Any]) -> str:
+        # A guided task is shown as such: a rule that makes the work a task moves it
+        # out of the decisions even when its outcome stays the same.
+        if entry.get("task") and entry.get("outcome") in ("settle", "decide"):
+            return "task"
+        return entry.get("outcome") or "none"
+
     for op_id in set(old.outcomes) | set(new.outcomes):
-        a = (old.outcomes.get(op_id) or {}).get("outcome")
-        b = (new.outcomes.get(op_id) or {}).get("outcome")
+        a = shown(old.outcomes.get(op_id) or {})
+        b = shown(new.outcomes.get(op_id) or {})
         if a != b:
-            key = f"{a or 'none'}\u2192{b or 'none'}"
+            key = f"{a}\u2192{b}"
             moved[key] = moved.get(key, 0) + 1
     return {
         "decisions": changed_decisions,

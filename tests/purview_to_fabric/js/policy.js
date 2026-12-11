@@ -38,7 +38,7 @@ const live = require("./live.js");
   if (sug) {
     await click(sug);
     await wait(400); await t.settle(); await wait(50); await t.settle();
-    out($$('[data-testid="policy-rule"]').some((r) => r.dataset.rule === "my-defer-no-connection" && /mine/.test(r.textContent)) && /this draft changes/.test(strip()), "the suggested rule is a simulated draft of mine: " + strip().slice(0, 200));
+    out($$('[data-testid="policy-rule"]').some((r) => r.dataset.rule === "my-defer-no-connection" && /mine/.test(r.textContent)) && /draft \(not saved\): decisions left/.test(strip()), "the suggested rule is a simulated draft of mine: " + strip().slice(0, 200));
     await click($("[data-pol-discard]"));
   }
   out(/^Adopted Microsoft default/.test((t.traits.status || {}).message || ""), "adopting is one decision: " + ((t.traits.status || {}).message || "").slice(0, 80));
@@ -50,12 +50,12 @@ const live = require("./live.js");
   const toggle = $('[data-pol-enabled="reuse-same-named-domain"]');
   await change(toggle, false);
   out(!!t.sent.find((m) => m.action === "policy_simulate"), "an edit is simulated");
-  out(/this draft changes/.test(strip()) && !/simulating/.test(strip()), "the draft's effect is shown: " + strip().slice(0, 160));
+  out(/draft \(not saved\): decisions left/.test(strip()) && !/simulating/.test(strip()), "the draft's effect is shown: " + strip().slice(0, 160));
   out(t.sent.filter((m) => m.action === "policy_save").length === decisionsBefore, "nothing is saved while editing");
   const save = $('[data-testid="policy-save"]');
   out(!!save && !save.disabled, "Save is offered for the draft");
   await click($("[data-pol-discard]"));
-  out(!!$('[data-pol-enabled="reuse-same-named-domain"]').checked && !/this draft changes/.test(strip()), "Discard drops the draft");
+  out(!!$('[data-pol-enabled="reuse-same-named-domain"]').checked && !/draft \(not saved\): decisions left/.test(strip()), "Discard drops the draft");
   const param = $('[data-pol-param="defer-stale"]');
   await change(param, "730");
   await click($('[data-testid="policy-save"]'));
@@ -68,7 +68,14 @@ const live = require("./live.js");
   if (openDeferred) {
     await click(openDeferred);
     out($$('[data-testid="policy-out-reason"]').length >= 1, "deferred because: " + $$('[data-testid="policy-out-reason"]').map((r) => r.textContent.replace(/\s+/g, " ").trim()).join(" | ").slice(0, 160));
-    await click($('[data-testid="policy-open-deferred"]'));
+    // Listing one reason lists exactly its operations (Fabric round 13b).
+    const reasonRow = $('[data-testid="policy-out-reason"]');
+    const expected = Number((reasonRow.querySelector(".num") || {}).textContent.replace(/\D/g, ""));
+    await click(reasonRow.querySelector('[data-testid="policy-deferred-list"]'));
+    await wait(300); await t.settle();
+    const vg = t.traits.view_groups || {};
+    out(vg.params && vg.params.out === "deferred" && vg.rows_total === expected && $$('[data-testid="scope-chip"]').some((c) => /^Deferred: /.test(c.textContent)), `the reason's list holds its ${expected} operation(s) (${vg.rows_total}), with a chip`);
+    await click($('[data-dtab="policy"]'));
   }
   out(/exception\(s\)/.test((($('[data-testid="policy-exceptions-count"]') || {}).textContent) || ""), "the policy header counts exceptions");
   // Mappings and Structure are part of the policy.
@@ -92,6 +99,7 @@ const live = require("./live.js");
     await click(connsPick);
     const crow = $$('[data-testid="conns-row"]');
     out(crow.length >= 2 && !!$('[data-testid="conns-defer"]') && !!$('[data-testid="conns-tasks"]'), `the card lists ${crow.length} accounts with Defer and guided tasks`);
+    out(/^Draft a rule: /.test(($('[data-testid="conns-tasks"]') || {}).textContent || ""), "guided tasks for all is labelled as a draft rule");
     const sel = crow[0].querySelector("select");
     const opt = [...sel.options].find((o) => o.value);
     if (opt) {

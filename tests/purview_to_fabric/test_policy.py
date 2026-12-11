@@ -1322,3 +1322,158 @@ def test_a_saved_plan_whose_policy_decisions_changed_is_planned_again():
     fabric.connections.clear()
     assert ctl.session.saved_plan() is None
     assert not ctl.session.state.policy_overlay
+
+
+# -- Fabric round 13b ------------------------------------------------------------------------
+def _landing_op(op_id, *aspects, task=("connection",)):
+    return {
+        "op_id": op_id,
+        "kind": "create_shortcut",
+        "status": "needs_decision",
+        "included": True,
+        "destination_group": "g1",
+        "inputs": [{"aspect": a, "value": ""} for a in aspects],
+        "blockers": ["Choose the Fabric connection for 'acct'"],
+        "policy": {
+            "outcome": "settle",
+            "rule": "my-connection-tasks",
+            "task": list(task),
+        },
+    }
+
+
+def test_a_connection_task_holds_the_landing_s_other_questions():
+    """Making the missing connection a guided task takes the landing out of the
+    decisions even when it also needs a backing storage path (asked once the connection
+    exists); where its group lands stays a decision."""
+
+    from sempy_labs.migration._purview_to_fabric._dest_ui import _not_a_decision
+
+    path_only = _landing_op("a", "connection", "storage_path")
+    with_dest = _landing_op("b", "connection", "storage_path", "workspace")
+    counts = policy.partition([path_only, with_dest], lambda op: None)
+    assert counts["guided"] == 1 and counts["left"] == 1
+    assert [r["code"] for r in counts["reasons"]] == ["destination"]
+    assert counts["connection_tasks"] == 1
+    # The Worklist card asks nothing: Where it goes asks where an open group lands,
+    # and a group not open waits for the connection with it.
+    assert _not_a_decision([path_only], set())
+    assert _not_a_decision([with_dest], {"g1"})
+    assert _not_a_decision([with_dest], set())
+    assert not _not_a_decision([dict(with_dest, policy={})], set())
+    # Without the task, both are decisions.
+    plain = dict(path_only, policy={})
+    assert policy.partition([plain], lambda op: None)["left"] == 1
+
+
+def test_connection_tasks_lower_decisions_left_in_draft_and_after_saving():
+    """ "Draft a rule: guided tasks for all": the draft's simulation and the saved policy
+    count one decision fewer (the connections card), the same in the strip and the
+    Worklist, and the draft's operations move to guided tasks."""
+
+    ctl, widget, _ = _adopted()
+    before = widget.decide["worklist"]["left"]
+    assert widget.policy["counts"]["decisions"] == before
+    reason = next(
+        r for r in widget.policy["counts"]["reasons"] if r["code"] == "connection"
+    )
+    tasks = next(
+        s
+        for s in reason["suggestions"]
+        if (s["rule"].get("then") or {}).get("task") == "connection"
+    )
+    assert tasks["label"].startswith("Draft a rule")
+    draft = ctl.session.policy_value()
+    draft["user_rules"] = [dict(tasks["rule"], enabled=True)]
+    ctl.handle({"action": "policy_simulate", "draft": draft, "sim_seq": 1})
+    sim = widget.policy["sim"]
+    assert sim["counts"]["decisions"] == before - reason["decisions"]
+    assert sim["counts"]["guided"] > widget.policy["counts"]["guided"]
+    assert any(k.endswith("\u2192task") for k in sim["diff"]["moves"])
+    ctl.handle({"action": "policy_save", "draft": draft})
+    ctl.handle({"action": "decide_view", "tab": "worklist"})
+    after = widget.decide["worklist"]["left"]
+    assert after == before - reason["decisions"] == sim["counts"]["decisions"]
+    assert widget.policy["counts"]["decisions"] == after
+    assert not [r for r in widget.decide["worklist"]["rows"] if r["type"] == "conns"]
+
+
+def test_listing_one_deferred_or_hidden_reason_lists_exactly_its_operations():
+    """ "List them in All items" lists the operations of the reason clicked (its rule,
+    or the plan's own reason), as many as the strip says."""
+
+    ctl, widget, _ = _adopted()
+    value = ctl.session.policy_value()
+    value["user_rules"] = [
+        {
+            "id": "hide-tags",
+            "title": "Hide new tags",
+            "outcome": "hide",
+            "when": {"kind": "create_tag"},
+        }
+    ]
+    ctl.handle({"action": "policy_save", "draft": value})
+    counts = widget.policy["counts"]
+    checked = 0
+    for bucket in ("hidden", "deferred"):
+        for reason in counts[f"{bucket}_reasons"]:
+            ctl.handle(
+                {
+                    "action": "view",
+                    "view": "groups",
+                    "policy_hidden": False,
+                    "out": bucket,
+                    "out_rule": reason["rule"] or "",
+                    "out_text": "" if reason["rule"] else reason["text"],
+                    "out_label": reason["text"],
+                }
+            )
+            shown = widget.view_groups
+            assert shown["params"]["out"] == bucket
+            assert shown["rows_total"] == reason["ops"], (bucket, reason)
+            checked += 1
+    assert checked >= 2
+    ctl.handle({"action": "view", "view": "groups", "out": ""})
+    assert not widget.view_groups["params"].get("out_rule")
+
+
+def test_every_action_reports_its_phases():
+    """Support diagnostics: each action's per-phase timings are kept on the widget and
+    add up to its total; store calls are timed as phases."""
+
+    ctl, widget, _ = _adopted()
+    ctl.handle({"action": "policy_adopt", "profile": "fabric-first"})
+    last = widget.timings["last"]
+    assert last["action"] == "policy_adopt"
+    names = {p["phase"] for p in last["phases"]}
+    assert {"policy.eval", "store.write", "publish.worklist"} <= names
+    assert abs(sum(p["seconds"] for p in last["phases"]) - last["seconds"]) < 0.05
+    assert widget.timings["text"].startswith("policy_adopt ")
+    assert widget.timings["recent"][0] is last
+    from sempy_labs.migration._purview_to_fabric import _timings
+
+    assert _timings.recent()[0] is last
+    assert "policy.eval" in _timings.report(1)
+
+
+def test_actions_pause_the_garbage_collector_and_restore_it():
+    """Planning actions run with the cyclic collector paused (it scanned the whole
+    loaded state); it is on again after, and long Fabric-bound actions keep it on."""
+
+    import gc
+
+    from sempy_labs.migration._purview_to_fabric import _timings as timings
+
+    ctl, widget, _ = _adopted()
+    seen = []
+    for name in ("policy_reset", "reassess"):
+        setattr(ctl, name, lambda data, name=name: seen.append((name, gc.isenabled())))
+    ctl.handle({"action": "policy_reset"})
+    ctl.handle({"action": "reassess"})
+    assert seen == [("policy_reset", False), ("reassess", True)]
+    assert gc.isenabled()
+    with timings.paused_gc():
+        with timings.paused_gc():
+            assert not gc.isenabled()
+        assert not gc.isenabled()
+    assert gc.isenabled()

@@ -6,6 +6,7 @@ no write (AC-92.8). Nothing is recorded until Save. Rules decide; approving and
 executing stay with the person (AC-92.14).
 """
 
+from sempy_labs.migration._purview_to_fabric._timings import timed as _timed
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -49,6 +50,7 @@ class PolicyMixin:
         except Exception as exc:  # noqa: BLE001 - the Policy view shows why
             self.widget.policy = {"problem": f"{type(exc).__name__}: {exc}"}
 
+    @_timed("publish.policy")
     def _publish_policy_data(self, **extra: Any) -> None:
         session = self.session
         if session is None or session.state is None or session.state.migration is None:

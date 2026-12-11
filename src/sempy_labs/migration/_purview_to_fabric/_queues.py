@@ -17,6 +17,7 @@ Review statuses (recorded as ``review`` decisions, reversible):
 Hidden operations come back by themselves, flagged, when their source changes.
 """
 
+from sempy_labs.migration._purview_to_fabric._timings import timed as _timed
 import re
 from collections import Counter
 from typing import Any, Dict, Iterable, List, Optional
@@ -291,6 +292,7 @@ def capability_ready(review: Any) -> bool:
     )
 
 
+@_timed("publish.enrich")
 def enrich(
     rows: List[Dict[str, Any]],
     ops: Dict[str, Dict[str, Any]],
@@ -421,11 +423,33 @@ def matching(
         ):
             # Hidden by policy: hidden rows a rule deferred or hid (AC-94.5).
             ok = False
+        if ok and params.get("out") and not _in_out(row, params):
+            ok = False
         if ok and params.get("changed") and not row.get("changed"):
             ok = False
         if ok:
             result.append(row)
     return result
+
+
+def _in_out(row: Dict[str, Any], params: Dict[str, Any]) -> bool:
+    """One reason the policy strip lists for deferred or hidden work (FR-94): the
+    operations of that bucket, deferred or hidden by that rule (``out_rule``) or for
+    that plan reason (``out_text``)."""
+
+    from sempy_labs.migration._purview_to_fabric import _policy as policy
+
+    review = (row.get("review") or {}).get("status")
+    if review not in ("deferred", "excluded"):
+        review = None
+    if policy.out_bucket(row, review) != params["out"]:
+        return False
+    rule, text = policy.out_key(row, row.get("policy") or {})
+    if params.get("out_rule"):
+        return rule == params["out_rule"]
+    if params.get("out_text"):
+        return not rule and text == params["out_text"]
+    return True
 
 
 def facet_counts(

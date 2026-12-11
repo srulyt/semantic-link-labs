@@ -21,6 +21,7 @@ reads; ``tests/purview_to_fabric/test_incremental.py`` checks that for every kin
 change.
 """
 
+from sempy_labs.migration._purview_to_fabric._timings import timed as _timed
 import pickle
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -158,6 +159,7 @@ def changed_keys(cache: PlanCache, decisions: Decisions) -> Set[Tuple[str, str]]
     }
 
 
+@_timed("plan.incremental")
 def patch(
     cache: PlanCache,
     state: contract.MigrationState,

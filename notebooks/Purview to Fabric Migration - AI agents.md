@@ -507,3 +507,4 @@ s.request_review("Please review the domain suggestions.", proposal["proposal_id"
 | `ProposalError` | Read `e.reasons` and use `explain(op_id)["allowed"]`. If the plan revision changed, call `s.plan()`, re-query, and retry. |
 | The person says your suggestion shows *No longer applies* or *The plan changed since this was suggested* | The plan moved on. Withdraw (`s.withdraw(id)`) and propose again from the current plan. |
 | Read-model rows look out of date | They're snapshots. Run `s.refresh_read_models()`. The SQL endpoint can lag briefly after a write. |
+| A step in the tool takes long | Every action's per-phase timings (policy, planning, store reads and writes, publishing) are logged at INFO. To print the latest, run `from sempy_labs.migration._purview_to_fabric import _timings; _timings.report()` and send the output with the issue. |

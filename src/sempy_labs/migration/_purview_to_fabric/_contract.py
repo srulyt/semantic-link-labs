@@ -743,6 +743,10 @@ class MigrationState:
             name: {} for name in COLLECTIONS
         }
         self._dirty: Dict[str, set] = {name: set() for name in COLLECTIONS}
+        # A change counter per collection keys the cache of filtered reads (one
+        # snapshot's source objects are read by many steps of one action).
+        self._versions: Dict[str, int] = {}
+        self._filtered: Dict[Any, Any] = {}
         # Earlier revisions of updated records, per collection.
         self.superseded: Dict[str, List[Dict[str, Any]]] = {}
         if document is not None:
@@ -783,7 +787,12 @@ class MigrationState:
         record["contract_version"] = CONTRACT_VERSION
         self.collections[collection][record_id] = record
         self._dirty[collection].add(record_id)
+        self._changed(collection)
         return record
+
+    def _changed(self, collection: str) -> None:
+        versions = self.__dict__.setdefault("_versions", {})
+        versions[collection] = versions.get(collection, 0) + 1
 
     def update(self, collection: str, record_id: str, **changes: Any) -> Dict[str, Any]:
         """Save a new revision of an existing record with ``changes`` applied."""
@@ -801,11 +810,31 @@ class MigrationState:
         return self.collections[collection].get(record_id)
 
     def records(self, collection: str, **filters: Any) -> List[Dict[str, Any]]:
-        return [
+        records = self.collections[collection]
+        if not filters:
+            return list(records.values())
+        try:
+            key = (collection, tuple(sorted(filters.items())))
+            hash(key)
+        except TypeError:
+            key = None
+        version = self.__dict__.setdefault("_versions", {}).get(collection, 0)
+        cache = self.__dict__.setdefault("_filtered", {})
+        if key is not None:
+            found = cache.get(key)
+            if found is not None and found[0] == version and found[1] == len(records):
+                return list(found[2])
+        result = [
             record
-            for record in self.collections[collection].values()
+            for record in records.values()
             if all(record.get(k) == v for k, v in filters.items())
         ]
+        if key is not None:
+            if len(cache) > 64:
+                cache.clear()
+            cache[key] = (version, len(records), result)
+            return list(result)
+        return result
 
     @property
     def migration(self) -> Optional[Dict[str, Any]]:
@@ -843,6 +872,7 @@ class MigrationState:
                     current.get("revision", 1)
                 ):
                     self.collections[name][record_id] = record
+                    self._changed(name)
                     adopted += 1
         return adopted
 
@@ -922,6 +952,8 @@ class MigrationState:
         ]
         for rid in dropped:
             del records[rid]
+        if dropped:
+            self._changed(collection)
         return len(dropped)
 
 

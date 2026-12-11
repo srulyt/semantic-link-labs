@@ -5,6 +5,7 @@ source, a Fabric adapter and a state store - so the same engine runs inside a
 Fabric notebook and offline against fakes.
 """
 
+from sempy_labs.migration._purview_to_fabric._timings import timed as _timed
 import concurrent.futures
 import contextlib
 import json
@@ -169,7 +170,9 @@ class MigrationSession:
         Extra keyword arguments for :class:`PurviewSource`.
     fabric_read_cache : FabricReadCache, default=None
         Reuse planning reads across plans (sessions of the same identity may share
-        one). By default every plan reads Fabric again.
+        one). By default every plan reads Fabric again, except a plan only a recorded
+        decision caused (a policy, a mapping), which reuses reads up to 30 minutes old
+        as an incremental plan does.
     """
 
     def __init__(
@@ -190,7 +193,9 @@ class MigrationSession:
         self.purview_account = str(purview_account).strip()
         self.store = store
         self.fabric = fabric
-        self.read_cache = fabric_read_cache or FabricReadCache(ttl_seconds=0)
+        self.read_cache = fabric_read_cache or FabricReadCache(
+            ttl_seconds=0, keep_seconds=incremental.MAX_AGE_SECONDS
+        )
         # Planning reads only; execution and undo always read Fabric directly.
         self._planning_fabric = CachedReadsFabric(fabric, self.read_cache)
         self.token_provider = purview_token_provider
@@ -273,6 +278,7 @@ class MigrationSession:
         latest = max(candidates, key=lambda m: m.get("created_at") or "")
         return self.store.load(latest["migration_id"])
 
+    @_timed("connect")
     def connect(self) -> Dict[str, Any]:
         """Establish an explicitly identified source, destination and state scope.
 
@@ -750,6 +756,7 @@ class MigrationSession:
     # ------------------------------------------------------------------
     # FR-02 Preflight
     # ------------------------------------------------------------------
+    @_timed("preflight")
     def preflight(self) -> Dict[str, Any]:
         """Report the permissions and prerequisites of each proposed operation."""
 
@@ -1128,6 +1135,7 @@ class MigrationSession:
             return state.get("snapshots", snapshot_id)
         return state.latest_snapshot()
 
+    @_timed("publish.coverage")
     def coverage(
         self,
         snapshot_id: Optional[str] = None,
@@ -1172,6 +1180,7 @@ class MigrationSession:
         coverage["snapshot_status"] = snapshot["status"]
         return coverage
 
+    @_timed("publish.report")
     def report(self, snapshot_id: Optional[str] = None) -> Dict[str, Any]:
         """A readable report of progress, gaps and recovery actions (FR-35)."""
 
@@ -1191,6 +1200,7 @@ class MigrationSession:
     def _actor_decisions(self) -> Decisions:
         return Decisions(self._require_connected())
 
+    @_timed("plan.matches")
     def matches(self) -> List[Dict[str, Any]]:
         """Match the latest snapshot's assets to Fabric items (stable identities only)."""
 
@@ -1433,6 +1443,7 @@ class MigrationSession:
         self._saved_ops = (plan["plan_id"], operations)
         return operations
 
+    @_timed("plan.load_saved")
     def saved_plan(self, hold: bool = False) -> Optional[Dict[str, Any]]:
         """The latest saved plan, read back without planning, when it still describes
         the current inventory and no decision or task changed since; else None.
@@ -1616,6 +1627,7 @@ class MigrationSession:
         except Exception:
             pass
 
+    @_timed("plan.save")
     def _save_plan(
         self,
         state: contract.MigrationState,
@@ -1640,6 +1652,7 @@ class MigrationSession:
         }
         return saved
 
+    @_timed("plan.full")
     def plan(self, progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
         """Build the current plan; a changed plan is saved as a new revision.
 
@@ -1682,7 +1695,8 @@ class MigrationSession:
                 state, snapshot["snapshot_id"], self._planning_fabric, matches, aliases
             )
             built = planner.build()
-        self._policy_reads = {}
+        if not self._reuse_reads or self._policy_reads is None:
+            self._policy_reads = {}
         for _ in range(3):
             # Rules decide on what this plan holds; their decisions can change what is
             # planned, so plan again until the policy's decisions are stable.
@@ -1728,8 +1742,13 @@ class MigrationSession:
 
     def _replan(self) -> Dict[str, Any]:
         """The plan after recorded decisions: patched from the last full plan when every
-        change is provably local (see _incremental.py), otherwise planned in full."""
+        change is provably local (see _incremental.py), otherwise planned in full. Either
+        way a decision changes nothing in Fabric: the last plan's reads are reused."""
 
+        with self._reusing_reads():
+            return self._replan_now()
+
+    def _replan_now(self) -> Dict[str, Any]:
         cache = getattr(self, "_plan_cache", None)
         state = self._require_connected()
         snapshot = state.latest_snapshot()
@@ -1776,6 +1795,22 @@ class MigrationSession:
             self._stage,
         )
 
+    @contextlib.contextmanager
+    def _reusing_reads(self):
+        """A re-plan a recorded decision caused: nothing in Fabric changed, so the reads
+        of the last plan (destination and the policy's facts) are reused, as an
+        incremental re-plan reuses them."""
+
+        self._reuse_reads = True
+        try:
+            with self.read_cache.reusing():
+                yield
+        finally:
+            self._reuse_reads = False
+
+    _reuse_reads = False
+
+    @_timed("plan.finish")
     def _finish_plan(
         self, state, snapshot, operations, fingerprint, deferred, matches, stage
     ) -> Dict[str, Any]:
@@ -1972,7 +2007,24 @@ class MigrationSession:
         if cache is not None and cache.valid_for(state):
             return cache.planner
         snapshot = state.latest_snapshot()
-        return Planner(state, snapshot["snapshot_id"], self._planning_fabric, [])
+        # Without a plan cache (after a restart) one planner serves every policy step
+        # until the inventory, tasks or decisions it reads change.
+        versions = getattr(state, "_versions", {}) or {}
+        key = (
+            id(state),
+            snapshot["snapshot_id"],
+            tuple(
+                versions.get(c, 0)
+                for c in ("source_objects", "relationships", "tasks", "decisions")
+            ),
+            id(getattr(state, "policy_overlay", None)),
+        )
+        kept = getattr(self, "_policy_planner_kept", None)
+        if kept is not None and kept[0] == key:
+            return kept[1]
+        planner = Planner(state, snapshot["snapshot_id"], self._planning_fabric, [])
+        self._policy_planner_kept = (key, planner)
+        return planner
 
     def _policy_index(self, state: contract.MigrationState) -> Any:
         from sempy_labs.migration._purview_to_fabric import _glance as glance
@@ -2005,6 +2057,7 @@ class MigrationSession:
                 reads[key] = default
         return reads[key]
 
+    @_timed("policy.context")
     def _policy_context(
         self,
         state: contract.MigrationState,
@@ -2158,6 +2211,7 @@ class MigrationSession:
                     counts[concept] = counts.get(concept, 0) + 1
         return {k: {"count": v} for k, v in counts.items()}
 
+    @_timed("policy.eval")
     def _evaluate_policy(
         self,
         state: contract.MigrationState,
@@ -2362,6 +2416,7 @@ class MigrationSession:
 
         return self._policy_eval
 
+    @_timed("policy.summary")
     def policy_summary(self, plan: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """What the Policy view shows (AC-94.2): the profile, its rules with their
         reach, the counts settled / to approve / deferred / hidden / left, conflicts,
@@ -2492,6 +2547,7 @@ class MigrationSession:
                 )
         return {"count": len(rows), "rows": rows[:200]}
 
+    @_timed("policy.simulate")
     def simulate_policy(
         self, value: Dict[str, Any], plan: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
@@ -2644,6 +2700,7 @@ class MigrationSession:
             ),
         }
 
+    @_timed("plan.drift")
     def _annotate_drift(self, state, operations, record=None, cached=None) -> None:
         """Applied work is re-read in Fabric on every plan; a change made outside the
         tool since is reported on the operation and kept, never rewritten (AC-31.3).
@@ -2729,6 +2786,7 @@ class MigrationSession:
 
         return self.decide_many([(subject, aspect, value)], reason=reason)
 
+    @_timed("decide")
     def decide_many(
         self,
         decisions: Iterable[Tuple[str, str, Any]],
@@ -3833,6 +3891,7 @@ class MigrationSession:
     # ------------------------------------------------------------------
     # FR-30 Resume and handoff
     # ------------------------------------------------------------------
+    @_timed("plan.permissions")
     def _annotate_permissions(self, operations: List[Dict[str, Any]]) -> None:
         """Mark what the current actor's preflight shows it cannot do (AC-30.1, AC-30.3).
 

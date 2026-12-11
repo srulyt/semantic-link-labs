@@ -263,10 +263,37 @@ def merge_collection(
     return [by_id[k] for k in sorted(by_id)]
 
 
+# Store calls are timed as phases of the widget's action (support diagnostics).
+_TIMED_CALLS = {
+    "load": "store.read",
+    "load_collections": "store.read",
+    "load_plan_operations": "store.read_plan_operations",
+    "load_plan_operation_index": "store.read_plan_operations",
+    "latest_record": "store.read",
+    "review_versions": "store.read",
+    "list_migrations": "store.read",
+    "save": "store.write",
+    "write_read_model": "store.write_read_model",
+    "claim": "store.lease",
+    "release": "store.lease",
+}
+
+
 class StateStore:
     """Interface of a migration-state store."""
 
     description = "migration state"
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        from sempy_labs.migration._purview_to_fabric._timings import timed
+
+        for name, label in _TIMED_CALLS.items():
+            fn = cls.__dict__.get(name)
+            if callable(fn) and not getattr(fn, "_p2f_timed", False):
+                wrapped = timed(label)(fn)
+                wrapped._p2f_timed = True
+                setattr(cls, name, wrapped)
 
     def claim(
         self,

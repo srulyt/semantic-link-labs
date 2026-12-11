@@ -7,6 +7,7 @@ safeguard needs (a created ID, a tag's scope, per-item label results), the
 same documented endpoint is called through ``_base_api``.
 """
 
+import contextlib
 import json
 import re
 import time
@@ -219,19 +220,37 @@ class FabricReadCache:
     ----------
     ttl_seconds : float, default=120
         How long a read is reused; 0 or less turns reuse off.
+    keep_seconds : float, default=0
+        How long reads are kept for a re-plan that only a recorded decision caused
+        (see :meth:`reusing`): nothing in Fabric changed, so the reads of the last plan
+        stand, as an incremental re-plan reuses them.
     """
 
     # Outcomes that do not change by asking again soon; others are retried.
     _CACHED_ERRORS = ("denied", "not_found", "unsupported", "invalid")
 
-    def __init__(self, ttl_seconds: float = 120.0, clock=None):
+    def __init__(
+        self, ttl_seconds: float = 120.0, clock=None, keep_seconds: float = 0.0
+    ):
         import time
 
         self.ttl_seconds = float(ttl_seconds)
+        self.keep_seconds = float(keep_seconds)
         self._clock = clock or time.monotonic
         self._entries: Dict[Any, Tuple[float, bool, Any]] = {}
+        self._reuse = 0
         self.hits = 0
         self.misses = 0
+
+    @contextlib.contextmanager
+    def reusing(self):
+        """Reuse reads up to ``keep_seconds`` old meanwhile (a re-plan for a decision)."""
+
+        self._reuse += 1
+        try:
+            yield
+        finally:
+            self._reuse -= 1
 
     def invalidate(self, ids=None) -> None:
         """Forget cached reads; with ``ids``, only tenant-wide reads and reads of those IDs."""
@@ -250,10 +269,13 @@ class FabricReadCache:
         import copy
 
         now = self._clock()
-        if self.ttl_seconds <= 0:
+        if self.ttl_seconds <= 0 and self.keep_seconds <= 0:
             return read()
+        limit = self.ttl_seconds
+        if self._reuse and self.keep_seconds > limit:
+            limit = self.keep_seconds
         entry = self._entries.get(key)
-        if entry is None or now - entry[0] > self.ttl_seconds:
+        if entry is None or limit <= 0 or now - entry[0] > limit:
             self.misses += 1
             try:
                 entry = (now, True, read())
@@ -295,6 +317,7 @@ CACHED_READS = frozenset(
         "list_databricks_catalogs",
         "get_shortcut",
         "list_shortcuts",
+        "find_groups",
     }
 )
 # The tenant's admin item list, reused briefly by tag-use scans (see _scan_tag_uses).
