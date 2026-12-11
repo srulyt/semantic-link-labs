@@ -5,6 +5,7 @@ source, a Fabric adapter and a state store - so the same engine runs inside a
 Fabric notebook and offline against fakes.
 """
 
+from sempy_labs.migration._purview_to_fabric import _timings as timings
 from sempy_labs.migration._purview_to_fabric._timings import phase
 from sempy_labs.migration._purview_to_fabric._timings import timed as _timed
 import concurrent.futures
@@ -1474,6 +1475,8 @@ class MigrationSession:
         self._saved_ops = (plan["plan_id"], operations)
         return operations
 
+    saved_plan_rejected: Optional[str] = None
+
     @_timed("plan.load_saved")
     def saved_plan(self, hold: bool = False) -> Optional[Dict[str, Any]]:
         """The latest saved plan, read back without planning, when it still describes
@@ -1492,33 +1495,69 @@ class MigrationSession:
         state = self._require_connected()
         snapshot = state.latest_snapshot()
         latest = self.latest_plan()
-        if (
-            snapshot is None
-            or latest is None
-            or latest.get("snapshot_id") != snapshot["snapshot_id"]
-            or not plan_storage.is_stored(latest)
-        ):
+        asked = (
+            (latest or {}).get("plan_id"),
+            (snapshot or {}).get("snapshot_id"),
+            self._plan_inputs(state),
+        )
+
+        def rejected(reason: str) -> None:
+            # Why the saved plan was not used, for support (see _timings.report()).
+            # Asked again for the same revision and inputs (Home, then Decide), the
+            # answer is the same: nothing is read or evaluated again.
+            self.saved_plan_rejected = reason
+            self._saved_rejected = (asked, reason)
+            timings.note(f"plan.saved_rejected:{reason}")
             return None
+
+        before = getattr(self, "_saved_rejected", None)
+        if before is not None and before[0] == asked:
+            return rejected(before[1])
+        if snapshot is None:
+            return rejected("no_inventory")
+        if latest is None:
+            return rejected("no_saved_plan")
+        if latest.get("snapshot_id") != snapshot["snapshot_id"]:
+            return rejected("new_inventory")
+        if not plan_storage.is_stored(latest):
+            return rejected("not_stored")
+        held = self._held_plan
+        if (
+            held is not None
+            and held[0].get("plan_id") == latest["plan_id"]
+            and held[1] == self._plan_inputs(state)
+            and held[2] == snapshot["snapshot_id"]
+        ):
+            # Already read and held by this session (Home read it): not read again.
+            self.saved_plan_rejected = None
+            return held[0]
         restore = (
             latest.get("inputs") != self._plan_inputs(state)
             and not getattr(state, "policy_overlay", None)
             and self.policy_value() is not None
         )
         if latest.get("inputs") != self._plan_inputs(state) and not restore:
-            return None  # planned from other decisions or task outcomes
+            # planned from other decisions or task outcomes
+            return rejected("decisions_or_tasks_changed")
         try:
             operations = self.saved_operations(plan=latest)
         except plan_storage.PlanStorageError:
-            return None
+            return rejected("rows_unreadable")
         if restore:
             try:
                 self._restore_policy(state, operations)
             except Exception:  # noqa: BLE001 - unreadable Fabric: plan as usual
                 self._clear_policy_overlay(state)
-                return None
+                return rejected("policy_facts_unreadable")
             if latest.get("inputs") != self._plan_inputs(state):
-                self._clear_policy_overlay(state)
-                return None  # Fabric (or the policy) changed since it was planned
+                # Fabric (or the policy) changed since it was planned. The rules'
+                # decisions over the saved plan are kept: the plan built next starts
+                # from them (built once, not built again for them), and from the saved
+                # rows as the revision it is written against (not read again).
+                self._keep_saved_index(latest, operations)
+                asked = asked[:2] + (self._plan_inputs(state),)
+                return rejected("policy_decides_differently")
+        self.saved_plan_rejected = None
         if self._policy_eval is not None:
             policy_rules.annotate(
                 operations,
@@ -1543,13 +1582,47 @@ class MigrationSession:
             )
         return plan
 
+    def _keep_saved_index(
+        self, plan: Dict[str, Any], operations: List[Dict[str, Any]]
+    ) -> None:
+        """The order and hashes of a saved revision just read (its rows were checked
+        against their hashes), so the next revision is written against it without
+        reading its index again."""
+
+        try:
+            chain = [h["plan_id"] for h in self._chain(plan)]
+            self._plan_indexes[plan.get("kind", "migration")] = plan_storage.PlanIndex(
+                plan,
+                chain,
+                [op["op_id"] for op in operations],
+                {op["op_id"]: plan_storage.op_hash(op) for op in operations},
+            )
+        except Exception:  # noqa: BLE001 - read as usual
+            pass
+
+    def plan_from_saved(
+        self, progress: Optional[Callable[[str], None]] = None
+    ) -> Dict[str, Any]:
+        """The saved plan when it is current, else a plan built from the reads made
+        while checking it (moments ago: Fabric did not change) and from the policy's
+        decisions over it."""
+
+        plan = self.saved_plan(hold=True)
+        if plan is not None:
+            return plan
+        with self._reusing_reads():
+            return self.plan(progress=progress)
+
     def _restore_policy(
         self, state: contract.MigrationState, operations: List[Dict[str, Any]]
     ) -> None:
-        """The policy's derived decisions over saved operations, in memory only."""
+        """The policy's derived decisions over saved operations, in memory only. The
+        Fabric reads it needs are kept for the session's next plan (a connection
+        starts without any)."""
 
         planner = self._policy_planner(state)
-        self._policy_reads = {}
+        if self._policy_reads is None:
+            self._policy_reads = {}
         evaluation = self._evaluate_policy(state, planner, operations)
         overlay = evaluation.overlay if evaluation is not None else {}
         self._policy_eval = evaluation
@@ -2245,8 +2318,18 @@ class MigrationSession:
                 "has_term": merged.get("term"),
             }
 
+        snapshot = state.latest_snapshot() or {}
         ctx = policy_rules.FactContext(
-            planner, labels, curation_of if index is not None else None, recs
+            planner,
+            labels,
+            curation_of if index is not None else None,
+            recs,
+            # Ages are as of the inventory, not the clock: the same inventory always
+            # gives the same decisions (an asset crossing a threshold while the plan was
+            # shown changed a deferral, and kept a restart from using the saved plan).
+            now=policy_rules.epoch_of(
+                snapshot.get("completed_at") or snapshot.get("started_at")
+            ),
         )
         if dest is not None:
             ctx.directory = dest._dest_directory()

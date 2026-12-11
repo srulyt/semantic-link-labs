@@ -550,13 +550,23 @@ def _cached_store(tmp_path, monkeypatch):
 
     pytest.importorskip("deltalake")
     monkeypatch.setattr(_state, "_disk_cache_folder", lambda: str(tmp_path / "kept"))
+    # Kept once the tool is idle: here at once.
+    monkeypatch.setattr(_state, "MAINTENANCE_IDLE_SECONDS", 0.0)
+    stores = []
 
     def settle():
+        for store in stores:
+            store._maintain_when_idle()
         for thread in threading.enumerate():
             if thread.name == "p2f-cache":
                 thread.join()
 
-    return _LocalLakehouse(str(tmp_path / "lh")), settle
+    def make():
+        store = _LocalLakehouse(str(tmp_path / "lh"))
+        stores.append(store)
+        return store
+
+    return make, settle
 
 
 def test_a_restarted_kernel_opens_the_inventory_and_plan_without_reading_them(
@@ -566,17 +576,18 @@ def test_a_restarted_kernel_opens_the_inventory_and_plan_without_reading_them(
     next kernel of the session reads neither (Fabric round 14: opening took 41 s of
     reads); a table another session changed is read again."""
 
-    store, settle = _cached_store(tmp_path, monkeypatch)
+    make, settle = _cached_store(tmp_path, monkeypatch)
+    store = make()
     session = _session(store)
     plan = session.plan()
     migration_id = session.state.migration["migration_id"]
-    reopened = _LocalLakehouse(str(tmp_path / "lh"))
+    reopened = make()
     first = reopened.load(migration_id)  # reads and keeps the inventory
     settle()
     reads = []
     restarted = _LocalLakehouse(str(tmp_path / "lh"))
     original = restarted._read_rows
-    restarted._read_rows = lambda c, m: reads.append(c) or original(c, m)
+    restarted._read_rows = lambda c, m, **k: reads.append(c) or original(c, m, **k)
     original_table = restarted._read_table
     restarted._read_table = lambda c, *a, **k: reads.append(c) or original_table(
         c, *a, **k

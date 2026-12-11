@@ -7486,7 +7486,16 @@ class MigrationController(DestinationsMixin, PolicyMixin):
                 session.state.merge_from(saved)
         except Exception:
             pass
-        self._publish_plan()
+        if data.get("saved"):
+            # The saved plan is not current (see saved_plan_rejected): built from the
+            # Fabric reads and policy decisions its check just made.
+
+            def stage(text: str) -> None:
+                self._status(f"Building the plan: {text}\u2026 Nothing is changed.")
+
+            self._publish_plan(session.plan_from_saved(progress=stage))
+        else:
+            self._publish_plan()
         stats = self.widget.plan.get("stats") or {}
         self._status(
             f"Plan revision {self.widget.plan.get('revision')}: {stats.get('total', 0):,} "

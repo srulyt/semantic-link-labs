@@ -38,6 +38,17 @@ class Recording:
         self.calls: Dict[str, int] = {}
         self._stack: List[List[Any]] = []
         self.total: Optional[float] = None
+        # Work of other threads (parallel reads): reported, not part of the total.
+        self.details: Dict[str, List[float]] = {}
+        self._lock = threading.Lock()
+
+    def detail(self, name: str, seconds: float = 0.0) -> None:
+        """Record work done in another thread (or an event, with 0 seconds)."""
+
+        with self._lock:
+            found = self.details.setdefault(name, [0.0, 0])
+            found[0] += seconds
+            found[1] += 1
 
     def enter(self, name: str) -> None:
         self._stack.append([name, time.perf_counter(), 0.0])
@@ -61,7 +72,16 @@ class Recording:
                 {"phase": k, "seconds": round(v, 3), "calls": self.calls[k]}
                 for k, v in phases
             ]
-            + [{"phase": "other", "seconds": round(max(0.0, self.total - spent), 3)}],
+            + [{"phase": "other", "seconds": round(max(0.0, self.total - spent), 3)}]
+            + [
+                {
+                    "phase": k,
+                    "seconds": round(v[0], 3),
+                    "calls": v[1],
+                    "parallel": True,
+                }
+                for k, v in sorted(self.details.items(), key=lambda kv: -kv[1][0])
+            ],
         }
 
 
@@ -95,6 +115,16 @@ def phase(name: str) -> Iterator[None]:
         rec.leave()
 
 
+def note(name: str) -> None:
+    """Record that something happened (a zero-time phase, counted), for example why
+    a saved plan was not used: ``plan.saved_rejected:<reason>``."""
+
+    rec = current()
+    if rec is not None:
+        rec.phases[name] = rec.phases.get(name, 0.0)
+        rec.calls[name] = rec.calls.get(name, 0) + 1
+
+
 def timed(name: str) -> Callable[[Callable], Callable]:
     """Decorate a function so its calls are counted under ``name``."""
 
@@ -116,8 +146,14 @@ def text(result: Dict[str, Any], limit: int = 12) -> str:
 
     parts = [
         f"{p['phase']} {p['seconds']:.2f} s"
+        + (" (parallel)" if p.get("parallel") else "")
         for p in result["phases"][:limit]
-        if p["seconds"] >= 0.01
+        if p["seconds"] >= 0.01 or ":" in p["phase"]
+    ]
+    parts += [
+        f"{p['phase']} {p['seconds']:.2f} s (parallel)"
+        for p in result["phases"][limit:]
+        if p.get("parallel") and (p["seconds"] >= 0.01 or ":" in p["phase"])
     ]
     return f"{result['action']} {result['seconds']:.1f} s: " + ", ".join(parts)
 
@@ -141,8 +177,9 @@ def report(count: int = 10) -> str:
         lines.append(f"{result['action']}: {result['seconds']:.2f} s")
         lines.extend(
             f"    {p['phase']:<32} {p['seconds']:8.3f} s  x{p.get('calls', '')}"
+            + ("  (parallel)" if p.get("parallel") else "")
             for p in result["phases"]
-            if p["seconds"] >= 0.005
+            if p["seconds"] >= 0.005 or ":" in p["phase"]
         )
     found = "\n".join(lines) or "No action was timed yet."
     print(found)

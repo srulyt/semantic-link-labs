@@ -1036,7 +1036,10 @@ def _lease_error(exc: BaseException) -> LeaseUnavailableError:
 
 # The inventory tables: large, and changed only by a new inventory.
 DISK_CACHED = ("source_objects", "relationships")
-_DISK_CACHE_MAGIC = b"p2f-state-cache-2\n"
+_DISK_CACHE_MAGIC = b"p2f-state-cache-3\n"
+# Records per pickled chunk: the interpreter lock is released between chunks, so the
+# tool stays responsive while a large table is written or read.
+_DISK_CACHE_CHUNK = 20_000
 # Above this many bytes in the folder nothing more is kept (each file is replaced, or
 # gone with the session).
 _DISK_CACHE_BUDGET = 1_500_000_000
@@ -1073,72 +1076,104 @@ class _DiskCache:
     def _file(self, tag: Any) -> str:
         return os.path.join(self.folder, f"{self.key}.{tag}.pickle")
 
-    def get(self, tag: Any) -> Any:
+    def get(self, tag: Any, explain: bool = False) -> Any:
+        """The value kept for ``tag`` (None when there is none); with ``explain``,
+        ``(value, why it is missing)``."""
+
         import pickle
 
+        def answer(value, why=None):
+            return (value, why) if explain else value
+
         if tag is None:
-            return None
+            return answer(None, "no_version")
         name = self._file(tag)
         try:
             with open(name, "rb") as handle:
                 if handle.read(len(_DISK_CACHE_MAGIC)) != _DISK_CACHE_MAGIC:
-                    return None
-                found = pickle.load(handle)
-            if isinstance(found, tuple) and len(found) == 2:
-                if found[0] == f"{self.key}|{tag}":
-                    return found[1]
+                    return answer(None, "other_format")
+                header = pickle.load(handle)
+                if not isinstance(header, tuple) or header[0] != f"{self.key}|{tag}":
+                    return answer(None, "other_key")
+                if header[1] == "chunks":
+                    records: List[Any] = []
+                    for _ in range(header[3]):
+                        records.extend(pickle.load(handle))
+                    return answer((header[2], records))
+                return answer(header[2])
         except FileNotFoundError:
-            return None
+            listed = os.listdir(self.folder) if os.path.isdir(self.folder) else []
+            older = any(n.startswith(f"{self.key}.") for n in listed)
+            return answer(None, "other_version" if older else "no_file")
         except Exception:
             try:
                 os.remove(name)
             except OSError:
                 pass
-        return None
+            return answer(None, "unreadable")
 
-    def _blob(self, tag: Any, value: Any) -> Optional[bytes]:
+    def put_value_now(self, tag: Any, value: Any) -> None:
+        """Keep a small ``value`` (in this thread)."""
+
         import pickle
 
-        try:
-            return pickle.dumps(
-                (f"{self.key}|{tag}", value), protocol=pickle.HIGHEST_PROTOCOL
+        self._write(
+            tag,
+            lambda out: pickle.dump(
+                (f"{self.key}|{tag}", "value", value),
+                out,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            ),
+            False,
+        )
+
+    def put_now(self, tag: Any, value: tuple, replace: bool = False) -> None:
+        """Keep ``(contract version, records)`` in chunks (large: in this thread)."""
+
+        import pickle
+
+        version, records = value
+
+        def write(out):
+            chunks = range(0, len(records), _DISK_CACHE_CHUNK)
+            pickle.dump(
+                (f"{self.key}|{tag}", "chunks", version, len(chunks)),
+                out,
+                protocol=pickle.HIGHEST_PROTOCOL,
             )
-        except Exception:
-            return None
+            for start in chunks:
+                end = start + _DISK_CACHE_CHUNK
+                pickle.dump(
+                    records[start:end],
+                    out,
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+                time.sleep(0)  # let the tool's thread run between chunks
 
-    def put(self, tag: Any, value: Any, replace: bool = False) -> None:
-        """Keep ``value`` (serialized now, written in the background); ``replace``
-        removes the other tags of this scope (older versions)."""
+        self._write(tag, write, replace)
 
-        blob = self._blob(tag, value)
-        if blob is not None:
-            threading.Thread(
-                target=self._write,
-                args=(tag, blob, replace),
-                daemon=True,
-                name="p2f-cache",
-            ).start()
-
-    def put_now(self, tag: Any, value: Any, replace: bool = False) -> None:
-        blob = self._blob(tag, value)
-        if blob is not None:
-            self._write(tag, blob, replace)
-
-    def _write(self, tag: Any, blob: bytes, replace: bool) -> None:
+    def _write(self, tag: Any, write: Callable[[Any], Any], replace: bool) -> None:
         try:
             os.makedirs(self.folder, mode=0o700, exist_ok=True)
             used = sum(
                 os.path.getsize(os.path.join(self.folder, n))
                 for n in os.listdir(self.folder)
             )
-            if used + len(blob) > _DISK_CACHE_BUDGET:
+            if used > _DISK_CACHE_BUDGET:
                 return
             name = self._file(tag)
             temp = f"{name}.{os.getpid()}.{threading.get_ident()}.tmp"
             handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(handle, "wb") as out:
-                out.write(_DISK_CACHE_MAGIC)
-                out.write(blob)
+            try:
+                with os.fdopen(handle, "wb") as out:
+                    out.write(_DISK_CACHE_MAGIC)
+                    write(out)
+            except Exception:
+                try:
+                    os.remove(temp)
+                except OSError:
+                    pass
+                return
             os.replace(temp, name)
             if replace:
                 for other in os.listdir(self.folder):
@@ -1512,17 +1547,21 @@ class LakehouseStateStore(StateStore):
         return kept, missing
 
     def _keep_plan_rows(self, migration_id: str, records) -> None:
-        """Keep the complete rows of plan revisions (never changed once written)."""
+        """Keep the complete rows of plan revisions (never changed once written), on
+        disk once the tool has been idle."""
 
         if not self.disk_cache:
             return
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for record in records:
             grouped.setdefault(record["plan_id"], []).append(record)
-        for plan_id, rows in grouped.items():
-            _DiskCache(self._path("plan_operations"), migration_id, plan_id).put(
-                "rows", rows
-            )
+        path = self._path("plan_operations")
+
+        def keep() -> None:
+            for plan_id, rows in grouped.items():
+                _DiskCache(path, migration_id, plan_id).put_value_now("rows", rows)
+
+        self._when_idle(keep)
 
     def load_plan_operation_index(self, migration_id, plan_ids):
         if not plan_ids:
@@ -1589,13 +1628,22 @@ class LakehouseStateStore(StateStore):
         return records + read
 
     def _read_rows(
-        self, collection: str, migration_id: Optional[str]
+        self,
+        collection: str,
+        migration_id: Optional[str],
+        version: Any = "unknown",
+        keep: bool = True,
     ) -> List[Dict[str, Any]]:
+        """Rows of a collection (cached per table version). ``version`` is the table's
+        version when already known; ``keep=False`` does not keep the rows in memory
+        (the inventory's raw rows, kept decoded on disk instead)."""
+
         cache = self._cache()
         key = ("rows", collection, migration_id)
         path = self._path(collection)
         # Taken before reading: the rows read are at least as new as this version.
-        version = self._version(path)
+        if version == "unknown":
+            version = self._version(path)
         if version == -1:
             cache[key] = (-1, [])  # created by a later append: version 0
             return []
@@ -1609,7 +1657,7 @@ class LakehouseStateStore(StateStore):
             cache[key] = (version, list(rows))
             return rows
         rows = self._read_rows_uncached(path, migration_id)
-        if version is not None:
+        if version is not None and keep:
             # Read after the version was taken: at least as new as the version says.
             cache[key] = (version, list(rows))
         return rows
@@ -1826,26 +1874,50 @@ class LakehouseStateStore(StateStore):
     def load(self, migration_id: str) -> Optional[MigrationState]:
         document: Dict[str, Any] = {"contract": CONTRACT_NAME}
 
+        from sempy_labs.migration._purview_to_fabric import _timings as timings
+
+        recording = timings.current()
+
+        def detail(name: str, seconds: float = 0.0) -> None:
+            if recording is not None:
+                recording.detail(name, seconds)
+
         def read(collection: str) -> tuple:
+            started = time.monotonic()
+            try:
+                return read_now(collection)
+            finally:
+                detail(f"store.read.{collection}", time.monotonic() - started)
+
+        def read_now(collection: str) -> tuple:
             if collection == "plans":
                 return self._read_latest_records(collection, migration_id)[::-1]
+            if collection not in DISK_CACHED:
+                rows = self._read_rows(collection, migration_id)
+                found = max([0] + [int(r["contract_version"]) for r in rows])
+                return found, self._latest(rows)
+            version = self._version(self._path(collection))
             kept = None
-            if collection in DISK_CACHED and self.disk_cache:
+            if not self.disk_cache:
+                detail(f"cache.miss:{collection}:disabled")
+            elif version is None or version < 0:
+                detail(f"cache.miss:{collection}:version_unknown")
+            else:
                 kept = _DiskCache(self._path(collection), migration_id)
-                version = self._version(self._path(collection))
-                hit = kept.get(
-                    version if version is not None and version >= 0 else None
-                )
+                started = time.monotonic()
+                hit, why = kept.get(version, explain=True)
                 if hit is not None:
+                    detail(f"cache.hit:{collection}", time.monotonic() - started)
                     return hit
-            rows = self._read_rows(collection, migration_id)
+                detail(f"cache.miss:{collection}:{why}", time.monotonic() - started)
+            rows = self._read_rows(
+                collection, migration_id, version=version, keep=kept is None
+            )
             found = max([0] + [int(r["contract_version"]) for r in rows])
             result = (found, self._latest(rows))
-            if kept is not None and version is not None and version >= 0:
-                # Kept for the next kernel of this notebook session (a %pip install
-                # restarts it): the inventory is read and decoded once.
-                # Serialized when the tool's action ends (it takes seconds of the CPU
-                # the opening needs); nothing changes inventory records in place.
+            if kept is not None:
+                # Written once the tool has been idle (it takes seconds of the CPU an
+                # action needs); nothing changes inventory records in place.
                 self._when_idle(lambda: kept.put_now(version, result, replace=True))
             return result
 
@@ -2036,9 +2108,10 @@ class LakehouseStateStore(StateStore):
         compaction running meanwhile slowed the next decision's writes (seen in Fabric:
         an event append took 7.5 s instead of 1 s)."""
 
+        self._cache()
         with self._cache_lock:
             idle = time.monotonic() - getattr(self, "_held_until", 0.0)
-            if self._holds > 0:
+            if getattr(self, "_holds", 0) > 0:
                 return  # the hold that ends later starts it again
             if idle < MAINTENANCE_IDLE_SECONDS:
                 if getattr(self, "_idle_timer", None) is None:

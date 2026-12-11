@@ -1321,7 +1321,58 @@ def test_a_saved_plan_whose_policy_decisions_changed_is_planned_again():
     ctl, _, fabric = hp.restarted_with_policy()
     fabric.connections.clear()
     assert ctl.session.saved_plan() is None
-    assert not ctl.session.state.policy_overlay
+    assert ctl.session.saved_plan_rejected == "policy_decides_differently"
+
+
+def test_a_rejected_saved_plan_is_checked_once_and_planned_once():
+    """Fabric round 15: after a restart whose saved plan is not current, Decide does not
+    check it again (Home did), and the plan is built once from the rules' decisions
+    over it and the Fabric reads the check made, without reading the saved rows again;
+    it is the same plan as one built from scratch. The reason is in the timings."""
+
+    from unittest import mock
+
+    from sempy_labs.migration._purview_to_fabric import _timings
+    from sempy_labs.migration._purview_to_fabric._planning import Planner
+
+    ctl, widget, fabric = hp.restarted_with_policy()
+    fabric.connections.clear()
+    session = ctl.session
+    ctl.handle({"action": "home_summary"})
+    assert session.saved_plan_rejected == "policy_decides_differently"
+    store = session.store
+    reads, contexts = [], []
+    for name in ("load_plan_operations", "load_plan_operation_index"):
+        original = getattr(store, name)
+        setattr(
+            store,
+            name,
+            lambda *a, _o=original, _n=name, **k: reads.append(_n) or _o(*a, **k),
+        )
+    original_context = type(session)._policy_context
+    with (
+        mock.patch.object(
+            Planner, "build", autospec=True, side_effect=Planner.build
+        ) as built,
+        mock.patch.object(
+            type(session),
+            "_policy_context",
+            lambda self, *a, **k: contexts.append(1) or original_context(self, *a, **k),
+        ),
+        mock.patch.object(
+            fabric, "list_connections", wraps=fabric.list_connections
+        ) as listed,
+    ):
+        ctl.handle({"action": "plan", "saved": True})
+    assert built.call_count == 1 and not reads and listed.call_count == 0
+    assert len(contexts) <= 2
+    assert "plan.saved_rejected:policy_decides_differently" in {
+        p["phase"] for p in widget.timings["last"]["phases"]
+    }
+    assert "saved_rejected" in _timings.report(1)
+    shown = [(o["op_id"], o["status"]) for o in session.held_plan()["operations"]]
+    fresh = [(o["op_id"], o["status"]) for o in session.plan()["operations"]]
+    assert shown == fresh
 
 
 # -- Fabric round 13b ------------------------------------------------------------------------
@@ -1447,7 +1498,8 @@ def test_every_action_reports_its_phases():
     assert last["action"] == "policy_adopt"
     names = {p["phase"] for p in last["phases"]}
     assert {"policy.eval", "store.write", "publish.worklist"} <= names
-    assert abs(sum(p["seconds"] for p in last["phases"]) - last["seconds"]) < 0.05
+    own = [p for p in last["phases"] if not p.get("parallel")]
+    assert abs(sum(p["seconds"] for p in own) - last["seconds"]) < 0.05
     assert widget.timings["text"].startswith("policy_adopt ")
     assert widget.timings["recent"][0] is last
     from sempy_labs.migration._purview_to_fabric import _timings
@@ -1514,3 +1566,44 @@ def test_a_policy_change_after_the_first_build_is_patched_not_rebuilt():
     assert [(o["op_id"], o["status"]) for o in plan["operations"]] == [
         (o["op_id"], o["status"]) for o in expected["operations"]
     ]
+
+
+def test_ages_are_as_of_the_inventory_so_outcomes_do_not_drift_with_the_clock():
+    """Fabric round 15: an asset crossing "not updated in 365 days" while the plan was
+    shown changed a deferral (80 -> 81) and kept a restart from using the saved plan.
+    Ages are measured to the inventory, so a later evaluation decides the same."""
+
+    import time
+    from unittest import mock
+
+    ctl, _, _ = _adopted()
+    session = ctl.session
+    rows = session.held_plan()["operations"]
+    planner = session._policy_planner(session.state)
+    snapshot = session.state.latest_snapshot()
+    stamp = policy.epoch_of(snapshot.get("completed_at") or snapshot["started_at"])
+    assert stamp is not None
+    # Updated 100 days before the inventory: not stale then, stale 400 days later.
+    landing = next(
+        o
+        for o in rows
+        if o["kind"] == "create_shortcut"
+        and o.get("source_keys")
+        and o["source_keys"][0] in planner.by_key
+    )
+    asset = (
+        planner.assets.get(landing["source_keys"][0])
+        or planner.by_key[landing["source_keys"][0]]
+    )
+    asset.setdefault("payload", {})["updateTime"] = int((stamp - 100 * 86400) * 1000)
+
+    def age():
+        session._policy_reads = {}
+        ctx = session._policy_context(session.state, planner, rows, session.policy())
+        ctx._asset_memo, ctx._combined, ctx._more = {}, {}, {}
+        ctx.need = None
+        return policy.op_facts(landing, ctx)["age_days"]
+
+    assert round(age()) == 100
+    with mock.patch("time.time", return_value=time.time() + 400 * 86400):
+        assert round(age()) == 100

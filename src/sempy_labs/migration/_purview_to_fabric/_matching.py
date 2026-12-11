@@ -9,7 +9,7 @@ need an explicit choice (AC-08.1).
 """
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sempy_labs.migration._purview_to_fabric._coverage import source_for_type
 from sempy_labs.migration._purview_to_fabric._fabric import (
@@ -106,14 +106,39 @@ def match_assets(
         "item_id"}}`` or ``{"value": None}`` for an explicit "no match".
     """
 
-    results = []
-    for asset in assets:
-        key = asset["object_key"]
-        source = source_for_type(asset.get("source_type"), asset.get("qualified_name"))
+    def identity_of(asset):
         identity = fabric_identity(asset.get("qualified_name"))
         if identity is None:
             for twin in asset.get("_twins", []):
                 identity = identity or fabric_identity(twin.get("qualified_name"))
+        return identity
+
+    # Each item is verified with one read; the reads are independent, so a few run at
+    # once (one after another they were most of a plan's matching in Fabric).
+    wanted = set()
+    for asset in assets:
+        chosen = (decisions.get(asset["object_key"]) or {}).get("value")
+        identity = chosen if chosen else identity_of(asset)
+        if identity:
+            wanted.add((identity["workspace_id"], identity["item_id"]))
+    verified: Dict[Tuple[str, str], Any] = {}
+    if len(wanted) > 1:
+        import concurrent.futures
+
+        pairs = sorted(wanted)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            found = list(pool.map(lambda w: _verify(fabric, w[0], w[1]), pairs))
+        verified = dict(zip(pairs, found))
+
+    def verify(workspace_id, item_id):
+        found = verified.get((workspace_id, item_id))
+        return found if found is not None else _verify(fabric, workspace_id, item_id)
+
+    results = []
+    for asset in assets:
+        key = asset["object_key"]
+        source = source_for_type(asset.get("source_type"), asset.get("qualified_name"))
+        identity = identity_of(asset)
         result = {
             "source_key": key,
             "name": asset.get("name"),
@@ -156,7 +181,7 @@ def match_assets(
             continue
 
         if identity is not None:
-            item, error = _verify(fabric, identity["workspace_id"], identity["item_id"])
+            item, error = verify(identity["workspace_id"], identity["item_id"])
             if error is not None:
                 result.update(
                     status=UNVERIFIED,

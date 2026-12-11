@@ -113,7 +113,10 @@ FACTS: Dict[str, Tuple[str, str]] = {
     "has_description": ("bool", "Has a description"),
     "has_term": ("bool", "Has a glossary term"),
     "certified": ("bool", "Certified or approved in Purview"),
-    "age_days": ("number", "Days since Purview last updated or scanned it"),
+    "age_days": (
+        "number",
+        "Days Purview had not updated or scanned it when the inventory was read",
+    ),
     "deleted": ("bool", "Soft-deleted in Purview"),
     "empty": ("bool", "An empty container or table"),
     "system_object": (
@@ -992,6 +995,19 @@ def _epoch_days(value: Any, now: float) -> Optional[float]:
     except (ValueError, TypeError, OverflowError):
         return None
     return max(0.0, (now - seconds) / 86400.0)
+
+
+def epoch_of(value: Any) -> Optional[float]:
+    """Seconds since the epoch of an ISO time (None when it cannot be read)."""
+
+    if value in (None, ""):
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 class FactContext:
