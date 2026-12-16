@@ -1,0 +1,160 @@
+name: PV2Fab preview build
+
+# Builds a preview wheel of the Purview to Fabric migration tool (PV2Fab) from the
+# purview-to-fabric branch and publishes it for testers until the upstream merge:
+#   - a pre-release "pv2fab-preview" with the wheel and a starter notebook
+#   - a PEP 503 package index on GitHub Pages, so a single line installs the latest:
+#     %pip install -q --pre --extra-index-url https://srulyt.github.io/semantic-link-labs/simple semantic-link-labs
+# This workflow lives only on the fork's main branch, never in the PR branch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to build
+        default: purview-to-fabric
+        required: true
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pv2fab-preview
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: pv2fab-preview
+  INDEX_URL: https://srulyt.github.io/semantic-link-labs/simple
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set a unique preview version
+        id: version
+        shell: bash
+        run: |
+          base=$(grep -Po '^version="\K[^"]+' pyproject.toml)
+          version="${base}.post$(date -u +%Y%m%d%H%M)"
+          sed -i "s/^version=\"${base}\"/version=\"${version}\"/" pyproject.toml
+          grep '^version=' pyproject.toml
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build the wheel
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip wheel . --no-deps -w dist
+          ls -l dist
+
+      - name: Write the preview starter notebook
+        shell: python
+        run: |
+          import json, pathlib
+          src = pathlib.Path("notebooks/Purview to Fabric Migration.ipynb")
+          nb = json.loads(src.read_text(encoding="utf-8"))
+          preview = "%pip install -q --pre --extra-index-url ${{ env.INDEX_URL }} semantic-link-labs"
+          replaced = 0
+          for cell in nb.get("cells", []):
+              if cell.get("cell_type") != "code":
+                  continue
+              lines = cell.get("source", [])
+              if isinstance(lines, str):
+                  lines = [lines]
+              new = []
+              for line in lines:
+                  stripped = line.strip()
+                  if stripped.startswith("%pip install") and stripped.endswith("semantic-link-labs"):
+                      new.append(preview + ("\n" if line.endswith("\n") else ""))
+                      replaced += 1
+                  else:
+                      new.append(line)
+              cell["source"] = new
+          if not replaced:
+              raise SystemExit("No install cell found in the starter notebook")
+          pathlib.Path("dist/PV2Fab-Get-started.ipynb").write_text(
+              json.dumps(nb, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
+          )
+          print(f"Replaced {replaced} install line(s)")
+
+      - name: Publish to the preview release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          repo="${GITHUB_REPOSITORY}"
+          commit=$(git rev-parse HEAD)
+          notes="Preview build of the Purview to Fabric migration tool (PV2Fab) from ${{ inputs.ref }} at ${commit}.
+
+          Install in a Fabric notebook:
+          \`\`\`
+          %pip install -q --pre --extra-index-url ${INDEX_URL} semantic-link-labs
+          \`\`\`
+          Latest version: ${VERSION}"
+          if ! gh release view "$RELEASE_TAG" -R "$repo" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" -R "$repo" --prerelease --target main \
+              --title "PV2Fab preview" --notes "$notes"
+          else
+            gh release edit "$RELEASE_TAG" -R "$repo" --prerelease --notes "$notes"
+          fi
+          gh release upload "$RELEASE_TAG" -R "$repo" dist/*.whl dist/PV2Fab-Get-started.ipynb --clobber
+
+      - name: Build the package index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import html, json, os, pathlib, subprocess, urllib.request
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          out = subprocess.run(
+              ["gh", "api", f"repos/{repo}/releases/tags/{tag}"],
+              check=True, capture_output=True, text=True,
+          ).stdout
+          assets = [a for a in json.loads(out)["assets"] if a["name"].endswith(".whl")]
+          links = []
+          for a in sorted(assets, key=lambda a: a["name"]):
+              digest = (a.get("digest") or "").replace("sha256:", "")
+              frag = f"#sha256={digest}" if digest else ""
+              url = html.escape(a["browser_download_url"] + frag)
+              links.append(f'<a href="{url}">{html.escape(a["name"])}</a><br>')
+          site = pathlib.Path("site/simple")
+          (site / "semantic-link-labs").mkdir(parents=True, exist_ok=True)
+          (site / "index.html").write_text(
+              '<!DOCTYPE html><html><body><a href="semantic-link-labs/">semantic-link-labs</a></body></html>\n'
+          )
+          (site / "semantic-link-labs" / "index.html").write_text(
+              "<!DOCTYPE html><html><body>\n" + "\n".join(links) + "\n</body></html>\n"
+          )
+          pathlib.Path("site/index.html").write_text(
+              "<!DOCTYPE html><html><body><h1>PV2Fab preview</h1>"
+              f"<p>Package index: <a href=\"simple/\">simple/</a></p></body></html>\n"
+          )
+          print("\n".join(a["name"] for a in assets))
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
